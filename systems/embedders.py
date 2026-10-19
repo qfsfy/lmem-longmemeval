@@ -203,6 +203,83 @@ class ZhipuEmbedder:
         return self.embed(questions)
 
 
+class LlamaCppEmbedder:
+    """本地 llama.cpp `--embedding` 服务（GPU 推理，OpenAI 兼容 /v1/embeddings）。
+
+    用于 Qwen3-Embedding GGUF（指令感知模型）：
+    - 文档侧不加指令，查询侧加任务指令前缀（官方用法）；
+    - 逐文本 sqlite 缓存（与 ZhipuEmbedder 同库，按嵌入器名+侧别区分键）；
+    - 启动：scripts/start_embed_server.bat（端口 8322）。
+    """
+
+    BATCH = 64
+    QUERY_INSTRUCTION = (
+        "Given a question about a user's own past conversations, retrieve the memory "
+        "records that contain the answer or the relevant personal information."
+    )
+
+    def __init__(self, base_url: str | None = None, model: str = "qwen3-embedding-4b") -> None:
+        import os
+        from openai import OpenAI
+        self.base_url = base_url or os.environ.get(
+            "LLAMACPP_EMBED_URL", "http://127.0.0.1:8322/v1")
+        self.model = model
+        self.name = f"llamacpp-{model}"
+        self._client = OpenAI(base_url=self.base_url, api_key="EMPTY", timeout=300)
+        _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(str(_CACHE_PATH), check_same_thread=False)
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS vec(h TEXT PRIMARY KEY, d INTEGER, v BLOB)")
+        self._db.commit()
+
+    def _hash(self, side: str, text: str) -> str:
+        return hashlib.md5((self.name + "\x00" + side + "\x00" + text)
+                           .encode("utf-8")).hexdigest()
+
+    def _embed_remote(self, texts: list[str]) -> list[list[float]]:
+        for attempt in range(8):
+            try:
+                r = self._client.embeddings.create(model=self.model, input=texts)
+                return [d.embedding for d in r.data]
+            except Exception as e:
+                name = type(e).__name__
+                if attempt == 7:
+                    raise
+                wait = min(60.0, (2 ** attempt) * 2.0)
+                print(f"[embed] {name}, backoff {wait:.0f}s", flush=True)
+                time.sleep(wait)
+        raise RuntimeError("unreachable")
+
+    def _cached_embed(self, side: str, texts: list[str]):
+        import numpy as np
+        out: list = [None] * len(texts)
+        missing: list[int] = []
+        for i, t in enumerate(texts):
+            row = self._db.execute("SELECT d, v FROM vec WHERE h=?",
+                                   (self._hash(side, t),)).fetchone()
+            if row is not None:
+                out[i] = np.frombuffer(row[1], dtype=np.float32)
+            else:
+                missing.append(i)
+        for start in range(0, len(missing), self.BATCH):
+            idx = missing[start:start + self.BATCH]
+            vecs = self._embed_remote([texts[i] for i in idx])
+            for i, v in zip(idx, vecs):
+                arr = np.asarray(v, dtype=np.float32)
+                out[i] = arr
+                self._db.execute("INSERT OR REPLACE INTO vec VALUES (?,?,?)",
+                                 (self._hash(side, texts[i]), len(arr), arr.tobytes()))
+        self._db.commit()
+        return out
+
+    def embed(self, texts: list[str]):
+        return self._cached_embed("doc", texts)
+
+    def query_embed(self, questions: list[str]):
+        return self._cached_embed(
+            "query", [f"{self.QUERY_INSTRUCTION}\n{q}" for q in questions])
+
+
 def make_embedder():
     """默认 = FastembedEmbedder（V5 精确路径，保证与已发布结果同分布）。"""
     import os
@@ -212,6 +289,8 @@ def make_embedder():
         if not key:
             raise RuntimeError("EMBED_BACKEND=zhipu 需要 ZHIPU_EMBED_KEY")
         return ZhipuEmbedder(api_key=key)
+    if backend == "llamacpp":
+        return LlamaCppEmbedder()
     if backend == "onnx":
         return DirectOnnxEmbedder()
     if backend == "onnx_sub":

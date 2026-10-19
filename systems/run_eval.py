@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 from systems.v1_lexical import deepseek_config, load_env, local_config, run, \
@@ -38,6 +39,9 @@ def main(argv: list[str] | None = None) -> None:
         tag_parts.append("loc")
     elif args.backend == "zhipu":
         tag_parts.append("zh")
+    if os.environ.get("EMBED_BACKEND") and args.system in ("v2", "v3", "v5", "v6"):
+        tag_parts.append({"llamacpp": "qe4b"}.get(os.environ["EMBED_BACKEND"],
+                                                  os.environ["EMBED_BACKEND"][:6]))
     if args.seed != 42:
         tag_parts.append("seed%d" % args.seed)
     tag = "_".join(tag_parts)
