@@ -46,9 +46,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--llm-url", default=None, help="覆盖端点 base url")
     p.add_argument("--api-key", default=None,
                    help="密钥明文，或 ENV:VARNAME 引用环境变量")
-    p.add_argument("--embed", choices=["qwen4b", "small", "auto", "none", "zhipu", "onnx", "onnx_sub"],
+    p.add_argument("--embed",
+                   choices=["qwen4b", "qwen8b", "small", "auto", "none", "zhipu", "onnx", "onnx_sub"],
                    default="qwen4b",
-                   help="文本嵌入档位（默认 qwen4b=Qwen3-Embedding-4B GPU；开销大自行改 small(CPU) 或 auto(探测降级)；none=纯词法）")
+                   help="文本嵌入档位（默认 qwen4b=4B GPU；qwen8b=8B GPU(端口8323,显存紧)；small=CPU 降级档；auto=探测降级；none=纯词法）")
     p.add_argument("--embed-url", default=None, help="qwen4b 的 llama-server 地址")
     p.add_argument("--store", default=str(Path("runs") / "interactive.sqlite3"),
                    help="记忆库文件路径")

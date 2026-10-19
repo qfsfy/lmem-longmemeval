@@ -330,6 +330,10 @@ def make_embedder():
         return ZhipuEmbedder(api_key=key)
     if backend in ("llamacpp", "qwen4b"):
         return LlamaCppEmbedder()
+    if backend == "qwen8b":
+        # 8B 档：默认独立端口 8323（可与 4B 并存）；向量与 4B 不同分布，缓存键随 model 名隔离
+        url = os.environ.get("LLAMACPP_EMBED8B_URL", "http://127.0.0.1:8323/v1")
+        return LlamaCppEmbedder(base_url=url, model="qwen3-embedding-8b")
     if backend == "small":
         return SubprocessEmbedder(worker_embedder="fastembed")
     if backend == "onnx":
