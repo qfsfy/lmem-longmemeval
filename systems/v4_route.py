@@ -1,10 +1,7 @@
-"""V4「路由 + 拒答恢复」——在 V1.2 词法核心上做读取端迭代。
+"""V4「路由 + 拒答恢复」—— V1 核心 + 题型路由 + 假拒答二跳（薄组合层）。
 
-两个机制（失败模式驱动，见 ITERATIONS.md）：
-1. 题型路由：temporal/multi_session/knowledge_update 推理重 → deepseek-reasoner；
-   其余 → deepseek-chat（快、省）。
-2. 拒答恢复：模型自评弃权且检索信号非零时，用"禁止弃权"提示重问一次
-   （聚焦 top-8 证据），把假拒答捞回来；真拒答（信号为零）不重试，保住 _abs 分。
+路由集合/弃权短语/配置工厂等已移至 systems/{query,prompts,config}.py。
+选型理由见 ITERATIONS.md 迭代四。
 """
 
 from __future__ import annotations
@@ -19,40 +16,30 @@ from lmem.evals.longmemeval import group_by_haystack
 from lmem.llm.client import OpenAICompatBackend
 from lmem.memory.store import MemoryStore
 
-from systems.v1_lexical import (
-    QTYPE_HINTS, GEN_SYSTEM, analyze_query_rules, build_prompt, deepseek_config,
-    ingest_rules, load_env, retrieve, stratified_subset,
-)
+from systems.write import ingest_rules
+from systems.retrieval import retrieve_lexical
+from systems.prompts import ABSTAIN_PHRASE, GEN_SYSTEM, RETRY_ADDON, build_prompt
+from systems.query import REASON_TYPES  # noqa: F401
+from systems.config import deepseek_config, load_env, make_reasoner_cfg  # noqa: F401
+from systems.evalkit import stratified_subset
 
-import os
+ABSTAIN = "I don't have that information in my memory."
+RETRY_SYSTEM = GEN_SYSTEM + RETRY_ADDON
 
-REASONER_MODEL = os.environ.get("DEEPSEEK_REASONER_MODEL", "deepseek-reasoner")
-REASON_TYPES = {"temporal_reasoning", "multi_session", "knowledge_update"}
-ABSTAIN_PHRASE = "i don't have that information in my memory"
-
-RETRY_SYSTEM = GEN_SYSTEM + """
-
-IMPORTANT second pass: you previously answered that you don't have the information.
-Re-examine the memories carefully. The answer is usually implied by one or more snippets:
-counts require enumerating matching items; durations require subtracting dates; "current"
-values are the ones with the latest date. If ANY snippet is relevant, answer from it.
-Keep the abstention ONLY if nothing relates to the question at all."""
-
-
-def make_reasoner_cfg(base: ModelConfig) -> ModelConfig:
-    import dataclasses
-    return dataclasses.replace(base, name=REASONER_MODEL, max_tokens=3000)
+# 兼容别名：旧调用方使用 v4.retrieve
+retrieve = retrieve_lexical
 
 
 def answer_with_recovery(store: MemoryStore, backend: OpenAICompatBackend,
                          chat_cfg: ModelConfig, reasoner_cfg: ModelConfig | None,
                          question: str, as_of: str | None,
                          retry_min_bm25: float = 3.0) -> tuple[str, dict]:
-    cards, top_score, info = retrieve(store, question, as_of)
+    """V4 作答：题型路由（REASON_TYPES → reasoner）+ 假拒答二跳恢复。"""
+    cards, top_score, info = retrieve_lexical(store, question, as_of)
     meta = {"qtype": info["qtype"], "top_bm25": round(top_score, 2), "n_evidence": len(cards)}
     if not cards or top_score < 0.5:
         meta["abstain"] = "score_gate"
-        return "I don't have that information in my memory.", meta
+        return ABSTAIN, meta
 
     model_cfg = reasoner_cfg if (reasoner_cfg and info["qtype"] in REASON_TYPES) else chat_cfg
     comp = backend.complete(task="generate", model_cfg=model_cfg, system=GEN_SYSTEM,
@@ -60,7 +47,8 @@ def answer_with_recovery(store: MemoryStore, backend: OpenAICompatBackend,
                             extra={"question": question})
     ans = (comp.text or "").strip()
     u = comp.usage or {}
-    usage = {"prompt_tokens": u.get("prompt_tokens", 0), "completion_tokens": u.get("completion_tokens", 0)}
+    usage = {"prompt_tokens": u.get("prompt_tokens", 0),
+             "completion_tokens": u.get("completion_tokens", 0)}
     meta["model"] = model_cfg.name
 
     # 拒答恢复：假拒答捞回（真无证据时模型会再次弃权）
@@ -78,14 +66,13 @@ def answer_with_recovery(store: MemoryStore, backend: OpenAICompatBackend,
             ans = ans2
             meta["recovered"] = True
     meta["usage"] = usage
-    return ans or "I don't have that information in my memory.", meta
+    return ans or ABSTAIN, meta
 
 
 def run(questions: list[dict], out_dir: str | Path, tag: str = "v4",
         model_cfg: ModelConfig | None = None, use_reasoner: bool = True,
         reasoner_cfg: ModelConfig | None = None,
         limit: int | None = None, workers: int = 3) -> dict:
-    from systems.runner import run_pipeline
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     chat_cfg = model_cfg or deepseek_config()

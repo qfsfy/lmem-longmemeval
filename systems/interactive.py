@@ -24,9 +24,11 @@ from lmem.llm.client import (AnthropicMessagesBackend, BaseBackend, MockBackend,
                              OpenAICompatBackend)
 from lmem.memory.schema import MemoryCard, Session, Turn
 from lmem.memory.store import MemoryStore
-from systems.v3_layered import AtomStore, _dedupe_atoms, extract_atoms, retrieve_atoms
-from systems.v1_lexical import QTYPE_HINTS
-from systems.v4_route import ABSTAIN_PHRASE
+from systems.index import DenseIndex
+from systems.write import AtomStore, dedupe_atoms, extract_atoms
+from systems.retrieval import retrieve_atoms
+from systems.prompts import ABSTAIN_PHRASE, QTYPE_HINTS
+from systems.config import deepseek_config, zhipu_config
 
 ABSTAIN = "I don't have that information in my memory."
 
@@ -91,7 +93,6 @@ class InteractiveMemory:
         self.embedder = resolve_embedder(self.embed_choice)
         self.index = None
         if self.embedder is not None:
-            from systems.v2_dense import DenseIndex
             self.index = DenseIndex(self.embedder)
         self.flagship: Optional[ModelCfgLite] = None
         # mock 无需核验；真实模型默认开启证据核验
@@ -173,7 +174,6 @@ class InteractiveMemory:
     def _refresh_index(self) -> None:
         if self.index is None:
             return
-        from systems.v2_dense import DenseIndex
         self.index = DenseIndex(self.embedder)
         self.index.add(self.store.all_cards())
 
@@ -188,7 +188,7 @@ class InteractiveMemory:
         if not cards:
             meta["abstain"] = "no_evidence"
             return {"answer": ABSTAIN, "meta": meta, "evidence": []}
-        cards = _dedupe_atoms(cards, info["qtype"] in ("temporal_reasoning",
+        cards = dedupe_atoms(cards, info["qtype"] in ("temporal_reasoning",
                                                        "knowledge_update"))
         meta["n_evidence"] = len(cards)
         hint = QTYPE_HINTS.get(info["qtype"], "")

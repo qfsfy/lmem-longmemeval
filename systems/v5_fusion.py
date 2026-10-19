@@ -20,11 +20,13 @@ from lmem.evals.longmemeval import group_by_haystack
 from lmem.llm.client import OpenAICompatBackend
 from lmem.memory.store import MemoryStore
 
-from systems.v3_layered import (
-    GEN_SYSTEM_V3, AtomStore, _dedupe_atoms, extract_atoms, retrieve_atoms,
-)
-from systems.v1_lexical import deepseek_config, load_env, stratified_subset
-from systems.v4_route import REASON_TYPES, make_reasoner_cfg, ABSTAIN_PHRASE
+from systems.index import DenseIndex
+from systems.write import AtomStore, dedupe_atoms, extract_atoms
+from systems.retrieval import retrieve_atoms
+from systems.prompts import ABSTAIN_PHRASE, GEN_SYSTEM_V3
+from systems.query import REASON_TYPES
+from systems.config import deepseek_config, load_env, make_reasoner_cfg
+from systems.evalkit import stratified_subset
 
 RETRY_ADDON = """
 
@@ -45,7 +47,7 @@ def answer_v5(store: MemoryStore, index, backend: OpenAICompatBackend, chat_cfg:
         meta["abstain"] = "score_gate"
         return "I don't have that information in my memory.", meta
     keep_atoms = info["qtype"] in ("temporal_reasoning", "knowledge_update")
-    cards = _dedupe_atoms(cards, keep_atoms)
+    cards = dedupe_atoms(cards, keep_atoms)
     meta["n_evidence"] = len(cards)
     meta["evidence_chars"] = sum(len(c.content) for c in cards)
 
@@ -112,7 +114,6 @@ def run(questions: list[dict], out_dir: str | Path, tag: str = "v5",
         extracted = extract_group_cached(backend, chat_cfg, g)
         for s, atom_dicts in zip(g["sessions"], extracted):
             atoms.apply_atoms(s, atom_dicts)
-        from systems.v2_dense import DenseIndex
         index = DenseIndex()
         index.add(store.all_cards())
         return store, index

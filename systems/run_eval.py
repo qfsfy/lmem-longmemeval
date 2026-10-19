@@ -7,8 +7,9 @@ import json
 import os
 from pathlib import Path
 
-from systems.v1_lexical import deepseek_config, load_env, local_config, run, \
-    stratified_subset, zhipu_config, zhipu_flagship_config
+from systems.config import (deepseek_config, load_env, local_config,  # noqa: F401
+                            zhipu_config, zhipu_flagship_config)
+from systems.evalkit import stratified_subset
 
 
 def main(argv: list[str] | None = None) -> None:
