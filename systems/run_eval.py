@@ -80,7 +80,6 @@ def main(argv: list[str] | None = None) -> None:
     elif args.system == "v6":
         from systems.v6_optimized import run as run_v6
         if args.backend in ("zhipu", "deepseek"):
-            from systems.v1_lexical import zhipu_flagship_config
             flagship = zhipu_flagship_config() if args.backend == "zhipu" else None
             run_v6(questions, out, tag=tag, model_cfg=model_cfg,
                    flagship_cfg=flagship, **common)
