@@ -175,7 +175,7 @@ def run(questions: list[dict], out_dir: str | Path, tag: str = "v6",
 
 def main() -> None:
     import argparse
-    from systems.v1_lexical import zhipu_config, zhipu_flagship_config
+    from systems.config import zhipu_config, zhipu_flagship_config
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="data/longmemeval/longmemeval_oracle.json")
     ap.add_argument("--out", default="runs/v6")

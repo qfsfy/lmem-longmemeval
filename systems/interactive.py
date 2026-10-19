@@ -27,7 +27,7 @@ from lmem.memory.store import MemoryStore
 from systems.index import DenseIndex
 from systems.write import AtomStore, dedupe_atoms, extract_atoms
 from systems.retrieval import retrieve_atoms
-from systems.prompts import ABSTAIN_PHRASE, QTYPE_HINTS
+from systems.prompts import ABSTAIN_PHRASE, GEN_SYSTEM_V3, QTYPE_HINTS
 from systems.config import deepseek_config, zhipu_config
 
 ABSTAIN = "I don't have that information in my memory."
@@ -179,7 +179,6 @@ class InteractiveMemory:
 
     # ------------------------------------------------------------ 检索+作答
     def answer(self, question: str, as_of: Optional[str] = None) -> dict:
-        from systems.v3_layered import GEN_SYSTEM_V3
         cards, bm25_top, info, cos_top = retrieve_atoms(
             self.store, self.index, question, as_of)
         meta = {"qtype": info["qtype"], "top_bm25": round(bm25_top, 2),

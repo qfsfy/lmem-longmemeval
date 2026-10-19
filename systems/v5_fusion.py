@@ -23,7 +23,7 @@ from lmem.memory.store import MemoryStore
 from systems.index import DenseIndex
 from systems.write import AtomStore, dedupe_atoms, extract_atoms
 from systems.retrieval import retrieve_atoms
-from systems.prompts import ABSTAIN_PHRASE, GEN_SYSTEM_V3
+from systems.prompts import ABSTAIN_PHRASE, GEN_SYSTEM_V3, QTYPE_HINTS
 from systems.query import REASON_TYPES
 from systems.config import deepseek_config, load_env, make_reasoner_cfg
 from systems.evalkit import stratified_subset
@@ -54,7 +54,6 @@ def answer_v5(store: MemoryStore, index, backend: OpenAICompatBackend, chat_cfg:
     model_cfg = reasoner_cfg if (reasoner_cfg and info["qtype"] in REASON_TYPES) else chat_cfg
     lines = [f"[{i}] ({c.valid_from}{'→' + c.valid_to + '(superseded)' if c.valid_to else ''}) {c.content}"
              for i, c in enumerate(cards, 1)]
-    from systems.v1_lexical import QTYPE_HINTS
     hint = QTYPE_HINTS.get(info["qtype"], "")
     user = (f"Question date: {as_of or 'unknown'}\nQuestion: {question}\n"
             + (f"Hint: {hint}\n" if hint else "")
@@ -110,7 +109,7 @@ def run(questions: list[dict], out_dir: str | Path, tag: str = "v5",
         store = MemoryStore(":memory:")
         atoms = AtomStore(store)
         # 与 V3 共享抽取磁盘缓存（V3 建过缓存则此处零 LLM 成本）
-        from systems.v3_layered import extract_group_cached
+        from systems.write import extract_group_cached
         extracted = extract_group_cached(backend, chat_cfg, g)
         for s, atom_dicts in zip(g["sessions"], extracted):
             atoms.apply_atoms(s, atom_dicts)
