@@ -40,9 +40,12 @@ def main(argv: list[str] | None = None) -> None:
         tag_parts.append("loc")
     elif args.backend == "zhipu":
         tag_parts.append("zh")
-    if os.environ.get("EMBED_BACKEND") and args.system in ("v2", "v3", "v5", "v6"):
-        tag_parts.append({"llamacpp": "qe4b"}.get(os.environ["EMBED_BACKEND"],
-                                                  os.environ["EMBED_BACKEND"][:6]))
+    if args.system in ("v2", "v3", "v5", "v6", "v8"):
+        from systems.embedders import probe_default_tier
+        emb = os.environ.get("EMBED_BACKEND", "auto")
+        tier = probe_default_tier() if emb == "auto" else emb
+        tag_parts.append({"llamacpp": "qe4b", "qwen4b": "qe4b", "auto": "qe4b",
+                          "small": "sm", "fastembed": "sm"}.get(tier, tier[:6]))
     if args.seed != 42:
         tag_parts.append("seed%d" % args.seed)
     tag = "_".join(tag_parts)

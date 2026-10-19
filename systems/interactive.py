@@ -52,19 +52,18 @@ class LLMChoice:
 
 @dataclass
 class EmbedChoice:
-    tier: str = "small"             # none | small | qwen4b | zhipu | onnx | onnx_sub
+    tier: str = "auto"              # auto(默认qwen4b,降级small) | none | small | qwen4b | zhipu | onnx | onnx_sub
     url: Optional[str] = None       # qwen4b 的 llama-server 地址
 
 
 def resolve_embedder(choice: EmbedChoice):
-    from systems.embedders import (FastembedEmbedder, LlamaCppEmbedder,
-                                   SubprocessEmbedder, ZhipuEmbedder)
-    if choice.tier == "none":
-        return None
-    if choice.tier == "small":
-        return SubprocessEmbedder(worker_embedder="fastembed")
-    if choice.tier == "qwen4b":
-        return LlamaCppEmbedder(base_url=choice.url or "http://127.0.0.1:8322/v1")
+    from systems.embedders import (LlamaCppEmbedder, SubprocessEmbedder,
+                                   ZhipuEmbedder, make_embedder)
+    if choice.tier in ("none", "small", "qwen4b", "zhipu", "onnx", "onnx_sub"):
+        os.environ["EMBED_BACKEND"] = choice.tier
+    elif choice.tier != "auto":
+        raise ValueError(f"未知嵌入档位: {choice.tier}")
+    return make_embedder()
     if choice.tier == "zhipu":
         key = os.environ.get("ZHIPU_EMBED_KEY")
         if not key:

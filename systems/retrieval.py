@@ -31,13 +31,17 @@ class Evidence:
 
 def hybrid_retrieve(store: MemoryStore, index, question: str,
                     as_of: Optional[str], bm25_top_k: int = DEFAULT_TOP_K,
-                    profile_max: int = PROFILE_MAX) -> Evidence:
+                    profile_max: int = PROFILE_MAX,
+                    stratify_sessions: bool = False,
+                    session_quota: int = 3) -> Evidence:
     """混合检索入口。
 
     流程：查询分析 → as-of 过滤决策 → 召回预算 → BM25（必有）∥ 稠密（index 非空时）
-    → RRF 融合 → 画像直取补齐。
+    → RRF 融合 →（可选）会话分层 → 画像直取补齐。
 
     红线：任何题型都只按相关性排序取预算内证据，绝不拼塞全库/全历史（手册 F.1）。
+    stratify_sessions=True（聚合题）：先按会话配额轮流取卡（每会话 session_quota 张，
+    保证跨会话枚举完整性），再用全局 RRF 序补满预算 —— 防止单个高相似会话独占窗口。
     """
     info = analyze_query_rules(question)
     date = None
@@ -65,7 +69,27 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
     by_id = {c.id: c for c, _ in bm25_hits}
     by_id.update({c.id: c for c in store.all_cards() if c.id in scores})
     ranked = sorted(scores.items(), key=lambda x: -x[1])
-    cards = [by_id[cid] for cid, _ in ranked if cid in by_id]
+    ordered = [cid for cid, _ in ranked if cid in by_id]
+
+    if stratify_sessions and ordered:
+        # 会话配额轮转：会话顺序按其最高排名卡确定；每会话先入 1 张、
+        # 轮转 session_quota 轮，再用全局排名补满 —— 保证跨会话枚举完整性
+        per_sess: dict[str, list[str]] = {}
+        for cid in ordered:
+            per_sess.setdefault(by_id[cid].session_id or "", []).append(cid)
+        sess_order = sorted(per_sess, key=lambda s: per_sess[s][0])
+        stratified: list[str] = []
+        taken: set[str] = set()
+        for round_i in range(session_quota):
+            for sid in sess_order:
+                if round_i < len(per_sess[sid]):
+                    cid = per_sess[sid][round_i]
+                    stratified.append(cid)
+                    taken.add(cid)
+        stratified.extend(cid for cid in ordered if cid not in taken)
+        ordered = stratified
+
+    cards = [by_id[cid] for cid in ordered]
 
     # 画像直取（身份题免检索）
     existing = {c.id for c in cards}

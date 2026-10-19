@@ -287,21 +287,49 @@ class LlamaCppEmbedder:
             "query", [f"{self.QUERY_INSTRUCTION}\n{q}" for q in questions])
 
 
-def make_embedder():
-    """默认 = FastembedEmbedder（V5 精确路径，保证与已发布结果同分布）。"""
+def embed_server_alive(url: str | None = None, timeout: float = 1.5) -> bool:
+    """探测本地 GPU 嵌入服务（llama.cpp --embedding, 端口 8322）是否在线。"""
     import os
-    backend = os.environ.get("EMBED_BACKEND", "fastembed")
+    import urllib.request
+    base = url or os.environ.get("LLAMACPP_EMBED_URL", "http://127.0.0.1:8322")
+    try:
+        r = urllib.request.urlopen(base.rstrip("/").removesuffix("/v1") + "/health",
+                                   timeout=timeout)
+        return r.status == 200
+    except Exception:
+        return False
+
+
+def probe_default_tier() -> str:
+    """默认档位决策：GPU 服务在线 → qwen4b；否则降级 small（本地开销兜底）。"""
+    return "qwen4b" if embed_server_alive() else "small"
+
+
+def make_embedder():
+    """默认（EMBED_BACKEND 未设/auto）：Qwen3-Embedding-4B GPU 优先，
+    GPU 嵌入服务不在线时自动降级 bge-small CPU 子进程（本地开销兜底）。
+    显式档位：qwen4b / small / fastembed / zhipu / onnx / onnx_sub / none。
+    """
+    import os
+    backend = os.environ.get("EMBED_BACKEND", "auto")
+    if backend == "auto":
+        backend = probe_default_tier()
+        print(f"[embed] 默认档位解析为 {backend}（EMBED_BACKEND=auto）", flush=True)
+    if backend in ("none",):
+        return None
     if backend == "zhipu":
         key = os.environ.get("ZHIPU_EMBED_KEY")
         if not key:
             raise RuntimeError("EMBED_BACKEND=zhipu 需要 ZHIPU_EMBED_KEY")
         return ZhipuEmbedder(api_key=key)
-    if backend == "llamacpp":
+    if backend in ("llamacpp", "qwen4b"):
         return LlamaCppEmbedder()
+    if backend == "small":
+        return SubprocessEmbedder(worker_embedder="fastembed")
     if backend == "onnx":
         return DirectOnnxEmbedder()
     if backend == "onnx_sub":
         return SubprocessEmbedder(worker_embedder="onnx")
-    # fastembed（默认）也走子进程隔离：其 ORT session 的 arena 在变长 batch 下
+    # fastembed（V5 精确路径）也走子进程隔离：其 ORT session 的 arena 在变长 batch 下
     # 同样会碎片化增长（实测单进程 RSS 8GB+），子进程退出即彻底释放
     return SubprocessEmbedder(worker_embedder="fastembed")

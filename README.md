@@ -16,7 +16,8 @@
 | V3 分层记忆 | 语义原子 + 情景保底 | LLM 记忆原子 + 规则句双层 | 混合 + 原子引文去重 | 时序/聚合读取协议 | 全量 0.840ᶻ |
 | V4 路由+恢复 | 读取端两杠杆 | 同 V1 | 同 V1 | 题型路由旗舰 + 假拒答 two-pass 捞回 | 全量 0.820ᶻ |
 | V5 融合旗舰 | V3 × V4 | 双层原子 | 混合 + 去重 | 路由 + 恢复 | 全量 0.898ᶻ |
-| V7 GPU稠密升级 | V5 + Qwen3-Embedding-4B | 同 V5 | Qwen3-Embedding-4B(GPU) + RRF | 同 V5 | 全量 **0.906**ᶻ（最佳交付） |
+| V7 GPU稠密升级 | V5 + Qwen3-Embedding-4B | 同 V5 | Qwen3-Embedding-4B(GPU) + RRF | 同 V5 | 全量 **0.906**ᶻ |
+| V8.2 时序确定性 | V7 + 条件时间线 + 校准路由 | 同 V5 | 同 V7 | + 确定性时间线(仅temporal/ku) + ku走flash | sub120 **0.900**（vs V5 同集 0.842，+5.8pt） |
 | V6 优化尝试 | 核验 + 偏好个性化 | 同 V5 | 同 V5（V6.0 曾试 embedding-3） | 路由 + 恢复 + 证据核验 | V6.0 0.838 / V6.1 0.892 / V6.2 0.894ᶻ——未超 V5，**交付 V5** |
 
 ᶻ = 智谱口径（glm-5.3-flash 答题/判分，难题路由 glm-5.3），官方 grader prompt；
@@ -58,9 +59,10 @@ run.bat [全局参数] <命令>            # Windows（Linux/macOS: ./run.sh）
   --llm-model M / --llm-url URL  覆盖模型与端点
   --api-key KEY 或 ENV:NAME      密钥
   --embed {none,small,qwen4b,zhipu,onnx,onnx_sub}
-       none    纯词法 BM25（零模型）
-       small   本地 bge-small-en-v1.5（默认，66MB 量化 ONNX，CPU）
+       auto    默认：GPU 服务在线用 Qwen3-Embedding-4B，离线自动降级 bge-small(CPU)
        qwen4b  GPU Qwen3-Embedding-4B（先 scripts/start_embed_server.bat）
+       small   本地 bge-small-en-v1.5（66MB 量化 ONNX，CPU 子进程，降级档）
+       none    纯词法 BM25（零模型）
        zhipu   智谱 embedding-3 API（需 ZHIPU_EMBED_KEY）
 
 命令：demo / chat / serve / api / mcp / eval / judge / probe
