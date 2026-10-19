@@ -172,6 +172,79 @@ class OpenAICompatBackend(BaseBackend):
         )
 
 
+class AnthropicMessagesBackend(BaseBackend):
+    """Anthropic Messages 协议客户端（httpx 直连，兼容任何 anthropic-messages 端点）。
+
+    环境变量/参数：ANTHROPIC_BASE_URL（默认 https://api.anthropic.com）、
+    ANTHROPIC_API_KEY、ANTHROPIC_MODEL（默认 claude-sonnet-4-20250514）。
+    JSON Schema 约束以提示词后缀方式下发（该协议无 response_format）。
+    """
+
+    def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None,
+                 model: Optional[str] = None) -> None:
+        import os
+        self.base_url = (base_url or os.environ.get("ANTHROPIC_BASE_URL",
+                          "https://api.anthropic.com")).rstrip("/")
+        self.api_key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
+        self.model = model or os.environ.get("ANTHROPIC_MODEL",
+                                             "claude-sonnet-4-20250514")
+
+    def _post(self, payload: dict) -> dict:
+        import httpx
+        url = f"{self.base_url}/v1/messages"
+        headers = {"x-api-key": self.api_key, "anthropic-version": "2023-06-01",
+                   "content-type": "application/json"}
+        last = None
+        for attempt in range(8):
+            _rate_limiter.wait_turn()
+            try:
+                with httpx.Client(timeout=300) as cli:
+                    r = cli.post(url, json=payload, headers=headers)
+                if r.status_code in (429, 500, 502, 503, 529):
+                    last = RuntimeError(f"{r.status_code}: {r.text[:200]}")
+                else:
+                    r.raise_for_status()
+                    return r.json()
+            except Exception as e:  # noqa: BLE001
+                name = type(e).__name__
+                if not any(x in name for x in ("RateLimit", "Status", "HTTP")):
+                    raise
+                last = e
+            wait = min(60.0, (2 ** attempt) * 2.5)
+            print(f"[anthropic] backoff {wait:.0f}s (attempt {attempt + 1})",
+                  file=sys.stderr, flush=True)
+            time.sleep(wait)
+        raise last  # type: ignore[misc]
+
+    def complete(self, *, task, model_cfg, system="", user="", schema=None,
+                 extra=None, temperature=None, max_tokens=None) -> Completion:
+        t0 = time.time()
+        sys_text = system
+        if schema is not None:
+            schema_json = json.dumps(_slim_schema(schema), ensure_ascii=False)
+            sys_text += ("\n\n输出要求：只输出一个符合以下 JSON Schema 的 JSON 对象，"
+                         f"不要输出任何其他文字。\n{schema_json}")
+        payload = {
+            "model": model_cfg.name,
+            "max_tokens": model_cfg.max_tokens if max_tokens is None else max_tokens,
+            "temperature": model_cfg.temperature if temperature is None else temperature,
+            "system": sys_text,
+            "messages": [{"role": "user", "content": user}],
+        }
+        data = self._post(payload)
+        blocks = data.get("content", [])
+        text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        usage_raw = data.get("usage", {}) or {}
+        usage = {"prompt_tokens": usage_raw.get("input_tokens", 0),
+                 "completion_tokens": usage_raw.get("output_tokens", 0)}
+        parsed = None
+        if schema is not None and text:
+            parsed = _try_parse(schema, text)
+        return Completion(text=text, data=parsed, usage=usage,
+                          model=data.get("model", model_cfg.name),
+                          latency_ms=int((time.time() - t0) * 1000))
+
+
 def make_backend(cfg) -> BaseBackend:
     mode = cfg.effective_backend() if hasattr(cfg, "effective_backend") else str(cfg)
     return MockBackend() if mode == "mock" else OpenAICompatBackend()
@@ -183,12 +256,22 @@ class MockBackend(BaseBackend):
     def complete(self, *, task, model_cfg, system="", user="", schema=None,
                  extra=None, temperature=None, max_tokens=None) -> Completion:
         extra = extra or {}
+        data = None
         if task == "extract":
-            data = _mock_extract(schema, extra)
+            data = _mock_extract(schema, extra) if schema is not None else None
+            if data is None:  # 无 schema：以宽松 JSON 文本输出同一规则抽取结果
+                text = json.dumps({"atoms": _mock_extract_rules(extra)}, ensure_ascii=False)
+                return Completion(text=text, data=None, model="mock", usage={},
+                                  latency_ms=0)
         elif task == "analyze_query":
             data = _mock_analyze(schema, extra.get("question", ""))
         elif task == "generate":
-            data = _mock_generate(schema, extra)
+            if schema is not None:
+                data = _mock_generate(schema, extra)
+            else:  # 无 schema：纯文本模板答案
+                text = _mock_generate_text(extra)
+                return Completion(text=text, data=None, model="mock", usage={},
+                                  latency_ms=0)
         elif task == "judge":
             data = _mock_judge(schema, extra)
         else:
@@ -217,8 +300,8 @@ def _try_parse(schema: Type[BaseModel], text: str) -> Optional[BaseModel]:
         return None
 
 
-def _mock_extract(schema, extra: dict) -> BaseModel:
-    """规则化事实抽取：覆盖演示常用句式（中英）。"""
+def _mock_extract_rules(extra: dict) -> list[dict]:
+    """规则化抽取（返回原子 dict 列表）：schema 版与非 schema 版共用。"""
     turns = extra.get("turns", [])
     date = extra.get("date", "")
     facts: list[dict] = []
@@ -255,7 +338,24 @@ def _mock_extract(schema, extra: dict) -> BaseModel:
                         "content": f"用户{label}：{value}", "confidence": 0.9,
                     })
     facts = [f for f in facts if f["confidence"] >= 0.5]
-    return schema.model_validate({"cards": facts, "date": date})
+    return facts
+
+
+def _mock_extract(schema, extra: dict) -> BaseModel:
+    facts = _mock_extract_rules(extra)
+    # 自适应两代抽取 Schema：旧 harness ExtractOut 用 cards，V3 AtomOut 用 atoms
+    key = "atoms" if "atoms" in getattr(schema, "model_fields", {}) else "cards"
+    return schema.model_validate({key: facts, "date": extra.get("date", "")})
+
+
+def _mock_generate_text(extra: dict) -> str:
+    """纯文本模板答案（供无 schema 的交互模式）。"""
+    evidence = extra.get("evidence", [])
+    if not evidence:
+        return "(Mock 演示) 记忆中没有足够的证据回答这个问题。"
+    top = evidence[:2]
+    return "(Mock 演示) 根据记忆：" + "；".join(
+        f"{e.get('content', '')}（{e.get('date', '')}）" for e in top)
 
 
 def _mock_analyze(schema, question: str) -> BaseModel:

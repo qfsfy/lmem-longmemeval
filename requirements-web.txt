@@ -1,0 +1,5 @@
+# Web GUI + REST AGENT 端点（lmem serve / lmem api）
+-r requirements.txt
+gradio>=5.0
+fastapi>=0.110
+uvicorn>=0.27

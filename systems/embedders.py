@@ -23,6 +23,14 @@ from pathlib import Path
 
 _CACHE_PATH = Path("runs/emb_cache.sqlite3")
 
+# 默认模型缓存：仓库内 .models/fastembed（首次由 fastembed 下载，之后完全离线）
+_REPO = Path(__file__).resolve().parents[1]
+_DEFAULT_FASTEMBED_CACHE = _REPO / ".models" / "fastembed"
+
+
+def _fastembed_cache_dir() -> str:
+    return os.environ.get("FASTEMBED_CACHE_PATH", str(_DEFAULT_FASTEMBED_CACHE))
+
 
 class FastembedEmbedder:
     """V5 精确路径：fastembed bge-small-en-v1.5（batch 256、512 截断，均与 V5 相同）。"""
@@ -32,7 +40,8 @@ class FastembedEmbedder:
 
     def __init__(self) -> None:
         from fastembed import TextEmbedding
-        self._m = TextEmbedding("BAAI/bge-small-en-v1.5")
+        self._m = TextEmbedding("BAAI/bge-small-en-v1.5",
+                                cache_dir=_fastembed_cache_dir())
         self.name = "bge-small-en-v1.5"
 
     def embed(self, texts: list[str]):
@@ -57,8 +66,7 @@ class DirectOnnxEmbedder:
         import onnxruntime as ort
         from tokenizers import Tokenizer
 
-        local = Path(os.environ.get(
-            "FASTEMBED_CACHE_PATH", str(Path.home() / ".cache" / "fastembed")))
+        local = Path(_fastembed_cache_dir())
         snaps = list(local.glob("models--Qdrant--bge-small-en-v1.5-onnx-Q/snapshots/*"))
         if not snaps:
             raise FileNotFoundError("bge-small onnx 模型未找到")
@@ -124,8 +132,7 @@ class SubprocessEmbedder:
         out: list = []
         env = dict(os.environ)
         env["WORKER_EMBEDDER"] = self._worker_embedder
-        env["FASTEMBED_CACHE_PATH"] = env.get(
-            "FASTEMBED_CACHE_PATH", str(Path.home() / ".cache" / "fastembed"))
+        env["FASTEMBED_CACHE_PATH"] = _fastembed_cache_dir()
         for start in range(0, len(texts), self.BATCH):
             batch = texts[start:start + self.BATCH]
             r = subprocess.run(

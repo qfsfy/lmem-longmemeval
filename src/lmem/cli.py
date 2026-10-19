@@ -1,176 +1,253 @@
-"""命令行入口：lmem ui / ask / chat / ingest / probe / eval。
+"""lmem 命令行入口（argparse 版，规范协议与嵌入档位的启动方式）。
 
-设计原则：所有命令不加参数即可运行（Mock 模式），--config 可覆盖配置。
+用法总览：
+    lmem [全局参数] <命令> [命令参数]
+
+全局参数：
+    --llm {mock,openai,anthropic}   LLM 协议（默认自动：有 Key=openai，否则 mock）
+    --llm-model M                   覆盖模型名（openai 默认 glm-5.3-flash/deepseek-chat）
+    --llm-url URL                   覆盖端点（anthropic 默认 api.anthropic.com）
+    --api-key KEY | ENV:NAME        覆盖密钥（可用 ENV:VARNAME 引用环境变量）
+    --embed {none,small,qwen4b,zhipu,onnx,onnx_sub}  文本嵌入档位（默认 small=本地bge-small）
+    --embed-url URL                 qwen4b 的 llama-server 地址（默认 127.0.0.1:8322）
+    --store PATH                    记忆库文件（默认 runs/interactive.sqlite3）
+
+示例：
+    lmem demo                                   # 无 API 离线演示
+    lmem chat --llm openai                      # OpenAI 兼容协议对话
+    lmem chat --llm anthropic --llm-model claude-sonnet-4-20250514
+    lmem serve --embed qwen4b --api             # Web GUI + REST（GPU 嵌入）
+    lmem mcp --llm mock                         # MCP stdio（供电脑 AGENT 接入）
+    lmem eval -- --system v5 --backend zhipu    # 透传评测驱动
 """
 
 from __future__ import annotations
 
-import json
-import time
+import argparse
+import os
+import sys
 from pathlib import Path
-from typing import Optional
 
-import typer
-from rich.console import Console
-from rich.markdown import Markdown
-from rich.panel import Panel
-from rich.table import Table
-
-app = typer.Typer(
-    help="LMem —— 长交互式AI记忆系统 harness（GLM-5.3 / GLM-5.3-Flash）",
-    no_args_is_help=True, add_completion=False,
-)
-eval_app = typer.Typer(help="LongMemEval 评测", no_args_is_help=True, invoke_without_command=True)
-app.add_typer(eval_app, name="eval")
-console = Console()
+_SRC = Path(__file__).resolve().parent.parent
+if str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
 
 
-def _harness(config: Optional[str]):
-    from .pipeline.harness import MemoryHarness
-    from .config import load_config
+# ---------------------------------------------------------------- 参数解析
 
-    h = MemoryHarness(load_config(config))
-    mode = h.cfg.effective_backend()
-    style = "yellow" if mode == "mock" else "green"
-    console.print(f"[{style}]后端：{mode}（flash={h.cfg.flash.name}, "
-                  f"flagship={h.cfg.flagship.name}）[/{style}]")
-    return h
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="lmem",
+                                description="长交互式AI记忆系统 —— CLI / Web GUI / AGENT 接入",
+                                formatter_class=argparse.RawDescriptionHelpFormatter,
+                                epilog=__doc__.split("用法总览：")[-1])
+    p.add_argument("--llm", choices=["mock", "openai", "anthropic"], default=None,
+                   help="LLM 协议：mock=无API离线；openai=OpenAI兼容(智谱/DeepSeek)；anthropic=Messages协议")
+    p.add_argument("--llm-model", default=None, help="覆盖模型名")
+    p.add_argument("--llm-url", default=None, help="覆盖端点 base url")
+    p.add_argument("--api-key", default=None,
+                   help="密钥明文，或 ENV:VARNAME 引用环境变量")
+    p.add_argument("--embed", choices=["none", "small", "qwen4b", "zhipu", "onnx", "onnx_sub"],
+                   default="small", help="文本嵌入档位（none=纯词法BM25）")
+    p.add_argument("--embed-url", default=None, help="qwen4b 的 llama-server 地址")
+    p.add_argument("--store", default=str(Path("runs") / "interactive.sqlite3"),
+                   help="记忆库文件路径")
+    p.add_argument("--version", action="store_true", help="打印版本")
+    sub = p.add_subparsers(dest="cmd")
+
+    sp = sub.add_parser("serve", help="启动 Web GUI（含 REST AGENT 端点）")
+    sp.add_argument("--host", default="127.0.0.1")
+    sp.add_argument("--port", type=int, default=7860)
+    sp.add_argument("--api", dest="api", action="store_true", default=True,
+                    help="并行启动 REST AGENT 端点（默认开）")
+    sp.add_argument("--no-api", dest="api", action="store_false")
+    sp.add_argument("--api-port", type=int, default=8000)
+    sp.add_argument("--share", action="store_true", help="创建 gradio 公网临时链接")
+
+    ap = sub.add_parser("api", help="仅启动 REST AGENT 端点（无 GUI）")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8000)
+
+    sub.add_parser("chat", help="命令行多轮对话（REPL）")
+    sub.add_parser("mcp", help="MCP stdio 服务（供电脑 AGENT 链接）")
+    sub.add_parser("demo", help="载入示例记忆并演示问答（无需任何 API）")
+
+    ep = sub.add_parser("eval", help="LongMemEval 评测（透传 systems.run_eval 参数）")
+    ep.add_argument("args", nargs=argparse.REMAINDER, help="例如 -- --system v5 --backend zhipu")
+
+    jp = sub.add_parser("judge", help="官方口径判分")
+    jp.add_argument("hyp_file")
+    jp.add_argument("--ref", default="data/longmemeval/longmemeval_oracle.json")
+
+    sub.add_parser("probe", help="探测 LLM/嵌入端点连通性")
+    return p
 
 
-@app.command()
-def ui(port: int = typer.Option(7860, help="端口"),
-       host: str = typer.Option("127.0.0.1", help="监听地址"),
-       config: Optional[str] = typer.Option(None, "--config", "-c")):
-    """启动 Web 界面（对话 / 记忆库 / 设置）。"""
-    from .ui.app import create_app
+# ---------------------------------------------------------------- 组装
 
-    demo = create_app(config)
-    console.print(Panel.fit(
-        f"[bold]LMem Web UI[/bold]\nhttp://{host}:{port}\n"
-        "对话页可切换「提问 / 写入记忆」；「一键载入示例记忆」可快速体验。",
-        border_style="blue"))
-    demo.launch(server_name=host, server_port=port, inbrowser=True, show_error=True,
-                theme=getattr(demo, "_lmem_theme", None))
+def _env_autodetect_llm(args) -> None:
+    if args.llm is None:
+        has_key = any(os.environ.get(k) for k in
+                      ("DEEPSEEK_API_KEY", "ZAI_CODING_KEY", "OPENAI_API_KEY",
+                       "ANTHROPIC_API_KEY"))
+        args.llm = "openai" if has_key else "mock"
+    if args.llm == "anthropic" and not args.api_key and not os.environ.get("ANTHROPIC_API_KEY"):
+        args.api_key = "ENV:ANTHROPIC_API_KEY"
 
 
-@app.command()
-def ask(question: str = typer.Argument(..., help="要问的问题"),
-        as_of: Optional[str] = typer.Option(None, help="时间旅行：以该日期的视角回答"),
-        config: Optional[str] = typer.Option(None, "--config", "-c")):
-    """单问一次（先 ingest 或在 UI 里写入记忆）。"""
-    h = _harness(config)
-    ans = h.answer(question, as_of=as_of)
-    console.print(Panel(Markdown(ans.answer), title="回答", border_style="cyan"))
-    t = Table(show_header=False, box=None)
-    for k, v in ans.meta_brief().items():
-        t.add_row(k, str(v))
-    console.print(t)
+def make_memory(args):
+    from systems.interactive import EmbedChoice, InteractiveMemory, LLMChoice
+    _env_autodetect_llm(args)
+    return InteractiveMemory(
+        llm=LLMChoice(protocol=args.llm, model=args.llm_model,
+                      base_url=args.llm_url, api_key=args.api_key),
+        embed=EmbedChoice(tier=args.embed, url=args.embed_url),
+        store_path=args.store,
+    )
 
 
-@app.command()
-def chat(config: Optional[str] = typer.Option(None, "--config", "-c")):
-    """交互式命令行对话（/write 前缀写入记忆，/stats /reset /exit）。"""
-    h = _harness(config)
-    console.print("[dim]命令：/write <内容> 写入记忆 ｜ /stats 统计 ｜ /reset 清空 ｜ /exit 退出[/dim]")
+def _load_env_file() -> None:
+    env = Path(".env")
+    if not env.exists():
+        return
+    for line in env.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip())
+
+
+# ---------------------------------------------------------------- 命令
+
+def cmd_serve(args) -> int:
+    _load_env_file()
+    memory = make_memory(args)
+    st = memory.stats()
+    print(f"[lmem] llm={st['llm']}  embed={st['embed']}  store={args.store}")
+
+    if args.api:
+        import threading
+        from lmem.agent_api import run_api
+        th = threading.Thread(target=run_api, args=(memory, "127.0.0.1", args.api_port),
+                              daemon=True)
+        th.start()
+        print(f"[lmem] REST AGENT 端点: http://127.0.0.1:{args.api_port}/docs")
+
+    from lmem.ui.app import launch
+    launch(memory, host=args.host, port=args.port, share=args.share,
+           api_port=args.api_port if args.api else None)
+    return 0
+
+
+def cmd_api(args) -> int:
+    _load_env_file()
+    memory = make_memory(args)
+    from lmem.agent_api import run_api
+    print(f"[lmem] REST AGENT 端点: http://{args.host}:{args.port}/docs")
+    run_api(memory, args.host, args.port)
+    return 0
+
+
+def cmd_chat(args) -> int:
+    _load_env_file()
+    memory = make_memory(args)
+    st = memory.stats()
+    print(f"[lmem chat] llm={st['llm']} embed={st['embed']}（/help 查看指令，/quit 退出）")
     while True:
         try:
-            line = console.input("[bold cyan]你 ›[/bold cyan] ").strip()
+            line = input("你> ").strip()
         except (EOFError, KeyboardInterrupt):
-            break
+            print()
+            return 0
         if not line:
             continue
-        if line == "/exit":
-            break
+        if line in ("/quit", "/exit", "/q"):
+            return 0
         if line == "/stats":
-            console.print_json(json.dumps(h.stats(), ensure_ascii=False))
+            print(memory.stats())
             continue
-        if line == "/reset":
-            h.reset()
-            console.print("[yellow]记忆已清空[/yellow]")
+        if line == "/help":
+            print("/stats 统计 | /quit 退出；其余输入默认为提问，"
+                  "以 `:记忆 ` 开头则写入记忆")
             continue
-        if line.startswith("/write "):
-            out = h.add_text(line[7:])
-            console.print(f"[green]✅ +{out['cards_added']} 卡，失效 {out['superseded']}[/green]")
+        if line.startswith(":记忆 ") or line.startswith(":m "):
+            text = line.split(" ", 1)[1]
+            print(memory.ingest_text(text))
             continue
-        ans = h.answer(line)
-        console.print(Panel(Markdown(ans.answer), border_style="cyan"))
-        console.print(f"[dim]{ans.qtype} ｜ route={ans.route} ｜ conf={ans.confidence:.2f} "
-                      f"｜ coverage={ans.coverage:.2f} ｜ gate={ans.gate_action}[/dim]")
+        out = memory.answer(line)
+        print(f"lmem> {out['answer']}")
+        if out["evidence"]:
+            ev = "；".join(f"[{e['cite']}] {e['content'][:50]}" for e in out["evidence"][:3])
+            print(f"   依据: {ev}")
 
 
-@app.command()
-def ingest(path: Path = typer.Argument(..., help="会话 JSONL：{session_id,date,turns:[{role,content}]}"),
-           config: Optional[str] = typer.Option(None, "--config", "-c")):
-    """批量写入会话文件。"""
-    from .memory.schema import Session, Turn
-
-    h = _harness(config)
-    total = 0
-    for i, line in enumerate(path.read_text(encoding="utf-8").splitlines()):
-        if not line.strip():
-            continue
-        d = json.loads(line)
-        s = Session(session_id=d["session_id"], date=d["date"],
-                    turns=[Turn(role=t["role"], content=t["content"]) for t in d["turns"]])
-        out = h.add_session(s)
-        total += out["cards_added"]
-        console.print(f"  [{i + 1}] {s.session_id}: +{out['cards_added']} 卡")
-    console.print(f"[bold green]完成：共写入 {total} 张记忆卡[/bold green]")
+def cmd_mcp(args) -> int:
+    _load_env_file()
+    from lmem.mcp_server import main as mcp_main
+    return mcp_main() or 0
 
 
-@app.command()
-def probe(context: int = typer.Option(0, help="附加长上下文探测的填充 token 数（0=跳过）"),
-          config: Optional[str] = typer.Option(None, "--config", "-c")):
-    """探测 GLM 端点连通性 / 时延 /（可选）长上下文能力。"""
-    from .config import load_config
-    from .probe import run_probe
-
-    run_probe(load_config(config), context_tokens=context or None)
-
-
-@eval_app.command("run")
-def eval_run(
-    data: Path = typer.Argument(..., help="LongMemEval 数据 json/jsonl 或目录"),
-    out: Path = typer.Option("runs/eval", help="输出目录"),
-    limit: Optional[int] = typer.Option(None, help="只跑前 N 题（调试用）"),
-    judge: bool = typer.Option(False, "--judge", help="跑完用 judge 模型快速判分（非官方口径）"),
-    config: Optional[str] = typer.Option(None, "--config", "-c"),
-):
-    """跑 LongMemEval 子集，输出官方格式 JSONL + 内部记录。"""
-    from .evals.longmemeval import load_questions, run_eval
-    from .pipeline.harness import MemoryHarness
-    from .config import load_config
-
-    questions = load_questions(data)
-    console.print(f"加载 {len(questions)} 题")
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    out_dir = out / stamp
-    harness = MemoryHarness(load_config(config))
-    records = run_eval(harness, questions, out_dir / "hypotheses.jsonl",
-                       limit=limit, verbose=True)
-    (out_dir / "records.json").write_text(
-        json.dumps(records, ensure_ascii=False, indent=1), encoding="utf-8")
-    console.print(f"[green]已写出：[/green]{out_dir / 'hypotheses.jsonl'}")
-
-    if judge:
-        from .evals.judge import judge_one
-        from .evals.metrics import format_report, summarize
-
-        backend = harness.backend
-        judged = []
-        for r, q in zip(records, questions[: len(records)]):
-            v = judge_one(backend, harness.cfg.judge, q["question"], r["answer"], r["hypothesis"])
-            judged.append({"question_type": r["question_type"],
-                           "verdict": v.verdict, "abstained": r["abstained"]})
-        summary = summarize(records, judged)
-        report = format_report(summary)
-        console.print(Panel(Markdown(f"```\n{report}\n```"), title="快速判分（非官方口径）"))
-        (out_dir / "report.txt").write_text(report, encoding="utf-8")
+def cmd_demo(args) -> int:
+    _load_env_file()
+    memory = make_memory(args)
+    print("[lmem demo] 载入示例记忆（无 API 也可运行）")
+    memory.ingest_text(
+        "2024-01-10 | My name is Xiaoming. I live in Beijing and I work as a software "
+        "engineer. I love hiking on weekends and my favorite color is blue.\n\n"
+        "2024-03-02 | I moved to Shanghai last month. My new job is data scientist. "
+        "Now I prefer red jackets, and I swapped hiking for running. I also adopted a "
+        "corgi named Biscuit.")
+    for q in ("Where do I live now?", "What did I use to do on weekends?",
+              "What pets do I have?"):
+        out = memory.answer(q)
+        print(f"Q: {q}\nA: {out['answer']}")
+    print("[lmem demo] 试试: lmem serve --llm mock 打开 Web GUI")
+    return 0
 
 
-def main() -> None:
-    app()
+def cmd_eval(args) -> int:
+    from systems.run_eval import main as eval_main
+    rest = [a for a in args.args if a != "--"]
+    eval_main(rest)
+    return 0
+
+
+def cmd_judge(args) -> int:
+    _load_env_file()
+    from systems.judge_official import judge_file
+    judge_file(args.hyp_file, args.ref)
+    return 0
+
+
+def cmd_probe(args) -> int:
+    _load_env_file()
+    memory = make_memory(args)
+    st = memory.stats()
+    print("LLM 协议:", st["llm"], "| 嵌入档位:", st["embed"])
+    t0 = time.time()
+    out = memory.answer("Say OK if you can hear me.")
+    print(f"生成连通: {out['answer'][:60]}  ({time.time()-t0:.1f}s)")
+    if memory.embedder is not None:
+        t0 = time.time()
+        v = memory.embedder.embed(["probe"])
+        print(f"嵌入连通: dim={len(v[0])}  ({time.time()-t0:.1f}s)")
+    else:
+        print("嵌入: none（纯词法）")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.version:
+        print("lmem 1.0.0")
+        return 0
+    if not args.cmd:
+        parser.print_help()
+        return 0
+    handlers = {"serve": cmd_serve, "api": cmd_api, "chat": cmd_chat, "mcp": cmd_mcp,
+                "demo": cmd_demo, "eval": cmd_eval, "judge": cmd_judge, "probe": cmd_probe}
+    return handlers[args.cmd](args) or 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

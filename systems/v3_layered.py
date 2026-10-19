@@ -284,7 +284,8 @@ def retrieve_atoms(store: MemoryStore, index: DenseIndex, question: str,
     # 记忆召回预算：聚合题放宽到 48，仍按混合相关性排序（不拼塞全库/全历史）
     k = 48 if info["qtype"] == "multi_session" else bm25_top_k
     bm25_hits = store.search(question, k=k, date=date)
-    dense_hits = index.search(question, allowed, k)
+    # --embed none 时无稠密通道：纯 BM25 优雅降级（V1/V4 路线）
+    dense_hits = index.search(question, allowed, k) if index is not None else []
     scores: dict[str, float] = {}
     for rank, (card, _) in enumerate(bm25_hits):
         scores[card.id] = scores.get(card.id, 0.0) + 1.0 / (60 + rank + 1)

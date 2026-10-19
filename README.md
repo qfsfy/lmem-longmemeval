@@ -24,33 +24,62 @@
 
 ## 快速开始
 
-> **环境说明**：本仓库的评测流水线只依赖轻量 Python 包，**无需 conda**——官方
-> LongMemEval 仓库的 conda 环境仅在复现其 RAG/长上下文基线时需要；本仓库只使用其
-> 数据集（MIT 许可，15MB）与判分协议（grader prompt，见诚信声明）。CUDA 仅在启用
-> 本地 llama.cpp 备用后端时用到（RTX 6GB 即可）。
+> **环境说明**：评测流水线只依赖轻量 Python 包，**无需 conda**（官方 LongMemEval 的
+> conda 环境仅在复现其 RAG/长上下文基线时需要，本仓库只用其数据集与判分协议）。
+> CUDA 仅在启用本地 llama.cpp 备用后端 / GPU 嵌入时需要。
+
+### 1️⃣ 一键安装（仓库只含源码，依赖由脚本自动安装）
 
 ```bash
-# 0) 环境（Python >= 3.10；国内建议阿里云镜像 pip install -i https://mirrors.aliyun.com/pypi/simple/）
-python -m venv .venv
-.venv/Scripts/python -m pip install -r requirements.txt
-
-# 1) 数据（hf-mirror 下载 Oracle 档，15MB）
-curl -L -o data/longmemeval/longmemeval_oracle.json \
-  "https://hf-mirror.com/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_oracle.json"
-
-# 2a) API 口径：配置 .env（见 .env.example：ZAI_CODING_KEY / DEEPSEEK_API_KEY / ZHIPU_EMBED_KEY）
-.venv/Scripts/python run.py eval --system v5 --subset 50      # 50 题分层快评
-.venv/Scripts/python run.py judge runs/v5/hyp_v5_sub50_zh.jsonl  # 官方口径判分
-# 全量: --system v5 (去掉 --subset)；嵌入后端可选 EMBED_BACKEND=fastembed|zhipu|onnx|onnx_sub
-
-# 2b) 本地口径（零 API 成本）：启动 llama-server 后加 --backend local
-scripts/start_local_server.bat
-.venv/Scripts/python run.py eval --system v5 --backend local
-
-# 3) 交互体验（含 Mock 离线模式）
-.venv/Scripts/python run.py test                                # 离线冒烟测试
-.venv/Scripts/python -m lmem.cli ui
+git clone https://github.com/qfsfy/lmem-longmemeval.git
+cd lmem-longmemeval
+scripts\install.bat --with-web --with-agent --data    # Windows
+./scripts/install.sh --with-web --with-agent --data   # Linux/macOS
 ```
+
+`--with-web`（Gradio GUI + REST）、`--with-agent`（MCP）、`--data`（下载 15MB Oracle
+数据集）为可选附加；基础依赖 8 个纯 Python 包。
+
+### 2️⃣ 启动方式总览（协议 × 嵌入档位矩阵）
+
+```
+run.bat [全局参数] <命令>            # Windows（Linux/macOS: ./run.sh）
+
+全局参数：
+  --llm {mock,openai,anthropic}  LLM 协议（默认自动探测：有 Key=openai，无=mock）
+  --llm-model M / --llm-url URL  覆盖模型与端点
+  --api-key KEY 或 ENV:NAME      密钥
+  --embed {none,small,qwen4b,zhipu,onnx,onnx_sub}
+       none    纯词法 BM25（零模型）
+       small   本地 bge-small-en-v1.5（默认，66MB 量化 ONNX，CPU）
+       qwen4b  GPU Qwen3-Embedding-4B（先 scripts/start_embed_server.bat）
+       zhipu   智谱 embedding-3 API（需 ZHIPU_EMBED_KEY）
+
+命令：demo / chat / serve / api / mcp / eval / judge / probe
+```
+
+| 场景 | 命令 |
+|---|---|
+| 无 API 离线演示 | `run.bat --llm mock demo` |
+| OpenAI 兼容协议对话 | `run.bat --llm openai chat` |
+| Anthropic 协议对话 | `run.bat --llm anthropic --llm-model claude-sonnet-4-20250514 chat` |
+| **Web GUI**（+REST AGENT 端点） | `run.bat serve --llm openai --embed qwen4b --api` |
+| GPU 嵌入服务 | `scripts\start_embed_server.bat`（Qwen3-Embedding-4B，端口 8322） |
+| LongMemEval 评测 | `run.bat eval -- --system v7 --backend zhipu` |
+| 官方口径判分 | `run.bat judge runs/v5/hyp_v5_full_zh_qe4b.jsonl` |
+
+### 3️⃣ Web GUI 与 AGENT 接入
+
+`lmem serve` 打开五页 GUI：**💬 对话**（带证据与检索元信息）、**🧠 记忆库**（浏览/搜索/清空）、
+**📥 导入记忆**（含示例数据一键载入）、**🔌 Agent 接入**、**⚙️ 状态**。
+
+电脑 AGENT 的三种标准链接方式（GUI 的「Agent 接入」页有可复制的完整配置）：
+
+| 方式 | 说明 |
+|---|---|
+| **REST API** | `POST /chat` `/memory/add` `/memory/search`，任何能发 HTTP 的 AGENT 可用（`/docs` 有 OpenAPI 文档） |
+| **MCP** | `run.bat mcp` 启动 stdio 服务；Claude Desktop / Cursor 配置见 GUI「Agent 接入」页 |
+| **OpenAI 兼容** | AGENT 侧把 `POST /chat` 作为工具调用，或在系统提示注入检索结果 |
 
 ## 架构（共享平台 + 可替换策略）
 

@@ -1,0 +1,3 @@
+# 电脑 AGENT 接入（MCP stdio 服务，lmem mcp）
+-r requirements.txt
+mcp>=1.2
