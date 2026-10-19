@@ -55,18 +55,18 @@ def main(argv: list[str] | None = None) -> None:
                  "zhipu": zhipu_config}[args.backend]()
     common = {"workers": args.workers}
     if args.system == "v1":
-        from systems.v1_lexical import run as run_v1
+        from systems.v1 import run as run_v1
         kw = {} if args.abstain_score is None else {"abstain_score": args.abstain_score}
         run_v1(questions, out, tag=tag, model_cfg=model_cfg, **kw, **common)
     elif args.system == "v2":
-        from systems.v2_dense import run as run_v2
+        from systems.v2 import run as run_v2
         gate = (0.0, 0.0) if args.abstain_score is None else (args.abstain_score, args.cos_min)
         run_v2(questions, out, tag=tag, model_cfg=model_cfg, abstain=gate, **common)
     elif args.system == "v3":
-        from systems.v3_layered import run as run_v3
+        from systems.v3 import run as run_v3
         run_v3(questions, out, tag=tag, model_cfg=model_cfg, **common)
     elif args.system == "v4":
-        from systems.v4_route import run as run_v4
+        from systems.v4 import run as run_v4
         if args.backend == "zhipu":
             run_v4(questions, out, tag=tag, model_cfg=model_cfg,
                    reasoner_cfg=zhipu_flagship_config(), **common)
@@ -74,7 +74,7 @@ def main(argv: list[str] | None = None) -> None:
             run_v4(questions, out, tag=tag, model_cfg=model_cfg,
                    use_reasoner=(args.backend == "deepseek"), **common)
     elif args.system == "v5":
-        from systems.v5_fusion import run as run_v5
+        from systems.v5 import run as run_v5
         if args.backend == "zhipu":
             run_v5(questions, out, tag=tag, model_cfg=model_cfg,
                    reasoner_cfg=zhipu_flagship_config(), **common)
@@ -82,7 +82,7 @@ def main(argv: list[str] | None = None) -> None:
             run_v5(questions, out, tag=tag, model_cfg=model_cfg,
                    use_reasoner=(args.backend == "deepseek"), **common)
     elif args.system == "v6":
-        from systems.v6_optimized import run as run_v6
+        from systems.archive.v6_optimized import run as run_v6
         if args.backend in ("zhipu", "deepseek"):
             flagship = zhipu_flagship_config() if args.backend == "zhipu" else None
             run_v6(questions, out, tag=tag, model_cfg=model_cfg,

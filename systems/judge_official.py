@@ -17,7 +17,7 @@ from pathlib import Path
 
 from openai import OpenAI
 
-from systems.v1_lexical import deepseek_config, load_env  # 复用端点配置加载
+from systems.config import load_env  # 复用端点配置加载
 
 ANSCHECK_TEMPLATES: dict[str, str] = {
     "default": (

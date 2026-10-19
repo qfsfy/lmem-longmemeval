@@ -2,7 +2,7 @@
 
 共享组件（写入/检索/提示词/查询分析/配置）已抽至 systems/{write,retrieval,prompts,
 query,config,evalkit}.py；本文件只保留 V1 的组合方式与评测入口。
-历史导入路径兼容：旧代码 `from systems.v1_lexical import X` 仍然有效（noqa re-export）。
+历史导入路径兼容：旧代码 `from systems.v1 import X` 仍然有效（noqa re-export）。
 
 技术栈选型理由见 ITERATIONS.md 迭代一。
 """
