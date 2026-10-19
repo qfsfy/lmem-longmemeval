@@ -82,6 +82,7 @@ runs/                        # 各版本 JSONL / records / 判分结果
 
 | 文档 | 内容 |
 |---|---|
+| [docs/架构设计文档.md](docs/架构设计文档.md) | **架构图、记忆数据模型、写入/更新/检索/遗忘流程、选型理由与已知局限**（交付物 #2） |
 | [ITERATIONS.md](ITERATIONS.md) | **每次迭代的技术栈选择理由、被否方案、得分与失败模式** |
 | [research/](research/) | 立项调研（基准/开源仓库/论文/幻觉抑制/harness 设计） |
 | [reports/](reports/) | 评估报告（配置、Overall、分题型、成本、失败模式） |
