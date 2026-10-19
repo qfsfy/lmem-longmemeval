@@ -23,3 +23,8 @@ runs/
 .tools/
 *.zip
 *.gguf
+
+# 本地实验文件（mem0 对照实验，不属于交付项目）
+scripts/mem0_*.py
+scripts/mem0_agent_chat.py
+运行mem0演示.bat
