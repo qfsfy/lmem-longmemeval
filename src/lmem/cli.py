@@ -79,6 +79,12 @@ def build_parser() -> argparse.ArgumentParser:
     jp.add_argument("--ref", default="data/longmemeval/longmemeval_oracle.json")
 
     sub.add_parser("probe", help="探测 LLM/嵌入端点连通性")
+    cp = sub.add_parser("connect", help="一键把记忆系统接入电脑 AGENT（Claude Desktop / Cursor）")
+    cp.add_argument("agent", choices=["claude-desktop", "cursor", "all", "status"],
+                    help="目标 AGENT；all=两者都接入；status=只查看状态")
+    cp.add_argument("--remove", action="store_true", help="移除接入（保留备份）")
+    cp.add_argument("--llm", dest="mcp_llm", default=None, help="写入 MCP 环境的 LLM 协议")
+    cp.add_argument("--embed", dest="mcp_embed", default=None, help="写入 MCP 环境的嵌入档位")
     return p
 
 
@@ -218,6 +224,25 @@ def cmd_judge(args) -> int:
     return 0
 
 
+def cmd_connect(args) -> int:
+    from lmem import autoconfig
+    if args.agent == "status":
+        for st in autoconfig.detect_all():
+            flag = "✅ 已接入" if st["configured"] else ("⚠️ 已安装未接入" if st["config_exists"] else "⚪ 未检测到")
+            print(f"{flag}  {st['name']:<16} {st['config_path']}")
+        return 0
+    agents = list(autoconfig.AGENT_NAMES) if args.agent == "all" else [args.agent]
+    for a in agents:
+        out = autoconfig.disconnect(a) if args.remove else autoconfig.connect(a, args.mcp_llm, args.mcp_embed)
+        print(f"✅ {out.get('name', a)}: {out.get('note', '')}")
+        if out.get("config_path"):
+            print(f"   配置文件: {out['config_path']}")
+        if out.get("backup"):
+            print(f"   备份: {out['backup']}")
+    print("提示: 请完全退出并重新打开 AGENT 应用后生效。状态查看: lmem connect status")
+    return 0
+
+
 def cmd_probe(args) -> int:
     _load_env_file()
     memory = make_memory(args)
@@ -245,7 +270,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 0
     handlers = {"serve": cmd_serve, "api": cmd_api, "chat": cmd_chat, "mcp": cmd_mcp,
-                "demo": cmd_demo, "eval": cmd_eval, "judge": cmd_judge, "probe": cmd_probe}
+                "demo": cmd_demo, "eval": cmd_eval, "judge": cmd_judge, "probe": cmd_probe,
+                "connect": cmd_connect}
     return handlers[args.cmd](args) or 0
 
 

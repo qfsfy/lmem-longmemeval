@@ -22,6 +22,14 @@
 ᶻ = 智谱口径（glm-5.3-flash 答题/判分，难题路由 glm-5.3），官方 grader prompt；
 另有口径D（DeepSeek）快照：V1 0.714 / V2 0.696。正式得分由项目组以 GPT-4o judge 统一复跑。
 
+## 🧭 小白三步接入（推荐新手）
+
+1. **双击 `启动记忆系统.bat`** —— 首次运行自动安装全部依赖（约 2-5 分钟），随后自动打开浏览器进入控制台；
+2. **导入记忆**：到「📥 导入记忆」页点「⬇️ 载入示例记忆」（也可以粘贴你自己的对话）；
+3. **连接 AGENT**：到「🔌 Agent 接入」页点「🔗 一键接入 Cursor / Claude Desktop」——自动把记忆系统注册进它们的 MCP 配置（自动备份原配置），重启 AGENT 后即可直接说“帮我记住……”“我之前说过什么？”。
+
+不需要手动改任何 JSON 或环境变量；命令行等价操作是 `run.bat connect cursor` / `run.bat connect claude-desktop`，`run.bat connect status` 查看状态。
+
 ## 快速开始
 
 > **环境说明**：评测流水线只依赖轻量 Python 包，**无需 conda**（官方 LongMemEval 的

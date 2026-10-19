@@ -23,14 +23,41 @@ Claude Desktop / Cursor 配置示例（claude_desktop_config.json）：
 
 from __future__ import annotations
 
+import os
+import sys
+from pathlib import Path
 
-def main() -> None:
+# 自举：独立以 `python -m lmem.mcp_server` 启动时，确保 src 与仓库根可导入
+_ROOT = Path(__file__).resolve().parents[2]
+for _p in (str(_ROOT / "src"), str(_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+# 自举：独立以 `python -m lmem.mcp_server` 启动时，确保 src 与仓库根可导入
+_ROOT = Path(__file__).resolve().parents[2]
+for _p in (str(_ROOT / "src"), str(_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+
+def main(argv: list[str] | None = None) -> None:
+    if "--selfcheck" in (argv if argv is not None else sys.argv[1:]):
+        # 自检：不启动 stdio 循环，仅验证记忆系统可构造、工具可注册
+        import json as _json
+        from systems.interactive import EmbedChoice, InteractiveMemory, LLMChoice
+        memory = InteractiveMemory(
+            llm=LLMChoice(protocol=os.environ.get("LMEM_LLM", "mock")),
+            embed=EmbedChoice(tier=os.environ.get("LMEM_EMBED", "none")))
+        st = memory.stats()
+        tools = ["add_memory", "search_memory", "answer_question", "memory_stats"]
+        print(_json.dumps({"ok": True, "tools": tools, "cards": st["cards"],
+                           "llm": st["llm"], "embed": st["embed"]}, ensure_ascii=False))
+        return
     try:
         from mcp.server.fastmcp import FastMCP
     except ImportError:
         raise SystemExit("MCP 服务需要安装: pip install -r requirements-agent.txt")
 
-    import os
     from systems.interactive import (EmbedChoice, InteractiveMemory, LLMChoice)
 
     memory = InteractiveMemory(

@@ -1,10 +1,10 @@
 """Gradio Web GUI —— 对话 / 记忆库 / 导入 / Agent 接入 / 状态 五个标签页。
 
-易用性设计：
-- `lmem serve` 一条命令起全套：GUI + REST AGENT 端点并行；
-- 无 API 时自动进入 Mock 演示模式，一键载入示例记忆即可体验全部流程；
-- 每次回答展示证据与检索元信息，可解释可审计；
-- Agent 接入页给出 REST / MCP / OpenAI 兼容三种链接方式的可复制配置。
+易用性设计（面向电脑小白）：
+- 双击 `启动记忆系统.bat` 即用：首次自动装依赖、自动开浏览器；
+- 无 API 自动进 Mock 演示模式，一键载入示例记忆即可体验全部流程；
+- Agent 接入页自动检测 Claude Desktop / Cursor，点一次按钮完成 MCP 配置写入
+  （自动备份原配置），另有自检按钮验证服务可用。
 """
 
 from __future__ import annotations
@@ -24,57 +24,10 @@ DEMO_TEXT = """2024-01-10 | My name is Xiaoming. I live in Beijing and I work as
 def launch(memory, host: str = "127.0.0.1", port: int = 7860,
            share: bool = False, api_port: Optional[int] = None) -> None:
     import gradio as gr
+    from lmem import autoconfig
 
-    st = memory.stats()
-    llm_badge = (f"🧪 Mock 演示模式（--llm mock 或未检测到密钥）"
-                 if st["llm"] == "mock" else f"🟢 LLM: {st['llm']}")
-    emb_badge = f"🧬 嵌入: {st['embed']}"
-    api_badge = (f"🔌 REST: http://127.0.0.1:{api_port}" if api_port
-                 else "🔌 REST: 未启用（--api 开启）")
-
-    # ------------------------------------------------------------ 回调
-
-    def do_chat(message: str, as_of: str, history: list):
-        if not message.strip():
-            return history, "", "", ""
-        out = memory.answer(message.strip(), as_of.strip() or None)
-        history = history + [
-            {"role": "user", "content": message},
-            {"role": "assistant", "content": out["answer"]},
-        ]
-        ev_rows = [[e.get("cite"), e.get("date"), (e.get("content") or "")[:120]]
-                   for e in out.get("evidence", [])]
-        meta = json.dumps(out.get("meta", {}), ensure_ascii=False, indent=1)
-        return history, gr.update(value=""), ev_rows, meta
-
-    def do_ingest(text: str, date: str):
-        if not text.strip():
-            return "⚠️ 请先粘贴会话文本。", _memory_table()
-        out = memory.ingest_text(text, date.strip() or None)
-        return (f"✅ 已导入 {out['sessions']} 个会话，记忆库现有 {out['cards']} 张卡片。"
-                f"（含语义原子/情景句/助手笔记）"), _memory_table()
-
-    def _memory_table(query: str = "") -> list:
-        if query.strip():
-            rows = memory.search(query, 20)
-            return [[r["id"], r["kind"], r["date"], r["content"][:160], r["score"]]
-                    for r in rows]
-        cards = memory.store.all_cards()
-        return [[c.id, c.kind, c.valid_from, c.content[:160], ""]
-                for c in cards[-50:]][::-1]
-
-    def refresh_table(query: str):
-        return _memory_table(query)
-
-    def do_reset():
-        memory.reset()
-        return "🗑️ 记忆库已清空。", _memory_table()
-
-    def load_demo():
-        return DEMO_TEXT, do_ingest(DEMO_TEXT, "")[0]
-
-    def agent_snippets(host: str, api_port: int):
-        base = f"http://{host}:{api_port}"
+    def agent_snippets(host: str, api_port: Optional[int]):
+        base = f"http://{host}:{api_port or 8000}"
         curl = (
             f"# 写入记忆\n"
             f"curl -X POST {base}/memory/add -H \"Content-Type: application/json\" "
@@ -99,12 +52,95 @@ def launch(memory, host: str = "127.0.0.1", port: int = 7860,
         }, ensure_ascii=False, indent=2)
         return curl, mcp_cfg
 
+    def _stats_md() -> str:
+        st = memory.stats()
+        by_kind = "、".join(f"{k}×{v}" for k, v in st.get("by_kind", {}).items()) or "空"
+        return (f"**记忆卡** {st['cards']} 张（active {st['active']}）｜ 分型：{by_kind}\n\n"
+                f"**LLM** {st['llm']} ｜ **嵌入** {st['embed']} ｜ 运行 {st.get('uptime_s', 0)}s")
+
+    def _memory_table(query: str = "") -> list:
+        if query.strip():
+            rows = memory.search(query, 20)
+            return [[r["id"], r["kind"], r["date"], r["content"][:160], r["score"]]
+                    for r in rows]
+        cards = memory.store.all_cards()
+        return [[c.id, c.kind, c.valid_from, c.content[:160], ""]
+                for c in cards[-50:]][::-1]
+
+    def refresh_table(query: str = ""):
+        return _memory_table(query)
+
+    def agent_status_rows():
+        return [[s["name"], s["config_path"],
+                 "✅ 已接入" if s["configured"] else
+                 ("⚠️ 已安装未接入" if s["config_exists"] else "⚪ 未检测到")]
+                for s in autoconfig.detect_all()]
+
+    curl0, mcp0 = agent_snippets(host, api_port)
+    st = memory.stats()
+    llm_badge = ("🧪 Mock 演示模式（无 API 也能完整体验）"
+                 if st["llm"] == "mock" else f"🟢 LLM: {st['llm']}")
+    emb_badge = f"🧬 嵌入: {st['embed']}"
+    api_badge = (f"🔌 REST: http://127.0.0.1:{api_port}" if api_port
+                 else "🔌 REST: 未启用（serve --api 开启）")
+    wizard_md = (
+        "### 👋 欢迎使用 LMem！三步开始管理你的长期记忆：\n"
+        "**① 载入示例记忆**（「导入记忆」页 → ⬇️ 载入示例记忆）　"
+        "**② 连接你的 AGENT**（「Agent 接入」页 → 一键接入 Claude Desktop / Cursor）　"
+        "**③ 开始对话**，或直接在 AGENT 里说「帮我记住……」") if st["cards"] == 0 else ""
+
+    # ------------------------------------------------------------ 回调
+
+    def do_chat(message: str, as_of: str, history: list):
+        if not message.strip():
+            return history, "", "", "", _stats_md()
+        out = memory.answer(message.strip(), as_of.strip() or None)
+        history = history + [
+            {"role": "user", "content": message},
+            {"role": "assistant", "content": out["answer"]},
+        ]
+        ev_rows = [[e.get("cite"), e.get("date"), (e.get("content") or "")[:120]]
+                   for e in out.get("evidence", [])]
+        meta = json.dumps(out.get("meta", {}), ensure_ascii=False, indent=1)
+        return history, "", ev_rows, meta, _stats_md()
+
+    def do_ingest(text: str, date: str):
+        if not text.strip():
+            return "⚠️ 请先粘贴会话文本。", _memory_table(), _stats_md()
+        out = memory.ingest_text(text, date.strip() or None)
+        return (f"✅ 已导入 {out['sessions']} 个会话，记忆库现有 {out['cards']} 张卡片。",
+                _memory_table(), _stats_md())
+
+    def do_reset():
+        memory.reset()
+        return "🗑️ 记忆库已清空。", _memory_table()
+
+    def load_demo():
+        msg, _, _ = do_ingest(DEMO_TEXT, "")
+        return DEMO_TEXT, msg, _stats_md()
+
+    def ac_connect(agent: str):
+        out = autoconfig.connect(agent)
+        note = (f"✅ {out['name']} 接入成功！配置已写入 `{out['config_path']}`"
+                f"（原配置已自动备份）。请**完全退出并重新打开**该应用后生效。")
+        return note, agent_status_rows(), *agent_snippets(host, api_port)
+
+    def ac_remove(agent: str):
+        out = autoconfig.disconnect(agent)
+        return out["note"], agent_status_rows(), *agent_snippets(host, api_port)
+
+    def ac_selfcheck():
+        return ("```\n" + autoconfig.selfcheck_text(
+            llm=memory.stats()["llm"], embed="none") + "\n```")
+
     # ------------------------------------------------------------ 界面
     with gr.Blocks(title="LMem · 长交互式AI记忆系统") as demo:
         gr.Markdown(
             f"# 🧠 LMem · 长交互式AI记忆系统\n"
-            f"{llm_badge}　{emb_badge}　{api_badge}　"
-            f"📚 记忆卡 {st['cards']} 张")
+            f"{llm_badge}　{emb_badge}　{api_badge}")
+        stats_md = gr.Markdown(_stats_md())
+        if wizard_md:
+            gr.Markdown(wizard_md)
         with gr.Tabs():
             with gr.Tab("💬 对话"):
                 chat = gr.Chatbot(height=380,
@@ -117,17 +153,18 @@ def launch(memory, host: str = "127.0.0.1", port: int = 7860,
                 gr.Markdown("**引用证据**")
                 ev = gr.Dataframe(headers=["cite", "日期", "内容"], wrap=True)
                 meta = gr.Textbox(label="检索元信息", interactive=False)
-                send.click(do_chat, [q, as_of, chat], [chat, q, ev, meta])
-                q.submit(do_chat, [q, as_of, chat], [chat, q, ev, meta])
+                send.click(do_chat, [q, as_of, chat], [chat, q, ev, meta, stats_md])
+                q.submit(do_chat, [q, as_of, chat], [chat, q, ev, meta, stats_md])
 
             with gr.Tab("🧠 记忆库"):
-                with gr.Row():
-                    stats_md = gr.Markdown(_stats_md(memory))
-                    reset_btn = gr.Button("🗑️ 清空记忆库", variant="stop")
                 search = gr.Textbox(label="搜索记忆", placeholder="关键词/短语后回车")
                 table = gr.Dataframe(headers=["id", "kind", "日期", "内容", "分数"],
                                      wrap=True, value=_memory_table())
+                with gr.Row():
+                    search2_btn = gr.Button("🔍 搜索")
+                    reset_btn = gr.Button("🗑️ 清空记忆库", variant="stop")
                 search.submit(refresh_table, search, table)
+                search2_btn.click(refresh_table, search, table)
                 reset_btn.click(do_reset, None, [stats_md, table])
 
             with gr.Tab("📥 导入记忆"):
@@ -137,47 +174,49 @@ def launch(memory, host: str = "127.0.0.1", port: int = 7860,
                 date = gr.Textbox(label="默认会话日期（可选，YYYY-MM-DD）")
                 with gr.Row():
                     imp_btn = gr.Button("导入", variant="primary")
-                    demo_btn = gr.Button("载入示例记忆")
+                    demo_btn = gr.Button("⬇️ 载入示例记忆", variant="primary")
                 imp_out = gr.Markdown()
-                imp_btn.click(do_ingest, [txt, date], [imp_out, table])
-                demo_btn.click(load_demo, None, [txt, imp_out])
+                imp_btn.click(do_ingest, [txt, date], [imp_out, table, stats_md])
+                demo_btn.click(load_demo, None, [txt, imp_out, stats_md])
 
             with gr.Tab("🔌 Agent 接入"):
                 gr.Markdown(
-                    "### 电脑 AGENT 链接方式\n"
-                    "三种标准方式把本记忆系统接入你的 AGENT / 工具链：\n"
-                    "**① REST API** —— 任何能发 HTTP 的 AGENT/脚本；\n"
-                    "**② MCP** —— Claude Desktop / Cursor 等支持 Model Context Protocol 的客户端；\n"
-                    "**③ OpenAI 兼容** —— 端点协议说明。")
+                    "### 电脑 AGENT 一键接入\n"
+                    "自动检测你机器上的 AGENT 应用，点一次按钮即把记忆系统注册进它的 MCP 配置"
+                    "（自动备份原配置）。接入后，在 AGENT 里直接说「帮我记住……」"
+                    "「我之前说过什么？」即可管理长期记忆。")
+                status_table = gr.Dataframe(
+                    headers=["AGENT", "配置文件", "状态"], wrap=True,
+                    value=agent_status_rows())
                 with gr.Accordion("① REST API（curl 示例，可复制）", open=True):
-                    curl_box, mcp_box = agent_snippets(host, api_port or 8000)
-                    gr.Code(curl_box, language="shell")
-                with gr.Accordion("② MCP 配置（claude_desktop_config.json / Cursor）", open=True):
-                    gr.Code(mcp_box, language="json")
+                    curl_code = gr.Code(curl0, language="shell")
+                with gr.Accordion("② MCP 配置（等效写入内容，可复制）", open=True):
+                    mcp_code = gr.Code(mcp0, language="json")
                     gr.Markdown(
-                        f"MCP 以 stdio 方式启动：`{sys.executable} -m lmem.mcp_server`\n"
-                        f"提供工具：`add_memory` / `search_memory` / `answer_question` / `memory_stats`")
+                        "MCP 以 stdio 方式启动：`python -m lmem.mcp_server`\n"
+                        "提供工具：`add_memory` / `search_memory` / `answer_question` / `memory_stats`")
                 with gr.Accordion("③ OpenAI 兼容说明", open=False):
                     gr.Markdown(
                         "记忆系统本身不模拟 OpenAI Chat 端点；AGENT 若走 OpenAI 协议，"
-                        "推荐做法是：AGENT 侧把 `POST /chat` 当作工具调用（等价 function calling），"
-                        "或在 AGENT 的系统提示中注入 `GET /stats` 与 `POST /memory/search` 的检索结果。")
+                        "推荐把 `POST /chat` 当作工具调用（等价 function calling），"
+                        "或在 AGENT 的系统提示中注入 `POST /memory/search` 的检索结果。")
+                with gr.Row():
+                    btn_cd = gr.Button("🔗 一键接入 Claude Desktop")
+                    btn_cur = gr.Button("🔗 一键接入 Cursor")
+                    btn_chk = gr.Button("🩺 运行自检")
+                    btn_rm = gr.Button("解除接入")
+                ac_msg = gr.Markdown()
+                outputs = [ac_msg, status_table, curl_code, mcp_code]
+                btn_cd.click(ac_connect, [gr.State("claude-desktop")], outputs)
+                btn_cur.click(ac_connect, [gr.State("cursor")], outputs)
+                btn_rm.click(ac_remove, [gr.State("claude-desktop")], outputs)
+                btn_chk.click(ac_selfcheck, None, ac_msg)
 
             with gr.Tab("⚙️ 状态"):
-                gr.Markdown(lambda: _stats_md(memory))
+                stats_page = gr.Markdown(_stats_md())
+                demo.load(_stats_md, None, stats_page)
 
-        demo.load(lambda: _stats_md(memory), None, stats_md)
+        demo.load(_stats_md, None, stats_md)
 
-    def _stats_md_local():
-        return _stats_md(memory)
-
-    import gradio as _g  # noqa: F401
     demo.launch(server_name=host, server_port=port, inbrowser=True, share=share,
                 show_error=True, quiet=False)
-
-
-def _stats_md(memory) -> str:
-    st = memory.stats()
-    by_kind = "、".join(f"{k}×{v}" for k, v in st.get("by_kind", {}).items()) or "空"
-    return (f"**记忆卡** {st['cards']} 张（active {st['active']}）｜ 分型：{by_kind}\n\n"
-            f"**LLM** {st['llm']} ｜ **嵌入** {st['embed']} ｜ 运行 {st.get('uptime_s', 0)}s")
