@@ -42,7 +42,7 @@ def main(argv: list[str] | None = None) -> None:
         tag_parts.append("zh")
     if args.system in ("v2", "v3", "v5", "v6", "v8"):
         from systems.embedders import probe_default_tier
-        emb = os.environ.get("EMBED_BACKEND", "auto")
+        emb = os.environ.get("EMBED_BACKEND", "qwen4b")
         tier = probe_default_tier() if emb == "auto" else emb
         tag_parts.append({"llamacpp": "qe4b", "qwen4b": "qe4b", "auto": "qe4b",
                           "small": "sm", "fastembed": "sm"}.get(tier, tier[:6]))

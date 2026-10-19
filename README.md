@@ -58,10 +58,10 @@ run.bat [全局参数] <命令>            # Windows（Linux/macOS: ./run.sh）
   --llm {mock,openai,anthropic}  LLM 协议（默认自动探测：有 Key=openai，无=mock）
   --llm-model M / --llm-url URL  覆盖模型与端点
   --api-key KEY 或 ENV:NAME      密钥
-  --embed {none,small,qwen4b,zhipu,onnx,onnx_sub}
-       auto    默认：GPU 服务在线用 Qwen3-Embedding-4B，离线自动降级 bge-small(CPU)
-       qwen4b  GPU Qwen3-Embedding-4B（先 scripts/start_embed_server.bat）
-       small   本地 bge-small-en-v1.5（66MB 量化 ONNX，CPU 子进程，降级档）
+  --embed {qwen4b,small,auto,none,zhipu,onnx,onnx_sub}
+       qwen4b  默认：GPU Qwen3-Embedding-4B（安装脚本默认下载；先 scripts/start_embed_server.bat 启动）
+       small   bge-small-en-v1.5（66MB 量化 ONNX，CPU 子进程；认为 4B 开销过大时的显式降级档）
+       auto    探测：GPU 服务在线用 qwen4b，离线自动降级 small
        none    纯词法 BM25（零模型）
        zhipu   智谱 embedding-3 API（需 ZHIPU_EMBED_KEY）
 

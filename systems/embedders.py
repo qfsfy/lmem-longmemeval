@@ -230,6 +230,11 @@ class LlamaCppEmbedder:
         from openai import OpenAI
         self.base_url = base_url or os.environ.get(
             "LLAMACPP_EMBED_URL", "http://127.0.0.1:8322/v1")
+        if not embed_server_alive(self.base_url):
+            raise RuntimeError(
+                "GPU 嵌入服务未启动（默认档位 qwen4b）。二选一：\n"
+                "  1) 启动：scripts/start_embed_server.bat（需先 scripts/install.bat 下载模型）\n"
+                "  2) 降级：--embed small（bge-small CPU 子进程，本地零开销）")
         self.model = model
         self.name = f"llamacpp-{model}"
         self._client = OpenAI(base_url=self.base_url, api_key="EMPTY", timeout=300)
@@ -306,15 +311,16 @@ def probe_default_tier() -> str:
 
 
 def make_embedder():
-    """默认（EMBED_BACKEND 未设/auto）：Qwen3-Embedding-4B GPU 优先，
-    GPU 嵌入服务不在线时自动降级 bge-small CPU 子进程（本地开销兜底）。
-    显式档位：qwen4b / small / fastembed / zhipu / onnx / onnx_sub / none。
+    """默认（EMBED_BACKEND 未设）= Qwen3-Embedding-4B（GPU）——是否因开销改用
+    bge-small 由用户显式决定（--embed small / EMBED_BACKEND=small）。
+    服务不在线时快速失败并给出启动指引（不静默降级）。
+    显式档位：qwen4b / small / fastembed / auto(探测降级) / zhipu / onnx / onnx_sub / none。
     """
     import os
-    backend = os.environ.get("EMBED_BACKEND", "auto")
+    backend = os.environ.get("EMBED_BACKEND", "qwen4b")
     if backend == "auto":
         backend = probe_default_tier()
-        print(f"[embed] 默认档位解析为 {backend}（EMBED_BACKEND=auto）", flush=True)
+        print(f"[embed] auto 档位解析为 {backend}", flush=True)
     if backend in ("none",):
         return None
     if backend == "zhipu":

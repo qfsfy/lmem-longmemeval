@@ -52,16 +52,17 @@ class LLMChoice:
 
 @dataclass
 class EmbedChoice:
-    tier: str = "auto"              # auto(默认qwen4b,降级small) | none | small | qwen4b | zhipu | onnx | onnx_sub
+    tier: str = "qwen4b"            # 默认 GPU 4B；开销大由用户显式改 small/auto（见 embedders）
     url: Optional[str] = None       # qwen4b 的 llama-server 地址
 
 
 def resolve_embedder(choice: EmbedChoice):
     from systems.embedders import (LlamaCppEmbedder, SubprocessEmbedder,
                                    ZhipuEmbedder, make_embedder)
-    if choice.tier in ("none", "small", "qwen4b", "zhipu", "onnx", "onnx_sub"):
+    if choice.tier in ("none", "small", "qwen4b", "zhipu", "onnx", "onnx_sub", "auto",
+                       "fastembed"):
         os.environ["EMBED_BACKEND"] = choice.tier
-    elif choice.tier != "auto":
+    else:
         raise ValueError(f"未知嵌入档位: {choice.tier}")
     return make_embedder()
     if choice.tier == "zhipu":
