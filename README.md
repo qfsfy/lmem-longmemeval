@@ -17,7 +17,8 @@
 | V4 路由+恢复 | 读取端两杠杆 | 同 V1 | 同 V1 | 题型路由旗舰 + 假拒答 two-pass 捞回 | 全量 0.820ᶻ |
 | V5 融合旗舰 | V3 × V4 | 双层原子 | 混合 + 去重 | 路由 + 恢复 | 全量 0.898ᶻ |
 | V7 GPU稠密升级 | V5 + Qwen3-Embedding-4B | 同 V5 | Qwen3-Embedding-4B(GPU) + RRF | 同 V5 | 全量 **0.906**ᶻ |
-| V8.2 时序确定性 | V7 + 条件时间线 + 校准路由 | 同 V5 | 同 V7 | + 确定性时间线(仅temporal/ku) + ku走flash | sub120 **0.900**（vs V5 同集 0.842，+5.8pt） |
+| V8.2 时序确定性 | V7 + 条件时间线 + 校准路由 | 同 V5 | 同 V7 | + 确定性时间线(仅temporal/ku) + ku走flash | sub120 0.900（vs V5 同集 0.842） |
+| **V8.2 + 8B 嵌入（最佳交付）** | V8.2 + Qwen3-Embedding-8B | 同 V5 | **Qwen3-Embedding-8B(GPU,8323)** | 同 V8.2 | 全量 **0.922**ᶻ（--embed qwen8b） |
 | V6 优化尝试 | 核验 + 偏好个性化 | 同 V5 | 同 V5（V6.0 曾试 embedding-3） | 路由 + 恢复 + 证据核验 | V6.0 0.838 / V6.1 0.892 / V6.2 0.894ᶻ——未超 V5，**交付 V5** |
 
 ᶻ = 智谱口径（glm-5.3-flash 答题/判分，难题路由 glm-5.3），官方 grader prompt；
