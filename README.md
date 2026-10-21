@@ -125,6 +125,7 @@ runs/                        # 各版本 JSONL / records / 判分结果
 |---|---|
 | [docs/架构设计文档.md](docs/架构设计文档.md) | **架构图、记忆数据模型、写入/更新/检索/遗忘流程、选型理由与已知局限**（交付物 #2） |
 | [docs/接口文档.md](docs/接口文档.md) | **全部公开接口**：平台层/共享层/版本层/交互门面/REST/MCP/autoconfig/评测协议（解耦重构后） |
+| [docs/使用说明书.md](docs/使用说明书.md) | **详尽使用说明书**：安装/三种入口/桌面版与Web GUI/Agent接入/记忆管理/模型切换/评测复现/FAQ |
 | [ITERATIONS.md](ITERATIONS.md) | **每次迭代的技术栈选择理由、被否方案、得分与失败模式** |
 | [research/](research/) | 立项调研（基准/开源仓库/论文/幻觉抑制/harness 设计） |
 | [reports/](reports/) | 评估报告（配置、Overall、分题型、成本、失败模式） |
