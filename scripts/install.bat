@@ -6,7 +6,8 @@ REM   --with-agent   MCP（电脑 AGENT 接入）依赖
 REM   --data         下载 LongMemEval Oracle 数据集（15MB）
 REM   --no-gpu-embed 跳过 GPU 嵌入栈（llama.cpp + Qwen3-Embedding-4B 约 4.9GB；
 REM                  默认下载——是否使用由运行时 --embed 决定，开销大小交给你）
-setlocal enabledelayedexpansion
+setlocal
+set PYTHONIOENCODING=utf-8 enabledelayedexpansion
 cd /d %~dp0..
 
 set EXTRA=

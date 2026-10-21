@@ -1,3 +1,4 @@
+set PYTHONIOENCODING=utf-8
 @echo off
 chcp 65001 >nul
 title LMem 长交互式AI记忆系统

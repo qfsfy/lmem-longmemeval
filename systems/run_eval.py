@@ -14,7 +14,8 @@ from systems.evalkit import stratified_subset
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="LongMemEval Oracle 评测驱动")
-    ap.add_argument("--system", default="v1", choices=["v1", "v2", "v3", "v4", "v5", "v6"])
+    ap.add_argument("--system", default="v1",
+                    choices=["v1", "v2", "v3", "v4", "v5", "v6", "v8"])
     ap.add_argument("--backend", default="deepseek",
                     choices=["deepseek", "local", "zhipu"],
                     help="zhipu=智谱 coding plan（glm-5.3-flash 答题/判分, glm-5.3 路由）")
@@ -83,6 +84,22 @@ def main(argv: list[str] | None = None) -> None:
                    use_reasoner=(args.backend == "deepseek"), **common)
     elif args.system == "v6":
         from systems.archive.v6_optimized import run as run_v6
+        if args.backend == "zhipu":
+            from systems.config import zhipu_flagship_config
+            run_v6(questions, out, tag=tag, model_cfg=model_cfg,
+                   flagship_cfg=zhipu_flagship_config(), **common)
+        else:
+            run_v6(questions, out, tag=tag, model_cfg=model_cfg, **common)
+    elif args.system == "v8":
+        from systems.v8 import run as run_v8
+        flagship = None
+        if args.backend == "zhipu":
+            flagship = zhipu_flagship_config()
+        elif args.backend == "deepseek":
+            from systems.config import make_reasoner_cfg
+            flagship = make_reasoner_cfg(model_cfg)
+        run_v8(questions, out, tag=tag, model_cfg=model_cfg,
+               flagship_cfg=flagship, **common)
         if args.backend in ("zhipu", "deepseek"):
             flagship = zhipu_flagship_config() if args.backend == "zhipu" else None
             run_v6(questions, out, tag=tag, model_cfg=model_cfg,
