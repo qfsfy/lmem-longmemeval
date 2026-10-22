@@ -500,8 +500,7 @@ function bind() {
         not_configured: '未配置密钥：当前为离线演示模式。',
       }[r.llm?.status];
       if (tip) lines.push(`建议   ：${tip}`);
-      log.textContent = lines.join('
-');
+      log.textContent = lines.join('\n');
       setStatus(`API：${r.llm_summary}`);
     } catch (e) {
       log.textContent = `探测失败：${e.message || e}`;
