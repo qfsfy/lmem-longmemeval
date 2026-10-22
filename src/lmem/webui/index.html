@@ -111,8 +111,10 @@
             <span class="ef-field" id="active-profile">当前连接 │ —</span></h2>
           <p class="ef-actions">
             <button class="ef-btn go" id="btn-new-profile" type="button">新建连接</button>
-            <button class="ef-btn" id="btn-test" type="button">测试连接</button>
+            <button class="ef-btn" id="btn-test" type="button">测试连接（当前激活）</button>
+            <button class="ef-btn" id="btn-api-status" type="button">API 状态</button>
           </p>
+          <pre class="log" id="apistatus-log" hidden></pre>
           <ul class="ef-rows" id="profiles"></ul>
           <p class="ef-notice" id="link-notice" data-flag="注意" hidden></p>
         </section>
@@ -139,13 +141,18 @@
               </select>
             </label>
             <label class="field"><span>Base URL</span><input id="pf-url" placeholder="https://api.deepseek.com/v1" autocomplete="off" /></label>
-            <label class="field"><span>模型名</span><input id="pf-model" placeholder="留空按协议默认" autocomplete="off" /></label>
+            <label class="field"><span>模型名</span><input id="pf-model" placeholder="留空按协议默认" list="dl-models" autocomplete="off" />
+              <datalist id="dl-models"></datalist>
+              <small id="pf-models-msg">点「查询模型」从端点拉取可用列表；不支持则直接输入</small></label>
             <label class="field"><span>密钥</span><input id="pf-key" type="password" placeholder="明文或 ENV:变量名（推荐）" autocomplete="off" />
               <small>支持 ENV:VARNAME 引用环境变量，避免明文落盘；留空沿用 .env 回退。</small></label>
             <p class="ef-actions">
               <button class="ef-btn go" type="submit">保存</button>
+              <button class="ef-btn" type="button" id="btn-list-models">查询模型</button>
+              <button class="ef-btn" type="button" id="btn-check-draft">测试连接</button>
               <button class="ef-btn" type="button" id="btn-cancel-edit">取消</button>
             </p>
+            <p class="ef-notice" id="pf-check-msg" data-flag="结果" hidden></p>
           </form>
         </section>
 

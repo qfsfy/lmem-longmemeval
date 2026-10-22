@@ -4,7 +4,7 @@
 架构：本地 HTTP 服务（stdlib，仅监听 127.0.0.1）托管 webui/ 静态文件 +
 JSON API；界面用 pywebview 包成桌面窗口（推荐，装了 WebView2 即原生窗口），
 未安装时自动回退系统浏览器。业务逻辑复用 InteractiveMemory /
-apiprofiles / autoconfig，与 tkinter 版 (lmem.nativeui) 完全同源。
+apiprofiles / autoconfig。
 
 启动：LMem桌面版.bat（或 .venv\\Scripts\\python -m lmem.desktop）
 可选依赖：pip install -r requirements-desktop.txt   # pywebview
@@ -274,6 +274,56 @@ class State:
         apiprofiles.save_state(self.profiles, self.active_name, self.embed_tier)
 
     # ------------------------------------------------------------ 测试
+    def check_draft(self, draft: dict) -> dict:
+        """用表单草稿（未保存）直接测试 API 连接：分类诊断 + 建议。"""
+        from systems.config import load_env
+        from systems.health import check_llm
+        load_env()
+        proto = draft.get("protocol") or "openai"
+        key = (draft.get("api_key") or "").strip()
+        h = check_llm(proto, (draft.get("base_url") or "").strip() or None,
+                      key or None, (draft.get("model") or "").strip() or None)
+        return h.as_dict() | {"summary": h.summary()}
+
+    def list_models(self, draft: dict) -> dict:
+        """查询端点可用模型列表；失败返回 ok=False（前端降级为手输）。"""
+        from systems.config import load_env
+        from systems.health import list_models
+        load_env()
+        url = (draft.get("base_url") or "").strip()
+        key = (draft.get("api_key") or "").strip()
+        if not url:
+            return {"ok": False, "models": [], "message": "请先填写 Base URL"}
+        models = list_models(url, key or None)
+        if models:
+            return {"ok": True, "models": models,
+                    "message": f"查到 {len(models)} 个模型，点击模型名输入框选择"}
+        return {"ok": False, "models": [],
+                "message": "端点不提供模型查询，请直接输入模型名"}
+
+    def api_status(self) -> dict:
+        """API 可用性报告（限流/余额/密钥/网络分类 + 嵌入 + 降级链）。"""
+        import os
+        with self.lock:
+            from systems.config import load_env
+            from systems.health import health_report
+            load_env()
+            profile = self.active_profile()
+            c = profile.to_llm_choice()
+            key = c.api_key
+            if not key:
+                for env in (("ZAI_CODING_KEY", "DEEPSEEK_API_KEY")
+                            if c.protocol == "openai"
+                            else ("ANTHROPIC_API_KEY",)):
+                    if os.environ.get(env):
+                        key = f"ENV:{env}"
+                        break
+            r = health_report(c.protocol, c.base_url, key, c.model)
+            mem = self.memory.stats() if self.memory else {}
+            r["degraded_to"] = mem.get("degraded_to", "")
+            r["llm_status"] = mem.get("llm_status", "")
+            return r
+
     def test_connection(self) -> dict:
         import os
         with self.lock:
@@ -435,6 +485,12 @@ def make_handler() -> type:
                     self._json(STATE.set_embed(body.get("tier") or ""))
                 elif u.path == "/api/test":
                     self._json(STATE.test_connection())
+                elif u.path == "/api/profiles/check":
+                    self._json(STATE.check_draft(body.get("draft") or {}))
+                elif u.path == "/api/profiles/models":
+                    self._json(STATE.list_models(body.get("draft") or {}))
+                elif u.path == "/api/status":
+                    self._json(STATE.api_status())
                 elif u.path == "/api/agents/connect":
                     agent = body.get("agent") or ""
                     profile = STATE.active_profile()

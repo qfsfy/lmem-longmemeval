@@ -214,6 +214,10 @@ function openEditor(p, originalName) {
   $('#pf-url').value = p ? p.base_url : '';
   $('#pf-model').value = p ? p.model : '';
   $('#pf-key').value = '';
+  $('#dl-models').innerHTML = '';
+  $('#pf-models-msg').textContent =
+    '点「查询模型」从端点拉取可用列表；不支持则直接输入';
+  const cm = $('#pf-check-msg'); cm.hidden = true; cm.textContent = '';
   $('#panel-editor').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
@@ -426,6 +430,84 @@ function bind() {
 
   $('#btn-new-profile').onclick = () => openEditor(null);
   $('#btn-cancel-edit').onclick = () => { $('#panel-editor').hidden = true; };
+
+  // —— 表单草稿：查询模型（datalist 下拉；失败降级手输）——
+  $('#btn-list-models').onclick = async () => {
+    const msg = $('#pf-models-msg');
+    msg.textContent = '查询中…';
+    try {
+      const out = await api('/api/profiles/models', { draft: {
+        base_url: $('#pf-url').value.trim(),
+        api_key: $('#pf-key').value.trim(),
+      } });
+      if (out.ok) {
+        $('#dl-models').innerHTML =
+          out.models.map(m => `<option value="${m}"></option>`).join('');
+        const cur = $('#pf-model').value.trim();
+        if (!cur || !out.models.includes(cur)) {
+          const pick = out.models.includes('deepseek-chat') ? 'deepseek-chat'
+            : out.models.includes('glm-5.3-flash') ? 'glm-5.3-flash'
+            : out.models[0];
+          $('#pf-model').value = pick;
+        }
+        msg.textContent = `✅ ${out.message}（输入框可下拉选择或继续手输）`;
+      } else {
+        msg.textContent = `⚠ ${out.message}`;
+      }
+    } catch (e) { msg.textContent = `查询失败：${e.message || e}`; }
+  };
+
+  // —— 表单草稿：测试连接（分类诊断，未保存即可测）——
+  $('#btn-check-draft').onclick = async () => {
+    const cm = $('#pf-check-msg');
+    cm.hidden = false; cm.textContent = '测试中…'; cm.dataset.flag = '结果';
+    try {
+      const out = await api('/api/profiles/check', { draft: {
+        protocol: $('#pf-protocol').value,
+        base_url: $('#pf-url').value.trim(),
+        api_key: $('#pf-key').value.trim(),
+        model: $('#pf-model').value.trim(),
+      } });
+      cm.dataset.flag = out.status === 'ok' ? '成功' : '失败';
+      cm.textContent = out.summary + (out.status === 'ok' ? '' :
+        `（HTTP ${out.http_code ?? '—'}${out.detail ? ' · ' + out.detail.slice(0, 80) : ''}）`);
+    } catch (e) {
+      cm.dataset.flag = '失败';
+      cm.textContent = `测试失败：${e.message || e}`;
+    }
+  };
+
+  // —— API 状态（当前激活连接的可用性/降级链报告）——
+  $('#btn-api-status').onclick = async () => {
+    const log = $('#apistatus-log');
+    log.hidden = false; log.textContent = '探测中…';
+    setStatus('探测 API 状态…', true);
+    try {
+      const r = await api('/api/status', {});
+      const lines = [
+        `LLM    ：${r.llm_summary}`,
+        `备用   ：${r.fallback?.available
+          ? '✅ DeepSeek（主端点失败自动切换，熔断 5 分钟）' : '⚪ 未配置'}`,
+      ];
+      if (r.embed_summary) lines.push(`嵌入   ：${r.embed_summary}`);
+      if (r.degraded_to) lines.push(`⚠ 降级中：${r.degraded_to}（${(r.llm_status || '').slice(0, 60)}）`);
+      const tip = {
+        rate_limited: '限流中：等待重置时刻；期间写入自动走备用/规则兜底。',
+        insufficient_balance: '余额不足：请充值或更换 Key。',
+        auth_error: '密钥无效：请检查连接配置中的密钥。',
+        network_error: '网络不通：检查代理/防火墙；写入会自动降级。',
+        model_error: '模型名错误：在编辑连接里点「查询模型」获取可用列表。',
+        not_configured: '未配置密钥：当前为离线演示模式。',
+      }[r.llm?.status];
+      if (tip) lines.push(`建议   ：${tip}`);
+      log.textContent = lines.join('
+');
+      setStatus(`API：${r.llm_summary}`);
+    } catch (e) {
+      log.textContent = `探测失败：${e.message || e}`;
+      setStatus('API 状态探测失败');
+    }
+  };
 
   document.querySelectorAll('#presets .ef-chip').forEach((c) => {
     c.onclick = () => {

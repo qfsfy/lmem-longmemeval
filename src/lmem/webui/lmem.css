@@ -219,3 +219,10 @@ main {
 :root[data-theme='dark'] .log {
   color: var(--ef-ink);
 }
+
+
+/* ---------- 总览布局修正（2026-10-22）：下方组件删除后整体偏上 ----------
+   orbit 网格内容垂直居中 + hub 与面板行之间恢复呼吸感，视觉重心回正 */
+#page-overview .orbit { align-content: center; }
+#page-overview .hub { margin-bottom: clamp(0.75rem, 2.5vh, 1.75rem); }
+#page-overview .board { padding-top: clamp(0.5rem, 2vh, 1.5rem); }
