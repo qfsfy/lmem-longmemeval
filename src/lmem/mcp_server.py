@@ -122,20 +122,69 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     def _api_error_text(exc: Exception, action: str) -> str:
-        """把 API 层失败翻译成 agent 可读、可转述的诊断文本（不静默吞错）。"""
+        """把一切"用户可通过配置解决"的失败翻译成 agent 可读、可转述的
+        诊断文本（分类 + 具体配置建议）。绝不静默吞错。
+
+        设计约定（2026-10-22 泛化）：返回前缀 [API_ERROR:分类]；
+        agent 应将建议部分原样转告用户。分类覆盖：限流/余额/密钥/模型名/
+        嵌入服务/配置缺失/网络/未知。
+        """
         from systems.interactive import InteractiveMemory
         cls = type(exc).__name__
-        detail = str(exc)[:160]
+        msg = str(exc)
+        detail = msg[:160]
+        st = memory.stats()
+        degraded = st.get("degraded_to", "")
+
+        def _wrap(kind: str, advice: str) -> str:
+            extra = f"（已自动降级 {degraded}，本次{action}可能仍部分成功）" if degraded else ""
+            return (f"[API_ERROR:{kind}] {cls}: {detail}{extra}\n"
+                    f"建议（请转告用户）：{advice}")
+
+        # 嵌入服务类（GPU 服务未启动 / 档位不可用）
+        if "嵌入服务未启动" in msg or "embed" in cls.lower():
+            return _wrap("嵌入服务",
+                         "两种解决方式任选：① 运行 scripts/start_embed_server.bat"
+                         "（4B）或 start_embed8b_server.bat（8B）后重试；"
+                         "② 告知用户改用 --embed small（CPU 降级档）或 --embed auto。")
+        # 余额不足
+        if "402" in msg or "balance" in msg.lower() or "Insufficient" in msg:
+            return _wrap("余额不足",
+                         "API 账户余额不足：请用户充值或更换 API Key（.env / 连接配置）。"
+                         "期间写入会自动走备用供应商或规则兜底。")
+        # 限流
+        if "429" in msg or "RateLimit" in cls or "1308" in msg:
+            reset = ""
+            import re as _re
+            m = _re.search(r"(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?)", msg)
+            if m:
+                reset = f"重置时刻约 {m.group(1)}。"
+            return _wrap("限流",
+                         f"端点限流中，{reset}可调用 api_status 查看实时状态；"
+                         "等待重置前不要连续重试写操作，期间写入自动走备用/规则兜底。")
+        # 认证
+        if "401" in msg or "403" in msg or "auth" in cls.lower() or "Unauthorized" in msg:
+            return _wrap("密钥无效",
+                         "API Key 无效或过期：请检查 .env / 连接配置中的密钥"
+                         "（支持 ENV:变量名 引用），修正后重启系统。")
+        # 模型名/参数
+        if "400" in msg or "model" in msg.lower()[:80] and "not" in msg.lower():
+            return _wrap("模型或参数错误",
+                         "模型名可能不被端点支持：请用户在新建连接时点「查询模型」"
+                         "获取可用列表，或改用端点默认模型（DeepSeek→deepseek-chat，"
+                         "智谱→glm-5.3-flash）。")
+        # 未配置
+        if "未配置" in msg or "not_configured" in msg or "ZHIPU_EMBED_KEY" in msg:
+            return _wrap("配置缺失", str(exc)[:200] + "——请用户在 .env 中补上对应配置。")
+        # 网络/连接（含可降级的 infra 族）
         if InteractiveMemory._is_infra_error(exc):
-            st = memory.stats()
-            extra = ""
-            if st.get("degraded_to"):
-                extra = f"（已自动降级 {st['degraded_to']}，本次{action}可能仍部分成功）"
-            return (f"[API_ERROR:限流或连接失败] {cls}: {detail}{extra}。"
-                    "建议：调用 api_status 查看端点状态；稍后重试本操作；"
-                    "若持续失败请告知用户检查 API 配额/网络。")
-        return (f"[API_ERROR] {cls}: {detail}。"
-                "建议：调用 api_status 诊断；检查输入与模型配置。")
+            return _wrap("限流或连接失败",
+                         "调用 api_status 查看端点状态；检查网络/代理；稍后重试。"
+                         "写入会自动降级（备用供应商→规则情景卡）。")
+        # 未知
+        return _wrap("未知错误",
+                     "调用 api_status 诊断；检查输入与连接配置；"
+                     "若持续出现请把上方错误信息反馈给用户/开发者。")
 
     mcp = FastMCP("lmem-memory")
 

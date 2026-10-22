@@ -185,3 +185,31 @@ def health_report(protocol: str, base_url: str | None, api_key: str | None,
             "provider": "deepseek" if fallback_available() else "",
         },
     }
+
+
+def list_models(base_url: str, api_key: str | None,
+                timeout: float = 15.0) -> list[str] | None:
+    """查询 OpenAI 兼容端点的可用模型列表（GET /v1/models）。
+
+    返回模型 id 列表（排序）；端点不提供该服务/认证失败/网络失败返回 None
+    ——调用方应降级为让用户手输模型名。
+    """
+    if not api_key:
+        return None
+    import json as _json
+    import urllib.request
+    key = api_key
+    if api_key.startswith("ENV:"):
+        import os
+        key = os.environ.get(api_key[4:]) or ""
+        if not key:
+            return None
+    url = base_url.rstrip("/") .removesuffix("/v1") + "/v1/models"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = _json.loads(r.read().decode("utf-8", "replace"))
+        ids = [m.get("id", "") for m in data.get("data", []) if m.get("id")]
+        return sorted(set(ids)) or None
+    except Exception:  # noqa: BLE001 - 任何失败都降级为手输
+        return None

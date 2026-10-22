@@ -29,3 +29,5 @@ scripts/mem0_*.py
 scripts/mem0_agent_chat.py
 运行mem0演示.bat
 nul
+.zcode/
+skills-lock.json

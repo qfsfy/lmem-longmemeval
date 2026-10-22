@@ -202,9 +202,10 @@ class LmemApp:
             command=self._start)
         self.btn_start.pack(side="right")
 
-        # 看板行（真实数字；最后一列朝中心切左上角）
+        # 看板行（真实数字；最后一列朝中心切左上角）。
+        # 布局修正：下方组件删除后整体偏上——看板行上下留白加大压回视觉重心
         kb = tk.Frame(wrap, background=ef.LIGHT["paper"])
-        kb.pack(fill="x", pady=(14, 4))
+        kb.pack(fill="x", pady=(26, 14))
         self.kb_cards = ef.Kanban(kb, "CARDS", "记忆卡", big_size=30,
                                   height=104, width=300)
         self.kb_cards.pack(side="left", fill="both", expand=True, padx=(0, 10))
@@ -231,9 +232,20 @@ class LmemApp:
             " → ③ 「记忆库」页点「载入示例记忆」，然后回来提问。无 API 也能用："
             "默认连接即离线演示。")
 
-        # 对话：输入行与建议问题固定在底部（先 pack），对话流占余下空间
+        # 对话：建议问题条 + 输入行固定在底部（先 pack），对话流占余下空间
+        chips = tk.Frame(wrap, background=ef.LIGHT["paper"])
+        chips.pack(side="bottom", fill="x", pady=(6, 0))
+        tk.Label(chips, text="试试：", font=ef.f_cn(9),
+                 fg=ef.LIGHT["ink2"], background=ef.LIGHT["paper"]).pack(side="left")
+        for q in ("我现在住在哪里？", "我养了什么宠物？",
+                  "我以前住在哪里？", "项目背景是什么？"):
+            ef.ChamferButton(chips, text=q, kind="ghost",
+                             command=lambda q=q: (self.ent_q.delete(0, "end"),
+                                                  self.ent_q.insert(0, q),
+                                                  self._ask())).pack(
+                side="left", padx=(4, 0))
         row = tk.Frame(wrap, background=ef.LIGHT["paper"])
-        row.pack(side="bottom", fill="x", pady=(10, 0))
+        row.pack(side="bottom", fill="x", pady=(8, 0))
         self.ent_q = ef.styled_entry(row, font=ef.f_cn(11))
         self.ent_q.pack(side="left", fill="x", expand=True, ipady=6)
         self.ent_q.bind("<Return>", lambda e: self._ask())
@@ -685,8 +697,66 @@ class LmemApp:
         ent_url = row("BASE URL", "接口地址",
                       lambda r: ef.styled_entry(r))
         ent_url.insert(0, src.base_url)
-        ent_model = row("MODEL", "模型名", lambda r: ef.styled_entry(r))
-        ent_model.insert(0, src.model)
+
+        # 模型行：支持「查询模型」——端点提供 /v1/models 则下拉选择，
+        # 不提供则降级为手输（保持输入能力）
+        mrow = tk.Frame(wrap, background=ef.LIGHT["paper"])
+        mrow.pack(fill="x", pady=(10, 0))
+        mlab = tk.Frame(mrow, background=ef.LIGHT["paper"], width=150)
+        mlab.pack(side="left", anchor="nw")
+        tk.Label(mlab, text="MODEL", font=ef.f_wide(7, "bold"),
+                 fg=ef.LIGHT["ink2"], background=ef.LIGHT["paper"],
+                 anchor="w").pack(anchor="w")
+        tk.Label(mlab, text="模型名", font=ef.f_cn(10, "bold"),
+                 fg=ef.LIGHT["ink"], background=ef.LIGHT["paper"],
+                 anchor="w").pack(anchor="w")
+        var_model = tk.StringVar(value=src.model or "")
+        cmb_model = ttk.Combobox(mrow, textvariable=var_model, width=36,
+                                 style="EF.TCombobox", font=ef.f_cn(9))
+        cmb_model.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 8))
+        lbl_models = ef.field_label(mrow, [], size=9)
+        lbl_models.pack(side="left")
+
+        def _query_models():
+            from systems.config import load_env
+            load_env()
+            from systems.health import list_models
+            url = ent_url.get().strip()
+            key = ent_key.get().strip()
+            proto = next((k for k, v in apiprofiles.PROTOCOLS.items()
+                          if v == var_proto.get()), "openai")
+            if proto == "anthropic":
+                lbl_models.configure(text="Anthropic 协议暂无列表服务，请直接输入")
+                cmb_model.configure(state="normal")
+                return
+            if not url:
+                lbl_models.configure(text="请先填写接口地址")
+                return
+            lbl_models.configure(text="查询中…")
+            dlg.update_idletasks()
+
+            def work():
+                models = list_models(url, key or None)
+                def apply():
+                    if models:
+                        cmb_model.configure(state="readonly", values=models,
+                                            postcommand=None)
+                        if var_model.get() not in models:
+                            # 智能挑默认：deepseek 端点→deepseek-chat
+                            pick = next((m for m in models
+                                         if m in ("deepseek-chat", "glm-5.3-flash")),
+                                        models[0])
+                            var_model.set(pick)
+                        lbl_models.configure(text=f"✅ 查到 {len(models)} 个模型，下拉选择")
+                    else:
+                        cmb_model.configure(state="normal")
+                        lbl_models.configure(text="端点不提供模型查询，请直接输入模型名")
+                self.root.after(0, apply)
+            import threading as _th
+            _th.Thread(target=work, daemon=True).start()
+
+        ef.ChamferButton(mrow, text="查询模型", en_label="LIST", kind="default",
+                         command=_query_models).pack(side="left")
         ent_key = row("API KEY", "密钥",
                       lambda r: ef.styled_entry(r, show="•"))
         ent_key.insert(0, src.api_key)
@@ -699,6 +769,38 @@ class LmemApp:
 
         btns = tk.Frame(wrap, background=ef.LIGHT["paper"])
         btns.pack(fill="x", pady=(16, 0))
+        lbl_test = ef.field_label(btns, [], size=9)
+        lbl_test.pack(side="left")
+
+        def _test_in_dialog():
+            from systems.config import load_env
+            load_env()
+            from systems.health import check_llm
+            proto = next((k for k, v in apiprofiles.PROTOCOLS.items()
+                          if v == var_proto.get()), "openai")
+            url = ent_url.get().strip() or None
+            key = ent_key.get().strip() or None
+            model = var_model.get().strip() or None
+            lbl_test.configure(text="测试中…")
+            dlg.update_idletasks()
+
+            def work():
+                h = check_llm(proto, url, key, model)
+                def apply():
+                    if h.ok:
+                        lbl_test.configure(
+                            foreground=ef.LIGHT["ok"] if "ok" in dir(ef.LIGHT) else "#1a7f37",
+                            text=f"✅ 连接正常 {h.model} {h.latency_ms}ms")
+                    else:
+                        lbl_test.configure(
+                            foreground="#cf222e",
+                            text=f"❌ {h.summary()[:90]}")
+                self.root.after(0, apply)
+            import threading as _th
+            _th.Thread(target=work, daemon=True).start()
+
+        ef.ChamferButton(btns, text="测试连接", en_label="TEST", kind="default",
+                         command=_test_in_dialog).pack(side="left", padx=(0, 8))
         ef.ChamferButton(btns, text="取消", kind="ghost",
                          command=dlg.destroy).pack(side="right")
 
@@ -714,7 +816,7 @@ class LmemApp:
                           if v == var_proto.get()), "openai")
             p = Profile(name=name, protocol=proto,
                         base_url=ent_url.get().strip(),
-                        model=ent_model.get().strip(),
+                        model=var_model.get().strip(),
                         api_key=ent_key.get().strip())
             for i, old in enumerate(self.profiles):
                 if (profile is not None and old.name == profile.name) or \
