@@ -54,3 +54,16 @@ def norm_date(text: str) -> str | None:
 
 def today_str() -> str:
     return date.today().isoformat()
+
+
+def pick(d: dict, *keys, default=""):
+    """多键别名容错取值：返回第一个非空键的值（schema 漂移防护，平台层共享助手）。
+
+    用途：LLM 抽取输出的字段名漂移（object/value/content 互混）时统一取值，
+    systems/write.py 与 src/lmem/memory/writer.py 两套抽取器共用。
+    """
+    for k in keys:
+        v = d.get(k)
+        if v:
+            return v
+    return default

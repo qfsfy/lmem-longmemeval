@@ -25,8 +25,45 @@ EXTRACT_SYSTEM = """你是记忆写入引擎。从给定的多轮对话中抽取
 4. 宁缺毋滥：寒暄、闲聊、无信息量的轮次不要抽取。"""
 
 
+def _lenient_cards(text: str) -> list[dict] | None:
+    """宽松兜底解析（F1-遗留c）：严格校验失败时手工容错。
+
+    与 systems/write.py::_lenient_atoms 同思路：字段名漂移（content/text/value、
+    atoms/cards 键）互熔；用平台层共享的 pick 助手，两套抽取器共用一份别名协议。
+    """
+    import json as _json
+    import re as _re
+    from ..textutils import pick
+    m = _re.search(r"\{.*\}", text or "", _re.S)
+    if not m:
+        return None
+    try:
+        data = _json.loads(m.group(0))
+    except _json.JSONDecodeError:
+        return None
+    raw = pick(data, "cards", "atoms", default=[])
+    if not isinstance(raw, list):
+        return None
+    out = []
+    for d in raw:
+        if not isinstance(d, dict):
+            continue
+        content = pick(d, "content", "text", "object", "value")
+        if not content:
+            continue
+        try:
+            conf = float(d.get("confidence", 0.8))
+        except (TypeError, ValueError):
+            conf = 0.8
+        out.append({"content": str(content), "predicate": str(d.get("predicate", "other")),
+                    "value": str(pick(d, "value", "object", default="")).strip(),
+                    "confidence": conf})
+    return out
+
+
 def extract_cards(backend: BaseBackend, model_cfg: ModelConfig, session: Session) -> list[MemoryCard]:
     """会话 → 记忆卡（fact/profile 不区分来源，均由同一抽取器产出）。"""
+    from ..textutils import pick
     dialogue = "\n".join(f"[{t.role}] {t.content}" for t in session.turns)
     comp = backend.complete(
         task="extract",
@@ -37,18 +74,22 @@ def extract_cards(backend: BaseBackend, model_cfg: ModelConfig, session: Session
         extra={"turns": [{"role": t.role, "content": t.content} for t in session.turns],
                "date": session.date},
     )
+    raw: list[dict] = []
+    if comp.data is not None:
+        raw = comp.data.cards
+    else:
+        got = _lenient_cards(comp.text)   # 严格校验失败 → 宽松兜底，不再静默归零
+        raw = got or []
     cards: list[MemoryCard] = []
-    if comp.data is None:
-        return cards
-    for d in comp.data.cards:
+    for d in raw:
         kind = "profile" if d.get("predicate") in ("name", "job", "birthday", "lives_in") else "fact"
         cards.append(
             MemoryCard(
                 kind=kind,
-                content=str(d.get("content", "")).strip(),
+                content=str(pick(d, "content", "text", "object", "value")).strip(),
                 subject=str(d.get("subject", "user")),
                 predicate=str(d.get("predicate", "other")),
-                value=str(d.get("value", "")).strip(),
+                value=str(pick(d, "value", "object", default="")).strip(),
                 valid_from=session.date,
                 observed_at=session.date,
                 session_id=session.session_id,

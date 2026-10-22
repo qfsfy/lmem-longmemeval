@@ -1,10 +1,16 @@
-"""Windows 原生 UI（tkinter，标准库零依赖）—— LMem 桌面应用 v2。
+# -*- coding: utf-8 -*-
+"""Windows 原生 UI（tkinter，标准库零依赖）—— LMem 桌面应用 v3。
 
-v2 美观与易用性升级：
-- 高 DPI 感知（文字不再发虚）+ 统一现代浅色主题（卡片式、accent 蓝、斑马纹表格）
-- 对话流：时间戳 + 说话人着色 + 用户消息气泡底色；Ctrl+L 清屏
-- 易用性：示例记忆一键载入、建议问题快捷条、双击记忆卡看全文详情、
-  搜索结果计数、窗口大小位置记忆、帮助菜单直达说明书/命令手册
+v3 视觉与能力升级（工业操作台风格）：
+- 终末地风格界面：左侧深色命令栏 + 三色条 + 黄色强调 + 切角按钮 + 细线分区，
+  组件库见 lmem.eftheme；系统「减少动态效果」开启时自动关闭全部动效。
+- 连接页：多协议 API 配置档（OpenAI 兼容 / Anthropic / Mock）+ 预设模板 +
+  自定义 Base URL / 模型 / 密钥（支持 ENV:VAR 引用，不落明文）+ 连接测试。
+- 接入页：一键接入 Claude Code / Claude Desktop / Cursor / Codex CLI /
+  OpenCode / Trae / ZCode + 任意自定义 mcp.json 路径（见 lmem.autoconfig）。
+- 对话 / 记忆库 / 导入体验沿用 v2 全部能力（示例记忆、检索、as-of 提问、
+  双击看卡、窗口状态记忆）。
+
 启动：LMem桌面版.bat（或 .venv\\Scripts\\python -m lmem.nativeui）
 """
 
@@ -14,32 +20,26 @@ import datetime as _dt
 import json
 import os
 import queue
+import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, scrolledtext, ttk
-from typing import Optional
+from tkinter import ttk
 
-from lmem import autoconfig
+from lmem import apiprofiles, autoconfig, eftheme as ef
+from lmem.apiprofiles import Profile
 
-# ---------------------------------------------------------------- 主题
-C = {
-    "bg": "#eef1f5", "card": "#ffffff", "border": "#dfe3ea",
-    "text": "#1f2328", "muted": "#6b7280",
-    "accent": "#2563eb", "accent_hi": "#e8f0fe",
-    "green": "#1a7f37", "green_hi": "#e6f4ea",
-    "red": "#cf222e", "gray_hi": "#f2f4f7",
-    "user_bubble": "#e8f0fe", "row_alt": "#f7f9fc",
-}
-FONT = "Microsoft YaHei UI"
-MONO = "Consolas"
-_STATE_FILE = Path("runs") / "ui_state.json"
+_ROOT = Path(__file__).resolve().parents[2]
+_STORE = _ROOT / "runs" / "interactive.sqlite3"
+_STATE_FILE = _ROOT / "runs" / "ui_state.json"
 
 DEMO_TEXT = """2024-01-10 | My name is Xiaoming. I live in Beijing and I work as a software engineer. I love hiking on weekends and my favorite color is blue.
 
 2024-03-02 | I moved to Shanghai last month. My new job is data scientist. Now I prefer red jackets, and I swapped hiking for running. I also adopted a corgi named Biscuit.
 
 2024-05-20 | I finished reading The Three-Body Problem in two weeks. Planning a trip to Japan this summer for the cherry blossoms."""
-SUGGESTED = ["我现在住在哪里？", "我以前住在哪里？", "我养了什么宠物？", "我最近读过什么书？"]
+SUGGESTED = ["我现在住在哪里？", "我以前住在哪里？", "我养了什么宠物？",
+             "我最近读过什么书？"]
+KIND_CN = {"profile": "画像", "atom": "原子", "fact": "事实", "note": "笔记"}
 
 
 def _enable_dpi_awareness() -> None:
@@ -53,347 +53,449 @@ def _enable_dpi_awareness() -> None:
         pass
 
 
+# ================================================================ 应用
 class LmemApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         root.title("LMem · 长交互式AI记忆系统")
-        root.minsize(900, 600)
+        root.minsize(1020, 680)
+        root.configure(background=ef.LIGHT["paper"])
         self._restore_geometry()
+
+        # 状态
         self.memory = None
         self.q: "queue.Queue[tuple]" = queue.Queue()
-        self._busy_dots = 0
-        self._build_style()
-        self._build_header()
-        self._build_toolbar()
-        self._build_tabs()
-        self._build_statusbar()
-        self._welcome_chat()
-        root.protocol("WM_DELETE_WINDOW", self._on_close)
-        root.after(120, self._poll)
-
-    # ---------------------------------------------------------------- 样式
-    def _build_style(self) -> None:
-        st = ttk.Style(self.root)
-        try:
-            st.theme_use("clam")
+        self.qa_count = 0
+        self.ingest_sessions = 0
+        self._t0 = None
+        try:  # 先加载 .env，首次运行的默认连接才能读到密钥
+            from lmem.cli import _load_env_file
+            _load_env_file()
         except Exception:  # noqa: BLE001
             pass
-        base = (FONT, 10)
-        st.configure(".", background=C["bg"], foreground=C["text"], font=base)
-        st.configure("Card.TFrame", background=C["card"])
-        st.configure("CardFlat.TFrame", background=C["card"], relief="solid",
-                     borderwidth=1)
-        for w in ("TLabel",):
-            st.configure(w, background=C["card"], foreground=C["text"])
-        st.configure("Muted.TLabel", foreground=C["muted"], background=C["card"])
-        st.configure("Title.TLabel", font=(FONT, 16, "bold"))
-        st.configure("Sub.TLabel", foreground=C["muted"], font=(FONT, 10))
-        st.configure("H2.TLabel", font=(FONT, 11, "bold"))
-        st.configure("TButton", padding=(10, 5),
-                     background=C["card"], foreground=C["text"])
-        st.map("TButton", background=[("active", C["gray_hi"])])
-        st.configure("Primary.TButton", background=C["accent"],
-                     foreground="#ffffff", font=(FONT, 10, "bold"), padding=(14, 5))
-        st.map("Primary.TButton",
-               background=[("active", "#1d4ed8"), ("disabled", "#9db8f0")],
-               foreground=[("disabled", "#eef1f5")])
-        st.configure("Danger.TButton", foreground=C["red"])
-        st.configure("TEntry", fieldbackground="#ffffff", padding=4)
-        st.configure("TCombobox", fieldbackground="#ffffff", padding=3)
-        st.configure("TNotebook", background=C["bg"], borderwidth=0)
-        st.configure("TNotebook.Tab", padding=(16, 7), font=(FONT, 10))
-        st.map("TNotebook.Tab",
-               background=[("selected", C["card"])],
-               foreground=[("selected", C["accent"])])
-        st.configure("Treeview", background="#ffffff", fieldbackground="#ffffff",
-                     rowheight=30, font=base)
-        st.configure("Treeview.Heading", font=(FONT, 10, "bold"),
-                     background=C["gray_hi"])
-        st.map("Treeview", background=[("selected", C["accent_hi"])],
-               foreground=[("selected", C["text"])])
+        self.profiles, self.active_name, self.embed_tier = apiprofiles.load_profiles()
+        if not self.profiles:
+            p = apiprofiles.default_profile()
+            self.profiles = [p]
+            self.active_name = p.name
+        if self.active_name not in {p.name for p in self.profiles}:
+            self.active_name = self.profiles[0].name
 
-    # ---------------------------------------------------------------- 头部
-    def _build_header(self) -> None:
-        head = ttk.Frame(self.root, style="Card.TFrame", padding=(16, 10))
-        head.pack(fill="x")
-        left = ttk.Frame(head, style="Card.TFrame")
-        left.pack(side="left")
-        ttk.Label(left, text="🧠 LMem", style="Title.TLabel").pack(side="left")
-        ttk.Label(left, text="  长交互式AI记忆系统", style="Sub.TLabel").pack(
-            side="left", pady=(4, 0))
-        self.var_dot = tk.StringVar(value="⚪ 未启动")
-        self.lbl_dot = ttk.Label(head, textvariable=self.var_dot, style="Sub.TLabel",
-                                 font=(FONT, 10, "bold"))
-        self.lbl_dot.pack(side="right")
+        # 布局骨架：命令栏 + 内容区 + 状态栏
+        self.nav = ef.SideNav(
+            root,
+            items=[("overview", "OVERVIEW", "总览"),
+                   ("records", "RECORDS", "记忆库"),
+                   ("link", "CONNECTION", "连接"),
+                   ("agents", "CHANNELS", "接入")],
+            on_select=self._switch_page)
+        self.nav.pack(side="left", fill="y")
+        # 命令栏仪表：记忆构成（真实 by_kind 计数，启动后刷新）
+        self.dial = ef.Dial(self.nav.dial_slot, size=112,
+                            title_en="COMPOSITION", title_cn="记忆构成")
+        self.dial.pack(anchor="w")
+        self._build_statusbar()          # 先占住底边，再放内容区（pack 顺序）
+        self.body = tk.Frame(root, background=ef.LIGHT["paper"])
+        self.body.pack(side="left", fill="both", expand=True)
 
-    # ---------------------------------------------------------------- 工具栏
-    def _build_toolbar(self) -> None:
-        bar = ttk.Frame(self.root, style="Card.TFrame", padding=(16, 8))
-        bar.pack(fill="x")
-        bar.config(style="Card.TFrame")
-        ttk.Label(bar, text="LLM 协议").pack(side="left")
-        self.var_llm = tk.StringVar(value="mock（无API）")
-        ttk.Combobox(bar, textvariable=self.var_llm, width=17, state="readonly",
-                     values=["mock（无API）", "openai（智谱/DeepSeek）", "anthropic"]
-                     ).pack(side="left", padx=(4, 14))
-        ttk.Label(bar, text="嵌入档位").pack(side="left")
-        self.var_embed = tk.StringVar(value="qwen4b（GPU 4B · 默认）")
-        ttk.Combobox(bar, textvariable=self.var_embed, width=20, state="readonly",
-                     values=["qwen4b（GPU 4B · 默认）", "qwen8b（GPU 8B · 最佳分）",
-                             "small（CPU 降级）", "auto（探测）", "none（纯词法）"]
-                     ).pack(side="left", padx=(4, 14))
-        self.btn_start = ttk.Button(bar, text="▶  启动系统 (Alt+S)",
-                                    style="Primary.TButton", command=self._start)
-        self.btn_start.pack(side="left")
-        ttk.Label(bar, text="切换协议/档位后需重新启动（记忆不丢）",
-                  style="Muted.TLabel").pack(side="left", padx=12)
-        self.root.bind("<Alt-s>", lambda e: self._start())
-        self.root.bind("<Alt-S>", lambda e: self._start())
+        self.pages: dict[str, tk.Frame] = {}
+        self._page_overview()
+        self._page_records()
+        self._page_link()
+        self._page_agents()
 
-    def _tier(self) -> str:
-        return {"qwen4b（GPU 4B · 默认）": "qwen4b", "qwen8b（GPU 8B · 最佳分）": "qwen8b",
-                "small（CPU 降级）": "small", "auto（探测）": "auto",
-                "none（纯词法）": "none"}[self.var_embed.get()]
+        self.nav.select(getattr(self, "_saved_page", "overview"))
+        self._refresh_profiles()          # 首屏即显示当前连接与配置档列表
+        self._refresh_stats()
+        self._welcome_chat()
 
-    def _protocol(self) -> str:
-        v = self.var_llm.get()
-        return "mock" if v.startswith("mock") else (
-            "openai" if v.startswith("openai") else "anthropic")
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
+        root.after(150, self._poll)
+        root.after(1000, self._tick_clock)
+        root.bind("<Alt-s>", lambda e: self._start())
+        root.bind("<Alt-S>", lambda e: self._start())
 
+    # ------------------------------------------------------------ 状态栏
+    def _build_statusbar(self) -> None:
+        bar = tk.Frame(self.root, background=ef.LIGHT["paper"])
+        bar.pack(side="bottom", fill="x")
+        ef.Rule(bar).pack(fill="x")
+        row = tk.Frame(bar, background=ef.LIGHT["paper"])
+        row.pack(fill="x", padx=16, pady=6)
+        self._busy_flag = tk.Canvas(row, width=10, height=10,
+                                    highlightthickness=0, bd=0,
+                                    background=ef.LIGHT["paper"])
+        self.var_status = tk.StringVar(value="选择连接与嵌入档位后点「启动系统」")
+        tk.Label(row, textvariable=self.var_status, font=ef.f_cn(9),
+                 fg=ef.LIGHT["ink2"], background=ef.LIGHT["paper"]).pack(
+            side="left")
+        self.status_right = ef.field_label(row, [], size=9)
+        self.status_right.pack(side="right")
+        self._links_frame = row
+
+        def _doc(rel: str):
+            p = _ROOT / rel
+            if p.exists():
+                os.startfile(p)  # type: ignore[attr-defined] # Windows
+            else:
+                self.set_status(f"未找到 {rel}（仓库内查看 docs/ 目录）")
+
+        for label, rel in (("使用说明书", "docs/使用说明书.md"),
+                           ("命令手册", "docs/命令手册.md")):
+            ef.ChamferButton(row, text=label, kind="ghost", small=True,
+                             command=lambda r=rel: _doc(r)).pack(
+                side="right", padx=(6, 0))
+
+    def set_status(self, text: str, busy: bool = False) -> None:
+        self._status_base = text
+        self._busy = busy
+        self.var_status.set(text + (" …" if busy else ""))
+        if hasattr(self, "_busy_flag"):   # 忙碌 = 一小块强调黄（醒目提醒）
+            if busy:
+                self._busy_flag.delete("all")
+                self._busy_flag.create_rectangle(0, 0, 10, 10,
+                                                 fill=ef.LIGHT["signal"],
+                                                 outline="")
+                self._busy_flag.pack(side="left", padx=(0, 8))
+            else:
+                self._busy_flag.delete("all")
+                self._busy_flag.pack_forget()
+
+    def _tick_clock(self) -> None:
+        self.status_right.configure(
+            text=" │ ".join([_dt.date.today().strftime("%Y.%m.%d"), "LMEM v3"]))
+        if self.memory is not None:   # 轻量计数（避免每秒全量物化所有卡片）
+            try:
+                c = self.memory.store.counts()
+                self.kb_cards.set(str(c["cards"]), f"active {c['active']}")
+                self.kb_sessions.set(str(c["sessions"]), "全部会话")
+                self.nav.set_stats(f"{c['cards']}",
+                                   f"记忆卡 {c['cards']} │ 问答 {self.qa_count}")
+            except Exception:  # noqa: BLE001 - 窗口销毁竞态时静默跳过
+                pass
+        self.root.after(1000, self._tick_clock)
+
+    # ------------------------------------------------------------ 页面切换
+    def _switch_page(self, key: str) -> None:
+        for k, page in self.pages.items():
+            page.pack_forget()
+        self.pages[key].pack(fill="both", expand=True)
+        self._current_page = key
+        if key == "records":
+            self._refresh_records()
+        elif key == "agents":
+            self._refresh_agents()
+
+    # ================================================================ 总览
+    def _page_overview(self) -> None:
+        p = tk.Frame(self.body, background=ef.LIGHT["paper"])
+        self.pages["overview"] = p
+        wrap = tk.Frame(p, background=ef.LIGHT["paper"])
+        wrap.pack(fill="both", expand=True, padx=28, pady=18)
+
+        # 区头 + 启动按钮（右侧操作区在标题行内）
+        hdr = ef.SectionHeader(wrap, "OVERVIEW", "总览")
+        self.chip_state = ef.StatusChip(hdr.right, "未启动", "off")
+        self.chip_state.pack(side="right", padx=(10, 0))
+        self.btn_start = ef.ChamferButton(
+            hdr.right, text="启动系统", en_label="START", kind="primary",
+            command=self._start)
+        self.btn_start.pack(side="right")
+
+        # 看板行（真实数字；最后一列朝中心切左上角）
+        kb = tk.Frame(wrap, background=ef.LIGHT["paper"])
+        kb.pack(fill="x", pady=(14, 4))
+        self.kb_cards = ef.Kanban(kb, "CARDS", "记忆卡", big_size=30,
+                                  height=104, width=300)
+        self.kb_cards.pack(side="left", fill="both", expand=True, padx=(0, 10))
+        self.kb_sessions = ef.Kanban(kb, "SESSIONS", "会话", big_size=30,
+                                     height=104, width=260)
+        self.kb_sessions.pack(side="left", fill="both", expand=True,
+                              padx=(0, 10))
+        right_col = tk.Frame(kb, background=ef.LIGHT["paper"])
+        right_col.pack(side="left", fill="both", expand=True)
+        self.kb_backend = ef.Kanban(right_col, "BACKEND", "当前后端",
+                                    big_size=15, height=66, width=240,
+                                    cut_corner="tl")
+        self.kb_backend.pack(fill="x")
+        self.kb_qa = ef.Kanban(right_col, "THIS SESSION", "本会话问答",
+                               big_size=15, height=66, width=240,
+                               cut_corner="tl")
+        self.kb_qa.pack(fill="x", pady=(10, 0))
+
+        # 未启动引导
+        self.quick_banner = ef.Banner(wrap)
+        self.quick_banner.label.configure(wraplength=620)
+        self.quick_banner.show(
+            "三步开始：① 「连接」页选择或新建 API 连接 → ② 本页点「启动系统」"
+            " → ③ 「记忆库」页点「载入示例记忆」，然后回来提问。无 API 也能用："
+            "默认连接即离线演示。")
+
+        # 对话：输入行与建议问题固定在底部（先 pack），对话流占余下空间
+        row = tk.Frame(wrap, background=ef.LIGHT["paper"])
+        row.pack(side="bottom", fill="x", pady=(10, 0))
+        self.ent_q = ef.styled_entry(row, font=ef.f_cn(11))
+        self.ent_q.pack(side="left", fill="x", expand=True, ipady=6)
+        self.ent_q.bind("<Return>", lambda e: self._ask())
+        tk.Label(row, text="AS-OF", font=ef.f_wide(8, "bold"),
+                 fg=ef.LIGHT["ink2"],
+                 background=ef.LIGHT["paper"]).pack(side="left", padx=(10, 4))
+        self.ent_asof = ef.styled_entry(row, width=11)
+        self.ent_asof.pack(side="left", padx=(0, 8))
+        self.btn_ask = ef.ChamferButton(row, text="提问", en_label="ASK",
+                                        kind="primary", command=self._ask)
+        self.btn_ask.pack(side="left")
+        self.btn_ask.set_enabled(False)
+
+        chips = tk.Frame(wrap, background=ef.LIGHT["paper"])
+        chips.pack(side="bottom", fill="x", pady=(8, 0))
+        ef.field_label(chips, ["试试"], size=9).pack(side="left", padx=(0, 8))
+        for s in SUGGESTED:
+            ef.ChamferButton(chips, text=s, kind="chip", small=True,
+                             command=lambda s=s: self._ask_text(s)).pack(
+                side="left", padx=(0, 6))
+
+        ef.SectionHeader(wrap, "DIALOG", "对话", pady=(14, 0))
+        self.chat = tk.Text(
+            wrap, wrap="word", state="disabled", bd=0, highlightthickness=0,
+            background=ef.LIGHT["paper"], font=ef.f_cn(10), height=6,
+            padx=4, pady=8, spacing1=2, spacing3=6)
+        self.chat.pack(fill="both", expand=True, pady=(8, 0))
+        for tag, fg, font in (
+                ("ts", ef.LIGHT["ink2"], ef.f_en(9)),
+                ("field", ef.LIGHT["ink2"], ef.f_cn(9)),
+                ("name", ef.LIGHT["ink"], ef.f_cn(9, "bold")),
+                ("body", ef.LIGHT["ink"], ef.f_cn(10)),
+                ("ev", ef.LIGHT["ink2"], ef.f_cn(9)),
+                ("sys", ef.LIGHT["ink2"], ef.f_cn(9))):
+            self.chat.tag_config(tag, foreground=fg, font=font,
+                                 lmargin1=2, lmargin2=2)
+        self.chat.tag_config("field", spacing1=6)
+        self.root.bind("<Control-l>", lambda e: self._clear_chat())
+
+    # ================================================================ 记忆库
+    def _page_records(self) -> None:
+        p = tk.Frame(self.body, background=ef.LIGHT["paper"])
+        self.pages["records"] = p
+        wrap = tk.Frame(p, background=ef.LIGHT["paper"])
+        wrap.pack(fill="both", expand=True, padx=28, pady=18)
+
+        hdr = ef.SectionHeader(wrap, "RECORDS", "记忆库")
+        self.lbl_rcount = ef.field_label(hdr.right, [], size=9)
+        self.lbl_rcount.pack(side="right")
+
+        # 工具行
+        bar = tk.Frame(wrap, background=ef.LIGHT["paper"])
+        bar.pack(fill="x", pady=(12, 8))
+        self.ent_search = ef.styled_entry(bar)
+        self.ent_search.pack(side="left", fill="x", expand=True, ipady=4)
+        self.ent_search.bind("<Return>", lambda e: self._refresh_records())
+        ef.ChamferButton(bar, text="搜索", en_label="SEARCH", kind="default",
+                         command=self._refresh_records).pack(side="left",
+                                                             padx=(8, 16))
+        ef.ChamferButton(bar, text="清空记忆库", en_label="RESET",
+                         kind="danger", small=True,
+                         command=self._reset).pack(side="right")
+
+        # 列表 + 空状态
+        self.list = ef.ScrollList(wrap, height=300)
+        self.list.pack(fill="both", expand=True)
+        self.empty_records = tk.Frame(wrap, background=ef.LIGHT["panel"])
+        ef.Rule(self.empty_records).pack(fill="x")
+        empty_inner = tk.Frame(self.empty_records, background=ef.LIGHT["panel"])
+        empty_inner.pack(fill="x", padx=14, pady=12)
+        hatch = tk.Canvas(empty_inner, width=72, height=10,
+                          highlightthickness=0, bd=0,
+                          background=ef.LIGHT["panel"])
+        hatch.pack(side="left", padx=(0, 10))
+        ef.draw_hatch(hatch, 0, 0, 72, 10)
+        tk.Label(empty_inner,
+                 text="这里会列出你的每一条记忆：导入会话后自动生成编号、日期与内容。",
+                 font=ef.f_cn(10), fg=ef.LIGHT["ink2"],
+                 background=ef.LIGHT["panel"]).pack(side="left")
+
+        # 导入
+        ef.SectionHeader(wrap, "IMPORT", "导入", pady=(14, 0))
+        self.txt_add = ef.styled_text(wrap, height=4)
+        self.txt_add.pack(fill="x", pady=(10, 6))
+        hint = tk.Frame(wrap, background=ef.LIGHT["paper"])
+        hint.pack(fill="x")
+        ef.field_label(hint, ["一段 = 一个会话，空行分段",
+                              '行首可加 "2024-05-01 | " 指定日期'], size=9
+                       ).pack(side="left")
+        self.btn_demo = ef.ChamferButton(hint, text="载入示例记忆",
+                                         kind="default", small=True,
+                                         command=self._load_demo)
+        self.btn_demo.pack(side="right", padx=(6, 0))
+        self.btn_add = ef.ChamferButton(hint, text="导入", en_label="IMPORT",
+                                        kind="primary", command=self._add)
+        self.btn_add.pack(side="right")
+        self.btn_add.set_enabled(False)
+
+    # ================================================================ 连接
+    def _page_link(self) -> None:
+        p = tk.Frame(self.body, background=ef.LIGHT["paper"])
+        self.pages["link"] = p
+        wrap = tk.Frame(p, background=ef.LIGHT["paper"])
+        wrap.pack(fill="both", expand=True, padx=28, pady=18)
+
+        hdr = ef.SectionHeader(wrap, "CONNECTION", "连接")
+        self.lbl_active = ef.field_label(hdr.right, [], size=9)
+        self.lbl_active.pack(side="right")
+
+        self.link_banner = ef.Banner(wrap)
+        bar = tk.Frame(wrap, background=ef.LIGHT["paper"])
+        bar.pack(fill="x", pady=(12, 8))
+        ef.ChamferButton(bar, text="新建连接", en_label="NEW", kind="primary",
+                         command=lambda: self._edit_profile(None)).pack(
+            side="left")
+        ef.ChamferButton(bar, text="测试连接", en_label="TEST", kind="default",
+                         command=self._test_connection).pack(side="left",
+                                                             padx=(10, 0))
+        ef.ChamferButton(bar, text="API 可用性", en_label="API STATUS",
+                         kind="default",
+                         command=self._check_api).pack(side="left", padx=(10, 0))
+
+        ef.SectionHeader(wrap, "PROFILES", "连接配置", pady=(10, 0))
+        # 可滚动：配置档再多也不会挤出屏幕
+        self.profile_list = ef.ScrollList(wrap, height=250)
+        self.profile_list.pack(fill="both", expand=True, pady=(10, 4))
+
+        ef.SectionHeader(wrap, "EMBEDDING", "嵌入档位", pady=(12, 0))
+        erow = tk.Frame(wrap, background=ef.LIGHT["paper"])
+        erow.pack(fill="x", pady=(10, 4))
+        labels = [lbl for _, lbl in apiprofiles.EMBED_TIERS]
+        self.var_embed = tk.StringVar(
+            value=next((lbl for t, lbl in apiprofiles.EMBED_TIERS
+                        if t == self.embed_tier), labels[0]))
+        cb = ttk.Combobox(erow, textvariable=self.var_embed, state="readonly",
+                          values=labels, width=42, style="EF.TCombobox",
+                          font=ef.f_cn(9))
+        cb.pack(side="left")
+        cb.bind("<<ComboboxSelected>>", self._pick_embed)
+        ef.field_label(erow, ["切换后需重新「启动系统」，记忆不丢"], size=9
+                       ).pack(side="left", padx=12)
+
+    # ================================================================ 接入
+    def _page_agents(self) -> None:
+        p = tk.Frame(self.body, background=ef.LIGHT["paper"])
+        self.pages["agents"] = p
+        wrap = tk.Frame(p, background=ef.LIGHT["paper"])
+        wrap.pack(fill="both", expand=True, padx=28, pady=18)
+
+        hdr = ef.SectionHeader(wrap, "CHANNELS", "一键接入")
+        self.lbl_agent_count = ef.field_label(hdr.right, [], size=9)
+        self.lbl_agent_count.pack(side="right")
+
+        tk.Label(wrap, text="接入后可以直接对 Agent 说：「帮我记住我下周三看牙医」"
+                            "「我之前说过养什么宠物吗？」。写入前自动备份，只增删 "
+                            "lmem-memory 一项。",
+                 font=ef.f_cn(9), fg=ef.LIGHT["ink2"],
+                 background=ef.LIGHT["paper"], justify="left",
+                 wraplength=640, anchor="w").pack(fill="x", pady=(8, 6))
+
+        self.agent_banner = ef.Banner(wrap)
+        # 可滚动列表：agent 再多也不会挤出屏幕
+        self.agent_rows = ef.ScrollList(wrap, height=300)
+        self.agent_rows.pack(fill="both", expand=True)
+
+        # 自定义路径
+        ef.SectionHeader(wrap, "CUSTOM", "自定义路径", pady=(12, 0))
+        crow = tk.Frame(wrap, background=ef.LIGHT["paper"])
+        crow.pack(fill="x", pady=(10, 4))
+        self.ent_custom = ef.styled_entry(crow)
+        self.ent_custom.pack(side="left", fill="x", expand=True, ipady=4)
+        ef.ChamferButton(crow, text="接入", en_label="LINK", kind="default",
+                         command=self._connect_custom).pack(side="left",
+                                                            padx=(8, 0))
+        ef.field_label(crow, ["任意标准 mcp.json（顶层 mcpServers）"], size=9
+                       ).pack(side="left", padx=12)
+
+        # 自检 + 日志
+        arow = tk.Frame(wrap, background=ef.LIGHT["paper"])
+        arow.pack(fill="x", pady=(10, 2))
+        ef.ChamferButton(arow, text="刷新状态", en_label="REFRESH",
+                         kind="ghost", small=True,
+                         command=self._refresh_agents).pack(side="left")
+        ef.ChamferButton(arow, text="运行自检", en_label="SELFCHECK",
+                         kind="default", small=True,
+                         command=self._selfcheck).pack(side="left",
+                                                       padx=(8, 0))
+        self.txt_agent = tk.Text(arow, height=5, state="disabled", bd=0,
+                                 highlightthickness=1,
+                                 highlightbackground=ef.LIGHT["rule"],
+                                 background=ef.LIGHT["panel"],
+                                 font=ef.f_mono(9), padx=10, pady=6)
+        self.txt_agent.pack(side="left", fill="both", expand=True, padx=(12, 0))
+
+    # ================================================================ 动作
+    @property
+    def active_profile(self) -> Profile:
+        for p in self.profiles:
+            if p.name == self.active_name:
+                return p
+        return self.profiles[0]
+
+    def _embed_tier(self) -> str:
+        for t, lbl in apiprofiles.EMBED_TIERS:
+            if lbl == self.var_embed.get():
+                return t
+        return "qwen4b"
+
+    def _pick_embed(self, _e=None):
+        self.embed_tier = self._embed_tier()
+        self._persist_profiles()
+
+    def _persist_profiles(self):
+        apiprofiles.save_state(self.profiles, self.active_name, self.embed_tier)
+
+    # ---------- 启动 ----------
     def _start(self) -> None:
+        if getattr(self, "_starting", False):
+            return
         if self.memory is not None:
-            if not messagebox.askyesno("重启系统", "系统已在运行，重启以应用新配置？"):
+            if not self._confirm("重启系统", "系统已在运行，重启以应用新配置？"):
                 return
-        from systems.interactive import EmbedChoice, InteractiveMemory, LLMChoice
+        self._starting = True
+        from systems.interactive import EmbedChoice, InteractiveMemory
         from lmem.cli import _load_env_file
         _load_env_file()
-        self.btn_start.config(state="disabled")
-        self.set_status("启动中", busy=True)
+        profile = self.active_profile
+        choice = profile.to_llm_choice()
+        tier = self.embed_tier
+        self.btn_start.set_enabled(False)
+        self.set_status(f"启动中（{profile.name} / {tier}）", busy=True)
 
         def work():
             try:
-                mem = InteractiveMemory(
-                    llm=LLMChoice(protocol=self._protocol()),
-                    embed=EmbedChoice(tier=self._tier()),
-                    store_path="runs/interactive.sqlite3")
+                mem = InteractiveMemory(llm=choice,
+                                        embed=EmbedChoice(tier=tier),
+                                        store_path=str(_STORE))
                 self.q.put(("started", mem))
             except Exception as e:  # noqa: BLE001
                 self.q.put(("start_failed", str(e)))
 
         threading.Thread(target=work, daemon=True).start()
 
-    # ---------------------------------------------------------------- 页签
-    def _build_tabs(self) -> None:
-        self.nb = ttk.Notebook(self.root, padding=6)
-        self.nb.pack(fill="both", expand=True, padx=10, pady=(4, 2))
-        self._tab_chat()
-        self._tab_memory()
-        self._tab_agent()
+    # ---------- 提问 ----------
+    def _ask_text(self, qtext: str) -> None:
+        self.ent_q.delete(0, "end")
+        self.ent_q.insert(0, qtext)
+        self._ask()
 
-    def _card(self, parent: ttk.Notebook | ttk.Frame) -> ttk.Frame:
-        outer = ttk.Frame(parent, padding=1, style="CardFlat.TFrame")
-        inner = ttk.Frame(outer, padding=10, style="Card.TFrame")
-        inner.pack(fill="both", expand=True)
-        return outer, inner
-
-    # ---------- 对话页 ----------
-    def _tab_chat(self) -> None:
-        f = ttk.Frame(self.nb, padding=(4, 4))
-        self.nb.add(f, text="  💬  对话  ")
-        outer, inner = self._card(f)
-        inner.pack(fill="both", expand=True)
-        self.chat = scrolledtext.ScrolledText(
-            inner, wrap="word", state="disabled", bd=0, highlightthickness=0,
-            background="#ffffff", font=(FONT, 10), padx=12, pady=8)
-        self.chat.pack(fill="both", expand=True)
-        for tag, fg, bg, font in (
-                ("t", C["muted"], "#ffffff", (FONT, 8)),
-                ("you", C["accent"], C["user_bubble"], (FONT, 10, "bold")),
-                ("you_t", C["text"], C["user_bubble"], (FONT, 10)),
-                ("bot", C["green"], "#ffffff", (FONT, 10, "bold")),
-                ("bot_t", C["text"], "#ffffff", (FONT, 10)),
-                ("ev", C["muted"], "#ffffff", (FONT, 9)),
-                ("sys", "#9a6700", "#fff8c5", (FONT, 9))):
-            self.chat.tag_config(tag, foreground=fg, background=bg, font=font,
-                                 lmargin1=2, lmargin2=2)
-        self.chat.tag_config("you_t", spacing1=1, spacing3=4)
-        self.chat.tag_config("you", spacing1=4)
-        self.chat.tag_config("you_t", lmargin1=14)
-        self.chat.tag_config("you", lmargin1=14)
-        # 建议问题快捷条
-        chips = ttk.Frame(inner, style="Card.TFrame")
-        chips.pack(fill="x", pady=(6, 0))
-        ttk.Label(chips, text="试试：", style="Muted.TLabel").pack(side="left")
-        for s in SUGGESTED:
-            b = ttk.Button(chips, text=s, command=lambda s=s: (self.ent_q.delete(0, "end"),
-                                                              self.ent_q.insert(0, s),
-                                                              self._ask()))
-            b.pack(side="left", padx=3)
-        row = ttk.Frame(inner, style="Card.TFrame")
-        row.pack(fill="x", pady=(8, 0))
-        self.ent_q = ttk.Entry(row, font=(FONT, 11))
-        self.ent_q.pack(side="left", fill="x", expand=True, ipady=4)
-        self.ent_q.bind("<Return>", lambda e: self._ask())
-        ttk.Label(row, text="  as-of", style="Muted.TLabel").pack(side="left")
-        self.ent_asof = ttk.Entry(row, width=11)
-        self.ent_asof.pack(side="left", padx=(3, 4))
-        self.btn_ask = ttk.Button(row, text="提问 ↵", style="Primary.TButton",
-                                  command=self._ask, state="disabled")
-        self.btn_ask.pack(side="left")
-        self.root.bind("<Control-l>", lambda e: self._clear_chat())
-
-    # ---------- 记忆库页 ----------
-    def _tab_memory(self) -> None:
-        f = ttk.Frame(self.nb, padding=(4, 4))
-        self.nb.add(f, text="  🧠  记忆库  ")
-        outer, inner = self._card(f)
-        outer.pack(fill="both", expand=True)
-        r = ttk.Frame(inner, style="Card.TFrame"); r.pack(fill="x")
-        self.ent_search = ttk.Entry(r)
-        self.ent_search.pack(side="left", fill="x", expand=True, ipady=2)
-        self.ent_search.bind("<Return>", lambda e: self._refresh_table())
-        ttk.Button(r, text="🔍 搜索", command=self._refresh_table).pack(
-            side="left", padx=5)
-        self.lbl_count = ttk.Label(r, text="", style="Muted.TLabel")
-        self.lbl_count.pack(side="left", padx=6)
-        ttk.Button(r, text="🗑 清空记忆库", style="Danger.TButton",
-                   command=self._reset).pack(side="right")
-        cols = ("id", "kind", "date", "content")
-        self.tree = ttk.Treeview(inner, columns=cols, show="headings", height=8)
-        for c, w, t in zip(cols, (84, 76, 96, 560),
-                           ("ID", "类型", "日期", "内容（双击查看全文）")):
-            self.tree.heading(c, text=t)
-            self.tree.column(c, width=w, anchor="w")
-        self.tree.pack(fill="both", expand=True, pady=6)
-        self.tree.bind("<Double-1>", self._card_detail)
-        imp = ttk.LabelFrame(inner, text=" 导入记忆 ", padding=8)
-        imp.pack(fill="x")
-        self.txt_add = tk.Text(imp, height=4, font=(FONT, 10), bd=0,
-                               highlightthickness=1,
-                               highlightbackground=C["border"], padx=8, pady=6)
-        self.txt_add.pack(fill="x")
-        hint = ttk.Frame(imp); hint.pack(fill="x", pady=(5, 0))
-        ttk.Label(hint, text="一段=一个会话，空行分段；行首可加 “2024-05-01 | ” 指定日期",
-                  style="Muted.TLabel").pack(side="left")
-        self.btn_add = ttk.Button(hint, text="📥 导入", style="Primary.TButton",
-                                  command=self._add, state="disabled")
-        self.btn_add.pack(side="right")
-        ttk.Button(hint, text="⬇️ 载入示例记忆", command=self._load_demo
-                   ).pack(side="right", padx=6)
-
-    # ---------- Agent 页 ----------
-    def _tab_agent(self) -> None:
-        f = ttk.Frame(self.nb, padding=(4, 4))
-        self.nb.add(f, text="  🔌  Agent 接入  ")
-        outer, inner = self._card(f)
-        outer.pack(fill="both", expand=True)
-        ttk.Label(inner, text="接入后可直接对 Claude / Cursor 说：\n"
-                              "“帮我记住我下周三看牙医”“我之前说过养什么宠物吗？”",
-                  style="Sub.TLabel", justify="left").pack(anchor="w", pady=(0, 6))
-        acols = ("agent", "status", "path")
-        self.tree_agent = ttk.Treeview(inner, columns=acols, show="headings", height=3)
-        for c, w, t in zip(acols, (140, 110, 520), ("AGENT", "状态", "配置文件")):
-            self.tree_agent.heading(c, text=t)
-            self.tree_agent.column(c, width=w, anchor="w")
-        self.tree_agent.pack(fill="x")
-        rb = ttk.Frame(inner, style="Card.TFrame"); rb.pack(fill="x", pady=8)
-        ttk.Button(rb, text="🔗 一键接入 Claude Desktop",
-                   command=lambda: self._connect("claude-desktop")).pack(side="left", padx=3)
-        ttk.Button(rb, text="🔗 一键接入 Cursor",
-                   command=lambda: self._connect("cursor")).pack(side="left", padx=3)
-        ttk.Button(rb, text="🔄 刷新状态", command=self._refresh_agents).pack(
-            side="left", padx=3)
-        ttk.Button(rb, text="🩺 运行自检", command=self._selfcheck).pack(
-            side="left", padx=3)
-        self.txt_agent = scrolledtext.ScrolledText(
-            inner, height=7, state="disabled", bd=0, highlightthickness=0,
-            background="#fbfcfe", font=(MONO, 9), padx=10, pady=6)
-        self.txt_agent.pack(fill="both", expand=True)
-
-    # ---------------------------------------------------------------- 状态栏
-    def _build_statusbar(self) -> None:
-        bar = ttk.Frame(self.root, padding=(12, 5))
-        bar.pack(fill="x", side="bottom")
-        self.var_status = tk.StringVar(value="选择协议与嵌入档位后点「启动系统」")
-        ttk.Label(bar, textvariable=self.var_status, foreground=C["muted"]).pack(
-            side="left")
-        mb = tk.Menu(self.root)
-        m_help = tk.Menu(mb, tearoff=0)
-        m_help.add_command(label="使用说明书", command=lambda: self._open_doc(
-            "docs/使用说明书.md"))
-        m_help.add_command(label="命令手册", command=lambda: self._open_doc(
-            "docs/命令手册.md"))
-        m_help.add_separator()
-        m_help.add_command(label="关于 LMem", command=lambda: messagebox.showinfo(
-            "关于", "LMem 长交互式AI记忆系统\nLongMemEval Oracle 0.922（智谱口径）\n"
-            "github.com/qfsfy/lmem-longmemeval"))
-        mb.add_cascade(label="帮助", menu=m_help)
-        self.root.config(menu=mb)
-
-    @staticmethod
-    def _open_doc(rel: str) -> None:
-        p = Path(rel)
-        if p.exists():
-            os.startfile(p)  # type: ignore[attr-defined] # Windows
-        else:
-            messagebox.showinfo("提示", f"未找到 {rel}（仓库内查看 docs/ 目录）")
-
-    def set_status(self, text: str, busy: bool = False) -> None:
-        self._busy = busy
-        self._status_base = text
-        self.var_status.set(text + ("…" if busy else ""))
-
-    # ---------------------------------------------------------------- 队列轮询
-    def _poll(self) -> None:
-        try:
-            while True:
-                kind, payload = self.q.get_nowait()
-                if kind == "started":
-                    self.memory = payload
-                    st = self.memory.stats()
-                    self.btn_ask.config(state="normal")
-                    self.btn_add.config(state="normal")
-                    self.btn_start.config(state="normal")
-                    self.var_dot.set(f"🟢 llm={st['llm']} · embed={st['embed']}")
-                    self.set_status(f"记忆卡 {st['cards']} 张 · 就绪")
-                    self._refresh_table()
-                    self._refresh_agents()
-                    self._chat_sys(f"系统就绪（{st['llm']} / {st['embed']}，"
-                                   f"记忆卡 {st['cards']} 张）。直接提问，或在「记忆库」页"
-                                   "点「⬇️ 载入示例记忆」快速体验。")
-                    self.ent_q.focus_set()
-                elif kind == "start_failed":
-                    self.btn_start.config(state="normal")
-                    self.set_status("启动失败")
-                    messagebox.showerror("启动失败", payload)
-                elif kind == "answer":
-                    ans, ev = payload
-                    self._chat_bot(ans, ev)
-                    self.btn_ask.config(state="normal")
-                    self.set_status(f"记忆卡 {self.memory.stats()['cards']} 张 · 就绪")
-                    self.ent_q.focus_set()
-                elif kind == "ingested":
-                    self._chat_sys(payload)
-                    self._refresh_table()
-                    self.btn_add.config(state="normal")
-        except queue.Empty:
-            pass
-        if getattr(self, "_busy", False):
-            self._busy_dots = (self._busy_dots + 1) % 4
-            self.var_status.set(self._status_base + "·" * self._busy_dots)
-        self.root.after(150, self._poll)
-
-    # ---------------------------------------------------------------- 动作
     def _ask(self) -> None:
         if not self.memory:
-            messagebox.showinfo("提示", "请先在顶部点「启动系统」")
+            self.set_status("请先在本页右上角点「启动系统」")
             return
+        if getattr(self, "_busy_answer", False):
+            return                      # 提问进行中：回车/快捷问题/按钮共用此闸
         qtext = self.ent_q.get().strip()
         if not qtext:
             return
         self.ent_q.delete(0, "end")
-        self._chat_you(qtext)
-        self.btn_ask.config(state="disabled")
+        self._busy_answer = True
+        self._chat_turn("你", qtext)
+        self.btn_ask.set_enabled(False)
         self.set_status("思考中", busy=True)
         as_of = self.ent_asof.get().strip() or None
 
@@ -406,193 +508,657 @@ class LmemApp:
 
         threading.Thread(target=work, daemon=True).start()
 
+    # ---------- 导入 ----------
     def _add(self) -> None:
-        if not self.memory:
+        if not self.memory or getattr(self, "_busy_ingest", False):
             return
         text = self.txt_add.get("1.0", "end").strip()
         if not text:
             return
-        self.btn_add.config(state="disabled")
+        self._busy_ingest = True
+        self.btn_add.set_enabled(False)
+        self.txt_add.delete("1.0", "end")
 
         def work():
             try:
                 out = self.memory.ingest_text(text)
-                self.q.put(("ingested", f"已导入 {out['sessions']} 个会话，"
-                            f"现有 {out['cards']} 张记忆卡"))
+                self.q.put(("ingested",
+                            f"已导入 {out['sessions']} 个会话，现有 {out['cards']} 张记忆卡"))
             except Exception as e:  # noqa: BLE001
                 self.q.put(("ingested", f"导入失败：{e}"))
 
         threading.Thread(target=work, daemon=True).start()
-        self.txt_add.delete("1.0", "end")
 
     def _load_demo(self) -> None:
         if not self.memory:
-            messagebox.showinfo("提示", "请先「启动系统」")
+            self.set_status("请先回「总览」页启动系统")
             return
+        if getattr(self, "_busy_ingest", False):
+            return
+        self._busy_ingest = True
+        self.btn_demo.set_enabled(False)
         self.txt_add.delete("1.0", "end")
         self.txt_add.insert("1.0", DEMO_TEXT)
 
         def work():
             try:
                 out = self.memory.ingest_text(DEMO_TEXT)
-                self.q.put(("ingested", f"示例记忆已载入（{out['cards']} 张卡）。"
-                            "去「对话」页问问看！"))
+                self.q.put(("ingested",
+                            f"示例记忆已载入（共 {out['cards']} 张卡）。去「总览」页提问试试"))
             except Exception as e:  # noqa: BLE001
                 self.q.put(("ingested", f"载入失败：{e}"))
 
         threading.Thread(target=work, daemon=True).start()
 
     def _reset(self) -> None:
-        if not self.memory or not messagebox.askyesno("确认", "清空整个记忆库？"):
+        if not self.memory or not self._confirm_danger(
+                "清空记忆库", "将删除全部记忆卡与会话，无法恢复。确定清空？"):
             return
         self.memory.reset()
-        self._refresh_table()
+        self._refresh_records()
+        self._refresh_stats()
         self._chat_sys("记忆库已清空。")
 
-    def _refresh_table(self) -> None:
-        for i in self.tree.get_children():
-            self.tree.delete(i)
-        if not self.memory:
-            self.lbl_count.config(text="")
-            return
-        query = self.ent_search.get().strip()
-        rows = (self.memory.search(query, 50) if query else
-                [{"id": c.id, "kind": c.kind, "date": c.valid_from,
-                  "content": c.content} for c in
-                 self.memory.store.all_cards()[-50:]][::-1])
-        kind_cn = {"profile": "画像", "atom": "原子", "fact": "事实", "note": "笔记"}
-        for n, r in enumerate(rows):
-            iid = self.tree.insert("", "end", values=(
-                r["id"], kind_cn.get(r["kind"], r["kind"]), r["date"],
-                r["content"][:90]))
-            if n % 2 == 1:
-                self.tree.item(iid, tags=("alt",))
-        self.tree.tag_configure("alt", background=C["row_alt"])
-        total = self.memory.stats()["cards"]
-        self.lbl_count.config(text=f"{len(rows)} / {total} 张")
+    # ---------- 连接测试 ----------
+    def _check_api(self) -> None:
+        """API 可用性分类诊断：限流(含重置时刻)/余额不足/密钥无效/网络不通/正常，
+        并报告备用供应商与当前降级态（写失败自动降级的可见入口）。"""
+        profile = self.active_profile
+        self.set_status(f"探测 API 可用性：{profile.name} …", busy=True)
 
-    def _card_detail(self, _e) -> None:
-        sel = self.tree.selection()
-        if not sel:
+        def work():
+            try:
+                from systems.health import health_report
+                c = profile.to_llm_choice()
+                mem = (self.memory.stats() if self.memory else {})
+                r = health_report(c.protocol, c.base_url, c.api_key, c.model)
+                self.q.put(("api_status_ok", (profile.name, r, mem)))
+            except Exception as e:  # noqa: BLE001
+                self.q.put(("test_result",
+                            (False, f"探测失败：{e}", profile.name)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_api_status(self, name: str, r: dict, mem_stats: dict) -> None:
+        lines = [f"连接：{name}", f"LLM：{r['llm_summary']}",
+                 f"备用供应商：{'✅ DeepSeek（主端点失败自动切换，熔断 5 分钟）' if r['fallback']['available'] else '⚪ 未配置（.env 加 DEEPSEEK_API_KEY 可启用）'}"]
+        if r.get("embed_summary"):
+            lines.append(f"嵌入端点：{r['embed_summary']}")
+        if mem_stats.get("degraded_to"):
+            lines.append(f"⚠ 当前处于降级态：{mem_stats['degraded_to']}")
+        tip = {"rate_limited": "限流中：写入将自动走备用或规则兜底，等待重置时刻即可。",
+               "insufficient_balance": "余额不足：请充值或更换 API Key。",
+               "auth_error": "密钥无效：请检查连接配置中的 Key。",
+               "network_error": "网络不通：检查代理/防火墙；写入会自动降级。",
+               "model_error": "模型名错误：请修改连接配置中的模型名。",
+               "not_configured": "未配置密钥：当前为离线演示模式。"}.get(
+                   r["llm"]["status"], "")
+        if tip:
+            lines.append("建议：" + tip)
+        self.set_status(f"API 状态：{r['llm_summary']}")
+        import tkinter.messagebox as mb
+        mb.showinfo("API 可用性", "\n".join(lines))
+
+    def _test_connection(self) -> None:
+        profile = self.active_profile
+        self.set_status(f"测试连接：{profile.name} …", busy=True)
+        self.link_banner.hide()
+
+        def work():
+            saved = os.environ.get("EMBED_BACKEND")
+            try:
+                from systems.interactive import EmbedChoice, InteractiveMemory
+                mem = InteractiveMemory(llm=profile.to_llm_choice(),
+                                        embed=EmbedChoice(tier="none"),
+                                        store_path=":memory:")
+                comp = mem.backend.complete(
+                    task="generate", model_cfg=mem._model_cfg(),   # noqa: SLF001
+                    system="You are a connectivity test. Reply with exactly: OK",
+                    user="ping")
+                reply = (comp.text or "").strip()[:120] or "(空回复)"
+                self.q.put(("test_result",
+                            (True, f"{profile.name} 连接正常。模型回复：{reply}",
+                             profile.name)))
+            except Exception as e:  # noqa: BLE001
+                self.q.put(("test_result",
+                            (False, f"{profile.name} 连接失败：{e}",
+                             profile.name)))
+            finally:
+                if saved is None:
+                    os.environ.pop("EMBED_BACKEND", None)
+                else:
+                    os.environ["EMBED_BACKEND"] = saved
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---------- 配置档编辑 ----------
+    def _edit_profile(self, profile: Profile | None, preset: Profile | None = None):
+        dlg = tk.Toplevel(self.root)
+        dlg.title("连接配置")
+        dlg.configure(background=ef.LIGHT["paper"])
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.geometry("+%d+%d" % (self.root.winfo_rootx() + 160,
+                                 self.root.winfo_rooty() + 90))
+        wrap = tk.Frame(dlg, background=ef.LIGHT["paper"])
+        wrap.pack(fill="both", expand=True, padx=24, pady=16)
+        src = profile or preset or Profile("")
+        ef.SectionHeader(wrap, "EDIT PROFILE",
+                         "编辑连接" if profile else "新建连接")
+
+        def row(label_en, label_cn, widget_factory):
+            r = tk.Frame(wrap, background=ef.LIGHT["paper"])
+            r.pack(fill="x", pady=(10, 0))
+            lab = tk.Frame(r, background=ef.LIGHT["paper"], width=150)
+            lab.pack(side="left", anchor="nw")
+            tk.Label(lab, text=label_en.upper(), font=ef.f_wide(7, "bold"),
+                     fg=ef.LIGHT["ink2"], background=ef.LIGHT["paper"],
+                     anchor="w").pack(anchor="w")
+            tk.Label(lab, text=label_cn, font=ef.f_cn(10, "bold"),
+                     fg=ef.LIGHT["ink"], background=ef.LIGHT["paper"],
+                     anchor="w").pack(anchor="w")
+            w = widget_factory(r)
+            w.pack(side="left", fill="x", expand=True, ipady=4)
+            return w
+
+        # 名称行
+        r0 = tk.Frame(wrap, background=ef.LIGHT["paper"])
+        r0.pack(fill="x", pady=(12, 0))
+        tk.Label(r0, text="NAME", font=ef.f_wide(7, "bold"),
+                 fg=ef.LIGHT["ink2"], background=ef.LIGHT["paper"]).pack(
+            side="left")
+        ent_name = ef.styled_entry(r0)
+        ent_name.pack(side="left", fill="x", expand=True, ipady=4, padx=(8, 0))
+        ent_name.insert(0, src.name if not preset else f"{preset.name} 副本")
+
+        var_proto = tk.StringVar(
+            value=apiprofiles.PROTOCOLS[src.protocol] if src.protocol in
+            apiprofiles.PROTOCOLS else apiprofiles.PROTOCOLS["openai"])
+
+        def _proto_widget(r):
+            cb = ttk.Combobox(r, textvariable=var_proto, state="readonly",
+                              values=list(apiprofiles.PROTOCOLS.values()),
+                              style="EF.TCombobox", font=ef.f_cn(9))
+            return cb
+
+        row("PROTOCOL", "协议", _proto_widget)
+        ent_url = row("BASE URL", "接口地址",
+                      lambda r: ef.styled_entry(r))
+        ent_url.insert(0, src.base_url)
+        ent_model = row("MODEL", "模型名", lambda r: ef.styled_entry(r))
+        ent_model.insert(0, src.model)
+        ent_key = row("API KEY", "密钥",
+                      lambda r: ef.styled_entry(r, show="•"))
+        ent_key.insert(0, src.api_key)
+        ef.field_label(wrap, ["密钥支持 ENV:变量名 引用环境变量（推荐，不落明文）",
+                              "留空则沿用 .env / 环境变量回退逻辑"], size=9
+                       ).pack(anchor="w", pady=(8, 0))
+
+        if preset is not None and preset.note:
+            ef.field_label(wrap, [preset.note], size=9).pack(anchor="w")
+
+        btns = tk.Frame(wrap, background=ef.LIGHT["paper"])
+        btns.pack(fill="x", pady=(16, 0))
+        ef.ChamferButton(btns, text="取消", kind="ghost",
+                         command=dlg.destroy).pack(side="right")
+
+        def save():
+            name = ent_name.get().strip()
+            if not name:
+                self.link_banner.show("连接名称不能为空。")
+                return
+            if any(p.name == name and p is not profile for p in self.profiles):
+                self.link_banner.show(f"已有名为「{name}」的连接，请换一个名字。")
+                return
+            proto = next((k for k, v in apiprofiles.PROTOCOLS.items()
+                          if v == var_proto.get()), "openai")
+            p = Profile(name=name, protocol=proto,
+                        base_url=ent_url.get().strip(),
+                        model=ent_model.get().strip(),
+                        api_key=ent_key.get().strip())
+            for i, old in enumerate(self.profiles):
+                if (profile is not None and old.name == profile.name) or \
+                        (preset is not None and old.name == name):
+                    self.profiles[i] = p
+                    break
+            else:
+                self.profiles.append(p)
+            if profile is not None and self.active_name == profile.name:
+                self.active_name = name
+            self._persist_profiles()
+            self._refresh_profiles()
+            dlg.destroy()
+            self.set_status(f"已保存连接「{name}」。启动系统后生效。")
+
+        ef.ChamferButton(btns, text="保存", en_label="SAVE", kind="primary",
+                         command=save).pack(side="right", padx=(0, 8))
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+
+    def _delete_profile(self, profile: Profile):
+        if len(self.profiles) <= 1:
+            self.link_banner.show("至少保留一个连接配置。")
             return
-        _, kind, date, _ = self.tree.item(sel[0], "values")
-        cid = self.tree.item(sel[0], "values")[0]
-        card = self.memory.store.get(cid) if self.memory else None
+        if not self._confirm_danger("删除连接", f"删除连接「{profile.name}」？"):
+            return
+        self.profiles = [p for p in self.profiles if p.name != profile.name]
+        if self.active_name == profile.name:
+            self.active_name = self.profiles[0].name
+        self._persist_profiles()
+        self._refresh_profiles()
+
+    def _pick_profile(self, name: str):
+        self.active_name = name
+        self._persist_profiles()
+        self._refresh_profiles()
+        self.set_status(f"当前连接：{name}。启动系统后生效。")
+
+    def _refresh_profiles(self):
+        self.profile_list.clear()
+        for p in self.profiles:
+            self._profile_row(p)
+
+    def _profile_row(self, p: Profile):
+        active = p.name == self.active_name
+        row = tk.Frame(self.profile_list.inner, background=ef.LIGHT["panel"])
+        row.pack(fill="x")
+        inner = tk.Frame(row, background=ef.LIGHT["panel"])
+        inner.pack(fill="x", side="left", expand=True)
+        l1 = tk.Frame(inner, background=ef.LIGHT["panel"])
+        l1.pack(fill="x", anchor="w", padx=14, pady=(8, 0))
+        ef.TagNum(l1, "No." + str(self.profiles.index(p) + 1).zfill(3),
+                  current=active).pack(side="left")
+        tk.Label(l1, text=p.name, font=ef.f_cn(11, "bold"), fg=ef.LIGHT["ink"],
+                 background=ef.LIGHT["panel"]).pack(side="left", padx=(10, 0))
+        if active:
+            ef.StatusChip(l1, "当前", "on").pack(side="left", padx=(10, 0))
+        ef.field_label(inner, [p.describe(), p.key_source()],
+                       size=9).pack(anchor="w", padx=14, pady=(0, 2))
+        ef.field_label(inner, [p.note] if p.note else [], size=9
+                       ).pack(anchor="w", padx=14, pady=(0, 8))
+        btns = tk.Frame(row, background=ef.LIGHT["panel"])
+        btns.pack(side="right", padx=(0, 14))
+        ef.ChamferButton(btns, text="删除", kind="danger", small=True,
+                         command=lambda p=p: self._delete_profile(p)).pack(
+            side="right")
+        ef.ChamferButton(btns, text="编辑", kind="default", small=True,
+                         command=lambda p=p: self._edit_profile(p)).pack(
+            side="right", padx=(0, 6))
+        ef.ChamferButton(btns, text="设为当前" if not active else "使用中",
+                         kind="chip", small=True,
+                         command=lambda p=p: self._pick_profile(p.name)
+                         ).pack(side="right", padx=(0, 6))
+        ef.Rule(row).pack(fill="x")
+        for w in (row, inner, l1):
+            w.bind("<Button-1>", lambda e, n=p.name: self._pick_profile(n))
+        self.lbl_active.configure(text=f"当前连接 │ {self.active_name}")
+
+    # ---------- 记忆库列表 ----------
+    def _refresh_records(self) -> None:
+        self.list.clear()
+        rows = []
+        if self.memory:
+            query = self.ent_search.get().strip()
+            if query:
+                rows = self.memory.search(query, 50)
+            else:
+                rows = [{"id": c.id, "kind": c.kind, "date": c.valid_from,
+                         "content": c.content}
+                        for c in self.memory.store.all_cards()[-50:]][::-1]
+        total = self.memory.stats()["cards"] if self.memory else 0
+        self.lbl_rcount.configure(text=f"显示 {len(rows)} │ 共 {total} 张")
+        if not rows:
+            self.list.pack_forget()
+            self.empty_records.pack(fill="x", pady=(0, 6))
+            return
+        self.empty_records.pack_forget()
+        self.list.pack(fill="both", expand=True, pady=(0, 6))
+        self._row_widgets = []
+        for i, r in enumerate(rows):
+            date = (r["date"] or "无日期").replace("-", ".")
+            w = ef.RecordRow(
+                self.list.inner, no="No.%03d" % (i + 1),
+                meta=[KIND_CN.get(r["kind"], r["kind"]), date],
+                content=r["content"],
+                on_click=lambda rid=r["id"]: self._select_record(rid),
+                on_double=lambda rid=r["id"]: self._card_detail(rid))
+            w.pack(fill="x")
+            self._row_widgets.append((r["id"], w))
+
+    def _select_record(self, rid: str) -> None:
+        for _id, w in getattr(self, "_row_widgets", []):
+            w.set_selected(_id == rid)
+
+    def _card_detail(self, rid: str) -> None:
+        card = self.memory.store.get(rid) if self.memory else None
         win = tk.Toplevel(self.root)
-        win.title(f"记忆卡 {cid}")
-        win.geometry("560x300")
-        body = scrolledtext.ScrolledText(win, wrap="word", font=(FONT, 10), padx=10,
-                                         pady=8, bd=0)
-        body.pack(fill="both", expand=True)
+        win.title(f"记忆卡 {rid}")
+        win.configure(background=ef.LIGHT["paper"])
+        win.geometry("+%d+%d" % (self.root.winfo_rootx() + 220,
+                                 self.root.winfo_rooty() + 120))
+        wrap = tk.Frame(win, background=ef.LIGHT["paper"])
+        wrap.pack(fill="both", expand=True, padx=20, pady=14)
+        ef.SectionHeader(wrap, "MEMORY CARD", "记忆卡详情")
         if card:
-            body.insert("end", f"类型：{kind}    日期：{date}    "
-                          f"生效期：{card.valid_from}"
-                          f"{' → ' + card.valid_to + '（已失效）' if card.valid_to else '（有效）'}\n"
-                          f"会话：{card.session_id or '-'}\n\n{card.content}")
+            ef.field_label(wrap, [
+                f"编号 {card.id}",
+                f"类型 {KIND_CN.get(card.kind, card.kind)}",
+                f"日期 {card.valid_from}".replace("-", "."),
+                f"状态 {'已失效' if card.valid_to else '有效'}",
+                f"会话 {card.session_id or '-'}"], size=9
+                ).pack(anchor="w", pady=(8, 6))
+            body = ef.styled_text(wrap, height=8, wrap="word")
+            body.pack(fill="both", expand=True)
+            body.insert("1.0", card.content)
+            body.configure(state="disabled")
         else:
-            body.insert("end", "卡片详情不可用")
-        body.config(state="disabled")
+            ef.field_label(wrap, ["卡片详情不可用"], size=10).pack(pady=8)
+        ef.ChamferButton(wrap, text="关闭", kind="ghost",
+                         command=win.destroy).pack(anchor="e", pady=(10, 0))
+        win.bind("<Escape>", lambda e: win.destroy())
 
+    # ---------- Agent 接入 ----------
     def _refresh_agents(self) -> None:
-        for i in self.tree_agent.get_children():
-            self.tree_agent.delete(i)
-        for n, s in enumerate(autoconfig.detect_all()):
-            flag = "✅ 已接入" if s["configured"] else (
-                "⚠️ 未接入" if s["config_exists"] else "⚪ 未检测到")
-            iid = self.tree_agent.insert("", "end", values=(s["name"], flag,
-                                                            s["config_path"]))
-            if n % 2 == 1:
-                self.tree_agent.item(iid, tags=("alt",))
-        self.tree_agent.tag_configure("alt", background=C["row_alt"])
+        self.agent_rows.clear()
+        statuses = autoconfig.detect_all()
+        n_on = sum(1 for s in statuses if s["configured"])
+        self.lbl_agent_count.configure(text=f"已接入 {n_on} / {len(statuses)}")
+        for i, st in enumerate(statuses, 1):
+            self._agent_row(st, i)
 
-    def _connect(self, agent: str) -> None:
-        llm = self.memory.stats()["llm"] if self.memory else "mock"
+    def _agent_row(self, st: dict, idx: int) -> None:
+        inner = self.agent_rows.inner
+        row = tk.Frame(inner, background=ef.LIGHT["panel"])
+        row.pack(fill="x")
+        line1 = tk.Frame(row, background=ef.LIGHT["panel"])
+        line1.pack(fill="x", anchor="w", padx=14, pady=(8, 0))
+        ef.TagNum(line1, "No.%02d" % idx).pack(side="left")
+        tk.Label(line1, text=st["name"].upper(), font=ef.f_wide(8, "bold"),
+                 fg=ef.LIGHT["ink"], background=ef.LIGHT["panel"]).pack(
+            side="left", padx=(10, 0))
+        tk.Label(line1, text=st["cn"], font=ef.f_cn(9, "bold"),
+                 fg=ef.LIGHT["ink"],
+                 background=ef.LIGHT["panel"]).pack(side="left", padx=(8, 0))
+        state = "on" if st["configured"] else (
+            "off" if st["config_exists"] else "na")
+        text = "已接入" if st["configured"] else (
+            "未接入" if st["config_exists"] else "未检测到")
+        ef.StatusChip(line1, text, state).pack(side="left", padx=(12, 0))
+        btns = tk.Frame(row, background=ef.LIGHT["panel"])
+        btns.place(relx=1.0, x=-14, anchor="ne", y=6)
+        ef.ChamferButton(btns, text="移除", kind="ghost", small=True,
+                         command=lambda a=st["agent"]: self._disconnect_agent(a)
+                         ).pack(side="right")
+        ef.ChamferButton(btns, text="接入", en_label="LINK", kind="default",
+                         small=True,
+                         command=lambda a=st["agent"]: self._connect_agent(a)
+                         ).pack(side="right", padx=(0, 6))
+        path = st["config_path"]
+        if len(path) > 66:
+            path = path[:44] + " … " + path[-18:]
+        ef.field_label(row, [path], size=9).pack(anchor="w", padx=14,
+                                                 pady=(2, 8), fill="x")
+        ef.Rule(row).pack(fill="x")
+
+    def _connect_agent(self, agent: str) -> None:
+        profile = self.active_profile
+        tier = self.embed_tier
         try:
-            out = autoconfig.connect(agent, llm=llm)
-            self._append_area(self.txt_agent,
-                              f"✅ {out['name']} 接入成功\n   配置：{out['config_path']}\n"
-                              f"   备份：{out.get('backup', '（新文件）')}\n"
-                              f"   ⚠️ 请完全退出并重新打开 {out['name']} 后生效。\n")
+            out = autoconfig.connect(agent, embed=tier, env=profile.to_env())
+            self.agent_banner.show(
+                f"{out['name']} 接入成功：{out['config_path']}"
+                f"（备份：{out.get('backup') or '新文件'}）。"
+                f"请完全退出并重新打开 {out['name']} 后生效。")
+            self._agent_log(
+                f"[OK] {out['name']} -> {out['config_path']}\n"
+                f"      env: {profile.to_env()}\n")
         except Exception as e:  # noqa: BLE001
-            self._append_area(self.txt_agent, f"❌ 接入失败：{e}\n")
+            self.agent_banner.show(f"{agent} 接入失败：{e}")
+            self._agent_log(f"[FAIL] {agent}: {e}\n")
         self._refresh_agents()
 
-    def _selfcheck(self) -> None:
-        self._append_area(self.txt_agent, autoconfig.selfcheck_text(
-            llm="mock", embed="none") + "\n")
+    def _disconnect_agent(self, agent: str) -> None:
+        try:
+            out = autoconfig.disconnect(agent)
+            self.agent_banner.show(f"{autoconfig.AGENT_NAMES.get(agent, agent)}："
+                                   f"{out.get('note', '')}")
+            self._agent_log(f"[DEL] {agent}: {out}\n")
+        except Exception as e:  # noqa: BLE001
+            self.agent_banner.show(f"移除失败：{e}")
+        self._refresh_agents()
 
-    # ---------------------------------------------------------------- 对话渲染
-    def _ts(self) -> str:
+    def _connect_custom(self) -> None:
+        path = self.ent_custom.get().strip()
+        if not path:
+            self.agent_banner.show("请先填写配置文件的完整路径。")
+            return
+        profile = self.active_profile
+        try:
+            out = autoconfig.connect_custom(path, embed=self.embed_tier,
+                                            env=profile.to_env())
+            self.agent_banner.show(f"已写入 {out['config_path']}。")
+            self._agent_log(f"[OK] custom -> {out['config_path']}\n")
+        except Exception as e:  # noqa: BLE001
+            self.agent_banner.show(f"接入失败：{e}")
+            self._agent_log(f"[FAIL] custom: {e}\n")
+
+    def _selfcheck(self) -> None:
+        self.set_status("自检运行中（约十几秒）", busy=True)
+
+        def work():
+            self.q.put(("selfcheck", autoconfig.selfcheck_text(
+                llm="mock", embed="none")))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _agent_log(self, text: str) -> None:
+        self.txt_agent.configure(state="normal")
+        self.txt_agent.insert("end", text)
+        self.txt_agent.see("end")
+        self.txt_agent.configure(state="disabled")
+
+    # ---------- 确认对话框 ----------
+    def _confirm(self, title: str, message: str) -> bool:
+        return self._confirm_dialog(title, message, danger=False)
+
+    def _confirm_danger(self, title: str, message: str) -> bool:
+        return self._confirm_dialog(title, message, danger=True)
+
+    def _confirm_dialog(self, title: str, message: str, danger: bool) -> bool:
+        dlg = tk.Toplevel(self.root)
+        dlg.title(title)
+        dlg.configure(background=ef.LIGHT["paper"])
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+        dlg.geometry("+%d+%d" % (self.root.winfo_rootx() + 300,
+                                 self.root.winfo_rooty() + 240))
+        wrap = tk.Frame(dlg, background=ef.LIGHT["paper"])
+        wrap.pack(padx=24, pady=18)
+        ef.SectionHeader(wrap, "CONFIRM", title)
+        tk.Label(wrap, text=message, font=ef.f_cn(10), fg=ef.LIGHT["ink"],
+                 background=ef.LIGHT["paper"], wraplength=380,
+                 justify="left").pack(anchor="w", pady=(12, 4))
+        result = {"ok": False}
+        btns = tk.Frame(wrap, background=ef.LIGHT["paper"])
+        btns.pack(fill="x", pady=(12, 0))
+        ef.ChamferButton(btns, text="取消", kind="ghost",
+                         command=dlg.destroy).pack(side="right")
+
+        def yes():
+            result["ok"] = True
+            dlg.destroy()
+
+        ef.ChamferButton(btns, text="确认", kind="danger" if danger
+                         else "primary", command=yes).pack(side="right",
+                                                           padx=(0, 8))
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        dlg.wait_window()
+        return result["ok"]
+
+    # ================================================================ 对话渲染
+    def _chat_ts(self) -> str:
         return _dt.datetime.now().strftime("%H:%M:%S")
 
     def _welcome_chat(self) -> None:
-        self._append_raw("欢迎使用 LMem 🧠\n", ("bot",))
-        self._append_raw("1. 顶部选择协议与嵌入档位 → 「▶ 启动系统」\n"
-                         "2. 「记忆库」页点「⬇️ 载入示例记忆」\n"
-                         "3. 回到本页提问（Enter 发送，Ctrl+L 清屏）\n",
-                         ("t",))
+        self._chat_append(f"[{_dt.date.today().strftime('%Y.%m.%d')}] LMEM v3\n",
+                          ("sys",))
+        self._chat_append("1. 「连接」页选好 API 与嵌入档位 → 「总览」页右上角「启动系统」\n"
+                          "2. 「记忆库」页「载入示例记忆」\n"
+                          "3. 回本页提问（Enter 发送，Ctrl+L 清屏）。提问旁的 AS-OF\n"
+                          "   留空按今天回答，填 2024-06-01 则按那天为止的记忆回答。\n",
+                          ("sys",))
 
-    def _chat_you(self, text: str) -> None:
-        self._append_raw(f"[{self._ts()}] 你\n", ("you",), ("you_t",))
-        self._append_raw(text + "\n", ("you_t",))
+    def _chat_turn(self, who: str, text: str) -> None:
+        self.chat.configure(state="normal")
+        self.chat.insert("end", self._chat_ts(), ("ts",))
+        self.chat.insert("end", f" │ {who}\n", ("field",))
+        self.chat.insert("end", text + "\n", ("body",))
+        self.chat.see("end")
+        self.chat.configure(state="disabled")
 
     def _chat_bot(self, ans: str, ev: list) -> None:
-        self._append_raw(f"[{self._ts()}] LMem\n", ("bot",), ("bot_t",))
-        self._append_raw(ans + "\n", ("bot_t",))
+        self._chat_turn("LMem", ans)
         if ev:
-            top = "  ".join(f"[{e['cite']}]{e['content'][:38]}" for e in ev[:3])
-            self._append_raw(f"依据 {top}\n", ("ev",))
+            top = "  ".join(f"[{e['cite']}] {e['content'][:38]}"
+                            for e in ev[:3])
+            self._chat_append(f"依据 {top}\n", ("ev",))
 
     def _chat_sys(self, text: str) -> None:
-        self._append_raw(text + "\n", ("sys",))
+        self._chat_append(text + "\n", ("sys",))
 
-    def _append_raw(self, text: str, *tags: tuple) -> None:
-        self.chat.config(state="normal")
-        first, *rest = tags
-        self.chat.insert("end", text, first)
+    def _chat_append(self, text: str, tags: tuple) -> None:
+        self.chat.configure(state="normal")
+        self.chat.insert("end", text, tags)
         self.chat.see("end")
-        self.chat.config(state="disabled")
+        self.chat.configure(state="disabled")
 
     def _clear_chat(self) -> None:
-        self.chat.config(state="normal")
+        self.chat.configure(state="normal")
         self.chat.delete("1.0", "end")
-        self.chat.config(state="disabled")
+        self.chat.configure(state="disabled")
         self._welcome_chat()
 
-    @staticmethod
-    def _append_area(widget: scrolledtext.ScrolledText, text: str) -> None:
-        widget.config(state="normal")
-        widget.insert("end", text)
-        widget.see("end")
-        widget.config(state="disabled")
+    # ================================================================ 统计
+    def _refresh_stats(self) -> None:
+        if self.memory is None:
+            self.kb_cards.set("0", "未启动")
+            self.kb_sessions.set("0", "未启动")
+            self.kb_backend.set("—", "启动后显示")
+            self.kb_qa.set("0", "本次会话")
+            self.nav.set_stats("OFFLINE", "系统未启动")
+            self.dial.set([], "")          # 空态默认文案：启动系统后这里显示记忆构成
+            return
+        st = self.memory.stats()
+        self.kb_cards.set(str(st["cards"]), f"active {st.get('active', '—')}")
+        self.kb_sessions.set(str(st.get("sessions", "—")), "全部会话")
+        self.kb_backend.set(st["llm"], st["embed"])
+        self.kb_qa.set(str(self.qa_count), "本次会话")
+        self.nav.set_stats(f"{st['cards']}",
+                           f"记忆卡 {st['cards']} │ 问答 {self.qa_count}")
+        by_kind = st.get("by_kind") or {}
+        self.dial.set([(KIND_CN.get(k, k), v) for k, v in by_kind.items()],
+                      "暂无记忆")
 
-    # ---------------------------------------------------------------- 窗口状态
+    # ================================================================ 队列轮询
+    def _poll(self) -> None:
+        try:
+            while True:
+                kind, payload = self.q.get_nowait()
+                if kind == "started":
+                    if self.memory is not None:   # 重启：释放旧库连接
+                        try:
+                            self.memory.store.conn.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    self.memory = payload
+                    self._starting = False
+                    st = self.memory.stats()
+                    self.btn_ask.set_enabled(True)
+                    self.btn_add.set_enabled(True)
+                    self.btn_demo.set_enabled(True)
+                    self.btn_start.set_enabled(True)
+                    self.btn_start.config_text("重启系统", "RESTART")
+                    self.chip_state.set(f"{st['llm']} · {st['embed']}", "on")
+                    self.quick_banner.hide()
+                    self.set_status(f"记忆卡 {st['cards']} 张 · 就绪")
+                    self._refresh_stats()
+                    self._refresh_records()
+                    self._chat_sys(f"系统就绪（{st['llm']} / {st['embed']}，"
+                                   f"记忆卡 {st['cards']} 张）。直接提问，或到"
+                                   "「记忆库」页「载入示例记忆」快速体验。")
+                    self.ent_q.focus_set()
+                elif kind == "start_failed":
+                    self._starting = False
+                    self.btn_start.set_enabled(True)
+                    self.set_status("启动失败")
+                    self.quick_banner.show(f"启动失败：{payload}")
+                elif kind == "answer":
+                    ans, ev = payload
+                    self.qa_count += 1
+                    self._busy_answer = False
+                    self._chat_bot(ans, ev)
+                    self.btn_ask.set_enabled(True)
+                    self.set_status(f"记忆卡 {self.memory.stats()['cards']} 张 · 就绪")
+                    self._refresh_stats()
+                    self.ent_q.focus_set()
+                elif kind == "ingested":
+                    self._busy_ingest = False
+                    self.btn_demo.set_enabled(True)
+                    self._chat_sys(payload)
+                    self._refresh_records()
+                    self._refresh_stats()
+                    self.btn_add.set_enabled(True)
+                elif kind == "api_status_ok":
+                    self._show_api_status(*payload)
+                elif kind == "test_result":
+                    ok, text, _name = payload
+                    self.link_banner.show(text)
+                    self.set_status("连接测试完成" if ok else "连接测试失败")
+                elif kind == "selfcheck":
+                    self._agent_log(payload + "\n")
+                    self.set_status("自检完成")
+        except queue.Empty:
+            pass
+        if getattr(self, "_busy", False):
+            self.var_status.set(self._status_base + " …")
+        self.root.after(150, self._poll)
+
+    # ================================================================ 窗口状态
     def _restore_geometry(self) -> None:
-        geo = None
+        geo, page = "1180x760", None
         try:
             if _STATE_FILE.exists():
-                geo = json.loads(_STATE_FILE.read_text(encoding="utf-8")).get("geometry")
+                data = json.loads(_STATE_FILE.read_text(encoding="utf-8"))
+                geo = data.get("geometry") or geo
+                page = data.get("page")
         except (json.JSONDecodeError, OSError):
             pass
-        self.root.geometry(geo or "1000x700")
+        self.root.geometry(geo)
+        self._saved_page = page or "overview"
 
     def _on_close(self) -> None:
         try:
             _STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            _STATE_FILE.write_text(json.dumps({"geometry": self.root.geometry()}),
-                                   encoding="utf-8")
+            _STATE_FILE.write_text(json.dumps({
+                "geometry": self.root.geometry(),
+                "page": getattr(self, "_current_page", "overview"),
+            }, ensure_ascii=False), encoding="utf-8")
         except OSError:
             pass
         self.root.destroy()
 
 
-import threading  # noqa: E402  (保持与 v1 相同的延迟导入位置)
-
-
 def main() -> None:
     _enable_dpi_awareness()
+    ef.load_fonts()
     root = tk.Tk()
-    app = LmemApp(root)
+    ef.verify_fonts(root)
+    ef.install_ttk_styles(root)
+    try:
+        root.iconbitmap(str(Path(__file__).parent / "assets" / "lmem.ico"))
+    except Exception:  # noqa: BLE001 - 图标缺失不影响使用
+        pass
+    LmemApp(root)
     root.mainloop()
 
 

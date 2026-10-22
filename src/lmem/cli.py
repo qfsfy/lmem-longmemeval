@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import time
 import sys
 from pathlib import Path
 
@@ -81,9 +82,11 @@ def build_parser() -> argparse.ArgumentParser:
     jp.add_argument("--ref", default="data/longmemeval/longmemeval_oracle.json")
 
     sub.add_parser("probe", help="探测 LLM/嵌入端点连通性")
-    cp = sub.add_parser("connect", help="一键把记忆系统接入电脑 AGENT（Claude Desktop / Cursor）")
-    cp.add_argument("agent", choices=["claude-desktop", "cursor", "all", "status"],
-                    help="目标 AGENT；all=两者都接入；status=只查看状态")
+    cp = sub.add_parser("connect", help="一键把记忆系统接入电脑 AGENT（Claude Code / Codex / Cursor 等 7 种）")
+    cp.add_argument("agent",
+                    choices=["claude-code", "claude-desktop", "cursor", "codex",
+                             "opencode", "trae", "zcode", "all", "status"],
+                    help="目标 AGENT；all=全部接入；status=只查看状态")
     cp.add_argument("--remove", action="store_true", help="移除接入（保留备份）")
     cp.add_argument("--llm", dest="mcp_llm", default=None, help="写入 MCP 环境的 LLM 协议")
     cp.add_argument("--embed", dest="mcp_embed", default=None, help="写入 MCP 环境的嵌入档位")
@@ -230,7 +233,12 @@ def cmd_connect(args) -> int:
     from lmem import autoconfig
     if args.agent == "status":
         for st in autoconfig.detect_all():
-            flag = "✅ 已接入" if st["configured"] else ("⚠️ 已安装未接入" if st["config_exists"] else "⚪ 未检测到")
+            if st["configured"]:
+                flag = "✅ 已接入"
+            elif st["config_exists"]:
+                flag = "⚠️ 未接入（配置文件存在，可能来自曾安装过的应用）"
+            else:
+                flag = "⚪ 未检测到"
             print(f"{flag}  {st['name']:<16} {st['config_path']}")
         return 0
     agents = list(autoconfig.AGENT_NAMES) if args.agent == "all" else [args.agent]
@@ -250,6 +258,20 @@ def cmd_probe(args) -> int:
     memory = make_memory(args)
     st = memory.stats()
     print("LLM 协议:", st["llm"], "| 嵌入档位:", st["embed"])
+    # API 可用性报告（限流/余额/密钥/网络分类诊断 + 降级链）
+    try:
+        r = memory.api_health()
+        print("API 状态:", r["llm_summary"])
+        if r.get("embed_summary"):
+            print("嵌入端点:", r["embed_summary"])
+        print("备用供应商:", "✅ DeepSeek 可用（主端点失败时自动切换）"
+              if r["fallback"]["available"] else "⚪ 未配置（建议 .env 加 DEEPSEEK_API_KEY）")
+        if r["llm"]["status"] == "rate_limited":
+            print("⚠ 当前限流中：写入将自动走备用/规则兜底；重置时刻见上")
+        elif r["llm"]["status"] == "insufficient_balance":
+            print("⚠ 余额不足：请充值或更换 Key 后再用")
+    except Exception as e:  # noqa: BLE001
+        print("API 状态探测失败:", str(e)[:100])
     t0 = time.time()
     out = memory.answer("Say OK if you can hear me.")
     print(f"生成连通: {out['answer'][:60]}  ({time.time()-t0:.1f}s)")
@@ -259,6 +281,8 @@ def cmd_probe(args) -> int:
         print(f"嵌入连通: dim={len(v[0])}  ({time.time()-t0:.1f}s)")
     else:
         print("嵌入: none（纯词法）")
+    if st.get("degraded_to"):
+        print(f"⚠ 当前处于降级态: {st['degraded_to']}（{st.get('llm_status','')[:60]}）")
     return 0
 
 

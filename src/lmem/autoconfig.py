@@ -1,62 +1,152 @@
+# -*- coding: utf-8 -*-
 """AGENT 一键接入（autoconfig）—— 自动把记忆系统的 MCP 服务注册到常见 AGENT 客户端。
 
-支持检测/接入：
-- Claude Desktop   （Windows: %APPDATA%/Claude/claude_desktop_config.json）
-- Cursor           （~/.cursor/mcp.json）
-- 通用 mcp.json    （任意自定义路径，高级用法）
+支持检测/接入（配置文件路径均已核实：官方文档 + 本机实证）：
+
+| Agent          | 配置文件（Windows）                       | 结构                          |
+|----------------|-------------------------------------------|-------------------------------|
+| Claude Desktop | %APPDATA%\\Claude\\claude_desktop_config.json | 顶层 mcpServers            |
+| Claude Code    | %USERPROFILE%\\.claude.json               | 顶层 mcpServers（混有运行状态，读-合并-写） |
+| Cursor         | %USERPROFILE%\\.cursor\\mcp.json          | 顶层 mcpServers               |
+| Trae           | %USERPROFILE%\\.trae\\mcp.json（国际版）    | 顶层 mcpServers               |
+|                | %USERPROFILE%\\.trae-cn\\mcp.json（国内版） |                              |
+| Codex CLI      | %USERPROFILE%\\.codex\\config.toml        | TOML [mcp_servers.<name>]    |
+| OpenCode       | %USERPROFILE%\\.config\\opencode\\opencode.json | "mcp" + type:local + command 数组 + environment |
+| ZCode          | %USERPROFILE%\\.zcode\\cli\\config.json   | mcp.servers.<name>（两层嵌套）|
+| 任意自定义路径  | 用户指定的任意 mcp.json                    | 顶层 mcpServers               |
 
 设计原则：
-- 合并写入：保留 AGENT 配置文件里已有的其他 MCP 服务器，只增/删 lmem-memory 键；
+- 合并写入：只增/删 lmem-memory 一个键，保留配置文件里的其他内容（含注释以外的 TOML 段）；
 - 写前备份：原文件复制为 *.bak-<时间戳>；
-- 无所畏惧：AGENT 未安装时也能写入配置（装好即生效），并如实标注状态。
+- 拒绝破坏：目标文件存在但无法解析时报错退出，绝不整体覆盖；
+- 未安装也能写：AGENT 未安装时照样写入（装好即生效），状态如实标注。
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 SERVER_KEY = "lmem-memory"
 
+# 展示顺序（桌面版「接入」页按此渲染；ZCode 是本项目主用 agent，置顶）
+AGENT_ORDER = ["zcode", "claude-code", "claude-desktop", "cursor", "codex",
+               "opencode", "trae"]
+
+AGENT_NAMES = {  # 向后兼容：agent -> 英文名
+    "claude-desktop": "Claude Desktop",
+    "claude-code": "Claude Code",
+    "cursor": "Cursor",
+    "trae": "Trae",
+    "codex": "Codex CLI",
+    "opencode": "OpenCode",
+    "zcode": "ZCode",
+}
+
+AGENT_CN = {
+    "claude-desktop": "Claude 桌面版",
+    "claude-code": "Claude Code",
+    "cursor": "Cursor",
+    "trae": "Trae（国际版/国内版自动探测）",
+    "codex": "Codex CLI",
+    "opencode": "OpenCode",
+    "zcode": "ZCode（智谱）",
+}
+
+# 每个 agent 的 MCP 块结构差异
+KIND_MCP = "mcp"          # 标准 mcpServers（claude-desktop / claude-code / cursor / trae）
+KIND_CODEX = "codex"      # TOML [mcp_servers.<name>]
+KIND_OPENCODE = "opencode"# "mcp" + type:local + command 数组 + environment
+KIND_ZCODE = "zcode"      # mcp.servers.<name> 两层嵌套
+
+_KINDS = {
+    "claude-desktop": KIND_MCP,
+    "claude-code": KIND_MCP,
+    "cursor": KIND_MCP,
+    "trae": KIND_MCP,
+    "codex": KIND_CODEX,
+    "opencode": KIND_OPENCODE,
+    "zcode": KIND_ZCODE,
+}
+
 
 def _python_exe() -> str:
     return sys.executable.replace("\\", "/")
 
 
-def _repo_dir() -> str:
-    return str(Path(__file__).resolve().parents[1]).replace("\\", "/")
+def _home() -> Path:
+    return Path.home()
 
 
-def server_block(llm: str | None = None, embed: str | None = None) -> dict:
-    """写入 AGENT 配置的 MCP 服务器块（子进程命令 + 环境变量）。"""
-    env = {}
+def _appdata() -> Path | None:
+    ad = os.environ.get("APPDATA")
+    return Path(ad) if ad else None
+
+
+# ---------------------------------------------------------------- 服务器块
+def server_block(llm: str | None = None, embed: str | None = None,
+                 env: dict | None = None) -> dict:
+    """写入 AGENT 配置的 MCP 服务器块（stdio 子进程 + 环境变量）。"""
+    e: dict[str, str] = {}
     if llm:
-        env["LMEM_LLM"] = llm
+        e["LMEM_LLM"] = llm
     if embed:
-        env["LMEM_EMBED"] = embed
-    block = {
-        "command": _python_exe(),
-        "args": ["-m", "lmem.mcp_server"],
-        "cwd": _repo_dir(),
-    }
+        e["LMEM_EMBED"] = embed
     if env:
-        block["env"] = env
+        for k in ("LMEM_LLM_URL", "LMEM_LLM_MODEL", "LMEM_API_KEY", "LMEM_STORE"):
+            v = env.get(k)
+            if v:
+                e[k] = v
+    block = {"command": _python_exe(), "args": ["-m", "lmem.mcp_server"]}
+    if e:
+        block["env"] = e
     return block
 
 
-# ---------------------------------------------------------------- 路径探测
+def _std_block(env_block: dict) -> dict:
+    """标准 mcpServers 条目（command/args/env）。"""
+    return {"command": _python_exe(), "args": ["-m", "lmem.mcp_server"],
+            "env": dict(env_block)}
 
-def _candidate_paths(rel_windows: str, rel_posix: str) -> list[Path]:
-    out = []
-    appdata = os.environ.get("APPDATA")
-    if appdata:
-        out.append(Path(appdata) / rel_windows)
-    out.append(Path.home() / "AppData" / "Roaming" / rel_windows)
-    out.append(Path.home() / rel_posix)
+
+# ---------------------------------------------------------------- 路径探测
+def agent_config_candidates(agent: str) -> list[Path]:
+    """一个 agent 的候选配置路径（已存在的优先级自然靠前由调用方判断）。"""
+    home = _home()
+    if agent == "claude-desktop":
+        out = []
+        if _appdata():
+            out.append(_appdata() / "Claude" / "claude_desktop_config.json")
+        out.append(home / "AppData" / "Roaming" / "Claude" /
+                   "claude_desktop_config.json")
+        out.append(home / ".config" / "Claude" / "claude_desktop_config.json")
+    elif agent == "claude-code":
+        out = [home / ".claude.json"]
+    elif agent == "cursor":
+        out = [home / ".cursor" / "mcp.json"]
+    elif agent == "trae":
+        out = [home / ".trae" / "mcp.json", home / ".trae-cn" / "mcp.json"]
+    elif agent == "codex":
+        cj = os.environ.get("CODEX_HOME")
+        out = [Path(cj) / "config.toml" if cj else home / ".codex" / "config.toml"]
+    elif agent == "opencode":
+        out = []
+        cd = os.environ.get("OPENCODE_CONFIG_DIR") or os.environ.get("XDG_CONFIG_HOME")
+        base = Path(cd) / "opencode" if cd else home / ".config" / "opencode"
+        out.append(base / "opencode.json")
+        out.append(base / "opencode.jsonc")   # OpenCode 同样接受 jsonc
+        out.append(home / ".opencode" / "opencode.json")
+        out.append(home / ".opencode" / "opencode.jsonc")
+    elif agent == "zcode":
+        out = [home / ".zcode" / "cli" / "config.json"]
+    else:
+        raise ValueError(f"未知 AGENT: {agent}")
     seen, uniq = set(), []
     for p in out:
         if p not in seen:
@@ -65,109 +155,363 @@ def _candidate_paths(rel_windows: str, rel_posix: str) -> list[Path]:
     return uniq
 
 
-def agent_config_candidates(agent: str) -> list[Path]:
-    if agent == "claude-desktop":
-        return _candidate_paths(
-            os.path.join("Claude", "claude_desktop_config.json"),
-            os.path.join(".config", "Claude", "claude_desktop_config.json"))
-    if agent == "cursor":
-        return _candidate_paths(os.path.join(".cursor", "mcp.json"),
-                                os.path.join(".cursor", "mcp.json"))
-    raise ValueError(f"未知 AGENT: {agent}")
-
-
-AGENT_NAMES = {"claude-desktop": "Claude Desktop", "cursor": "Cursor"}
-
-
 def agent_config_path(agent: str) -> Path:
-    """已存在的配置文件优先；否则取第一个候选路径（即写入位置）。"""
+    """已存在的配置文件优先；否则取第一个候选路径（即写入位置）。
+
+    .jsonc 只作探测候选：注释文件无法安全合并，写入目标选 .json。
+    """
     cands = agent_config_candidates(agent)
-    for p in cands:
+    for p in cands:                     # 已存在的 .json 最优先
+        if p.exists() and p.suffix.lower() != ".jsonc":
+            return p
+    for p in cands:                     # 已存在的 .jsonc（只读探测）
         if p.exists():
+            return p
+    for p in cands:                     # 都不存在 → 第一个非 jsonc 候选
+        if p.suffix.lower() != ".jsonc":
             return p
     return cands[0]
 
 
-# ---------------------------------------------------------------- 状态/读写
+# ---------------------------------------------------------------- JSON 读写
+def _read_json(path: Path) -> dict:
+    """读取 JSON 配置；文件损坏/编码错误时抛错（绝不吞掉用户的其他配置）。"""
+    try:
+        text = path.read_text(encoding="utf-8")
+        data = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise RuntimeError(
+            f"{path} 不是有效 JSON，已放弃修改（请先修复该文件）") from e
+    except UnicodeDecodeError as e:
+        raise RuntimeError(
+            f"{path} 不是 UTF-8 编码，已放弃修改（请先修复该文件）") from e
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{path} 顶层不是对象，已放弃修改")
+    return data
 
+
+def _write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                    encoding="utf-8")
+
+
+def _backup(path: Path) -> str | None:
+    if not path.exists():
+        return None
+    stem = str(path) + ".bak-" + time.strftime("%Y%m%d-%H%M%S")
+    bak, n = stem, 0
+    while os.path.exists(bak) and n < 99:   # 同秒多次写：追加序号避免撞名
+        n += 1
+        bak = f"{stem}-{n}"
+    shutil.copy2(path, bak)
+    return bak
+
+
+def _env_block(llm, embed, env) -> dict[str, str]:
+    """llm/embed 显式参数优先；其余 LMEM_* 键从 env 字典透传（含 LMEM_LLM）。"""
+    e: dict[str, str] = {}
+    if llm:
+        e["LMEM_LLM"] = llm
+    if embed:
+        e["LMEM_EMBED"] = embed
+    if env:
+        for k in ("LMEM_LLM", "LMEM_EMBED", "LMEM_LLM_URL", "LMEM_LLM_MODEL",
+                  "LMEM_API_KEY", "LMEM_STORE"):
+            if env.get(k) and k not in e:
+                e[k] = env[k]
+    return e
+
+
+# ---------------------------------------------------------------- TOML（Codex）
+_TOML_HEADER = re.compile(
+    r"^\s*\[\s*mcp_?servers?\s*\.\s*[\"']?" + re.escape(SERVER_KEY) +
+    r"[\"']?\s*\]\s*$", re.IGNORECASE)
+# lmem-memory 的子表（如 [mcp_servers.lmem-memory.env]）——段合并时必须一并处理
+_TOML_SUB = re.compile(
+    r"^\s*\[\s*mcp_?servers?\s*\.\s*[\"']?" + re.escape(SERVER_KEY) +
+    r"[\"']?\s*\.", re.IGNORECASE)
+_ANY_HEADER = re.compile(r"^\s*\[")
+
+
+def _toml_block_lines(env_block: dict) -> list[str]:
+    def q(s: str) -> str:  # JSON 字符串是合法 TOML 基本字符串
+        return json.dumps(s, ensure_ascii=False)
+    lines = [f"[mcp_servers.{SERVER_KEY}]",
+             f"command = {q(_python_exe())}",
+             'args = ["-m", "lmem.mcp_server"]']
+    if env_block:
+        inner = ", ".join(f"{k} = {q(v)}" for k, v in env_block.items())
+        lines.append(f"env = {{ {inner} }}")
+    return lines
+
+
+def _toml_section_span(lines: list[str]) -> tuple[int, int] | None:
+    """找到 lmem-memory 段（含其子表）的 [起, 止) 行号（兼容旧 camelCase）。
+
+    结束边界 = 下一个不属于 lmem-memory（及其子表）的表头。
+    """
+    start = None
+    for i, ln in enumerate(lines):
+        if _TOML_HEADER.match(ln) or _TOML_SUB.match(ln):
+            start = i
+            break
+    if start is None:
+        return None
+    end = len(lines)
+    for j in range(start + 1, len(lines)):
+        if _ANY_HEADER.match(lines[j]) and not (_TOML_HEADER.match(lines[j])
+                                                or _TOML_SUB.match(lines[j])):
+            end = j
+            break
+    return start, end
+
+
+def _read_text_or_empty(path: Path) -> str:
+    if not path.exists():
+        return ""
+    return path.read_text(encoding="utf-8-sig")   # 容忍 UTF-8 BOM
+
+
+def _validate_toml(text: str) -> None:
+    """标准库 tomllib（3.11+）校验；解析失败即抛错，不写盘。"""
+    try:
+        import tomllib
+    except ImportError:  # pragma: no cover - 项目要求 >=3.10
+        return
+    try:
+        tomllib.loads(text)
+    except Exception as e:  # noqa: BLE001 - TOMLDecodeError
+        raise RuntimeError(f"合并后的 config.toml 不是有效 TOML，已放弃写入：{e}") from e
+
+
+def _toml_configured(path: Path) -> bool:
+    if not path.exists():
+        return False
+    return any(_TOML_HEADER.match(ln)
+               for ln in path.read_text(encoding="utf-8-sig").splitlines())
+
+
+# ---------------------------------------------------------------- 各家结构
+def _apply_block(kind: str, data: dict, env_block: dict) -> None:
+    """把服务器块按 agent 的结构合并进已解析的 JSON 数据。"""
+    if kind == KIND_MCP:
+        servers = data.get("mcpServers")
+        if not isinstance(servers, dict):
+            servers = {}
+        servers[SERVER_KEY] = _std_block(env_block)
+        data["mcpServers"] = servers
+    elif kind == KIND_OPENCODE:
+        mcp = data.get("mcp")
+        if not isinstance(mcp, dict):
+            mcp = {}
+        mcp[SERVER_KEY] = {
+            "type": "local",
+            "command": [_python_exe(), "-m", "lmem.mcp_server"],
+            "environment": dict(env_block),
+        }
+        data["mcp"] = mcp
+    elif kind == KIND_ZCODE:
+        mcp = data.get("mcp")
+        if not isinstance(mcp, dict):
+            mcp = {}
+        servers = mcp.get("servers")
+        if not isinstance(servers, dict):
+            servers = {}
+        servers[SERVER_KEY] = _std_block(env_block)
+        mcp["servers"] = servers
+        data["mcp"] = mcp
+    else:  # pragma: no cover
+        raise ValueError(kind)
+
+
+def _remove_block(kind: str, data: dict) -> bool:
+    if kind == KIND_MCP:
+        servers = data.get("mcpServers")
+        removed = isinstance(servers, dict) and servers.pop(SERVER_KEY, None) is not None
+    elif kind == KIND_OPENCODE:
+        mcp = data.get("mcp")
+        removed = isinstance(mcp, dict) and mcp.pop(SERVER_KEY, None) is not None
+    elif kind == KIND_ZCODE:
+        mcp = data.get("mcp") or {}
+        servers = mcp.get("servers") if isinstance(mcp, dict) else None
+        removed = isinstance(servers, dict) and \
+            servers.pop(SERVER_KEY, None) is not None
+    else:  # pragma: no cover
+        raise ValueError(kind)
+    return bool(removed)
+
+
+def _configured(kind: str, data: dict) -> bool:
+    if kind == KIND_MCP:
+        return SERVER_KEY in (data.get("mcpServers") or {})
+    if kind == KIND_OPENCODE:
+        return SERVER_KEY in (data.get("mcp") or {})
+    if kind == KIND_ZCODE:
+        mcp = data.get("mcp") or {}
+        return SERVER_KEY in ((mcp.get("servers") if isinstance(mcp, dict)
+                               else None) or {})
+    return False
+
+
+# ---------------------------------------------------------------- 应用本体探测
+_CLI_AGENTS = {"claude-code": "claude", "codex": "codex", "opencode": "opencode"}
+_APP_MARKERS = {
+    "claude-desktop": (r"AnthropicClaude\claude.exe",),
+    "cursor": (r"Programs\cursor\Cursor.exe",),
+    "trae": (r"Programs\Trae\Trae.exe", r"Programs\Trae CN\Trae.exe"),
+}
+
+
+def detect_install(agent: str) -> bool | None:
+    """阳性探测 AGENT 应用本体是否在本机（PATH 命令或常见安装标记）。
+
+    只在真正找到时返回 True；找不到返回 None（不臆断"未安装"——
+    CLI 工具可能不在 PATH、GUI 应用可能装在非标准位置）。
+    """
+    import shutil
+    local = os.environ.get("LOCALAPPDATA")
+    if agent in _CLI_AGENTS:
+        return True if shutil.which(_CLI_AGENTS[agent]) else None
+    if agent in _APP_MARKERS and local:
+        return True if any((Path(local) / rel).exists()
+                           for rel in _APP_MARKERS[agent]) else None
+    if agent == "zcode":
+        # ZCode 安装位置不固定（如 D:\Program Files\Zcode）
+        if local and any((Path(local) / rel).exists() for rel in
+                         (r"Programs\Zcode\Zcode.exe", r"Programs\Zcode\zcode.exe")):
+            return True
+        return None
+    return None
+
+
+# ---------------------------------------------------------------- 状态/接入
 def status(agent: str) -> dict:
     path = agent_config_path(agent)
+    kind = _KINDS[agent]
     exists = path.exists()
     configured = False
     if exists:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            configured = SERVER_KEY in (data.get("mcpServers") or {})
-        except (json.JSONDecodeError, OSError):
-            configured = False
+        if kind == KIND_CODEX:
+            configured = _toml_configured(path)
+        else:
+            try:
+                configured = _configured(kind, _read_json(path))
+            except (RuntimeError, OSError):
+                configured = False   # 文件损坏/编码错误：如实标注未接入
     return {
         "agent": agent,
         "name": AGENT_NAMES.get(agent, agent),
+        "cn": AGENT_CN.get(agent, agent),
         "config_path": str(path),
         "config_exists": exists,
         "configured": configured,
+        "installed": detect_install(agent),
     }
 
 
 def detect_all() -> list[dict]:
-    return [status(a) for a in AGENT_NAMES]
+    return [status(a) for a in AGENT_ORDER]
 
 
-def connect(agent: str, llm: str | None = None, embed: str | None = None) -> dict:
+def connect(agent: str, llm: str | None = None, embed: str | None = None,
+            env: dict | None = None) -> dict:
+    """写入/更新 lmem-memory 服务器块。返回接入结果说明。"""
     path = agent_config_path(agent)
-    data: dict = {}
-    backup = None
-    if path.exists():
-        backup = str(path) + ".bak-" + time.strftime("%Y%m%d-%H%M%S")
-        try:
-            shutil.copy2(path, backup)
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
+    kind = _KINDS[agent]
+    env_block = _env_block(llm, embed, env)
+    if kind == KIND_CODEX:
+        # 先校验合并结果、成功后才备份+写盘（避免失败时留下多余备份）
+        lines = (_read_text_or_empty(path)).splitlines()
+        new = _toml_block_lines(env_block)
+        span = _toml_section_span(lines)
+        if span is None:
+            if lines and lines[-1].strip():
+                lines.append("")
+            lines += new
+        else:
+            lines[span[0]:span[1]] = new
+        out = "\n".join(lines).rstrip("\n") + "\n"
+        _validate_toml(out)
+        backup = _backup(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(out, encoding="utf-8")
+    else:
+        data = _read_json(path) if path.exists() else {}   # 损坏即抛错，不动文件
+        if path.suffix.lower() == ".jsonc":
+            # jsonc 含注释无法安全合并 → 改写同目录 .json（OpenCode 两者都读）
+            try:
+                data = _read_json(path)
+            except RuntimeError:
+                path = path.with_suffix(".json")
                 data = {}
-        except (json.JSONDecodeError, OSError):
-            data = {}
-    servers = data.get("mcpServers")
-    if not isinstance(servers, dict):
-        servers = {}
-    servers[SERVER_KEY] = server_block(llm, embed)
-    data["mcpServers"] = servers
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        _apply_block(kind, data, env_block)
+        backup = _backup(path)
+        _write_json(path, data)
     return {
         "agent": agent, "name": AGENT_NAMES.get(agent, agent),
-        "config_path": str(path), "backup": backup,
-        "configured": True,
+        "cn": AGENT_CN.get(agent, agent),
+        "config_path": str(path), "backup": backup, "configured": True,
         "note": "配置已写入。请完全退出并重新打开该 AGENT 应用后生效。",
     }
 
 
 def disconnect(agent: str) -> dict:
     path = agent_config_path(agent)
+    kind = _KINDS[agent]
     if not path.exists():
-        return {"agent": agent, "configured": False, "note": "配置文件不存在，无需移除。"}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return {"agent": agent, "note": "配置文件无法解析，未做改动。"}
-    removed = (data.get("mcpServers") or {}).pop(SERVER_KEY, None)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {"agent": agent,
-            "removed": bool(removed),
-            "note": "已移除。重启该 AGENT 应用后生效。" if removed else "原本就未接入。"}
+        return {"agent": agent, "configured": False,
+                "note": "配置文件不存在，无需移除。"}
+    if kind == KIND_CODEX:
+        backup = _backup(path)
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+        span = _toml_section_span(lines)
+        if span is None:
+            return {"agent": agent, "removed": False, "backup": backup,
+                    "note": "原本就未接入。"}
+        del lines[span[0]:span[1]]
+        while lines and not lines[-1].strip() and span[0] < len(lines):
+            lines.pop()
+        path.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
+        return {"agent": agent, "removed": True, "backup": backup,
+                "note": "已移除。重启该 AGENT 后生效。"}
+    data = _read_json(path)
+    backup = _backup(path)
+    removed = _remove_block(kind, data)
+    _write_json(path, data)
+    return {"agent": agent, "removed": removed, "backup": backup,
+            "note": "已移除。重启该 AGENT 后生效。" if removed else "原本就未接入。"}
 
 
+# ---------------------------------------------------------------- 自定义路径
+def connect_custom(path: str | Path, llm: str | None = None,
+                   embed: str | None = None, env: dict | None = None) -> dict:
+    """把标准 mcpServers 结构写入任意 JSON 路径（通用 mcp.json）。"""
+    p = Path(path).expanduser()
+    if p.suffix.lower() != ".json":
+        raise ValueError("自定义接入仅支持 .json（标准 mcpServers 结构）")
+    env_block = _env_block(llm, embed, env)
+    backup = _backup(p)
+    data = _read_json(p) if p.exists() else {}
+    _apply_block(KIND_MCP, data, env_block)
+    _write_json(p, data)
+    return {"agent": "custom", "name": p.name, "cn": "自定义",
+            "config_path": str(p), "backup": backup, "configured": True,
+            "note": "配置已写入。"}
+
+
+# ---------------------------------------------------------------- 自检
 def selfcheck_text(llm: str = "mock", embed: str = "none") -> str:
     """以子进程运行 MCP 服务的自检（构造记忆系统 + 列出工具），返回可读报告。"""
-    import subprocess
-    env = dict(os.environ)
-    env["LMEM_LLM"] = llm
-    env["LMEM_EMBED"] = embed
-    repo = Path(__file__).resolve().parents[1]
+    e = dict(os.environ)
+    e["LMEM_LLM"] = llm
+    e["LMEM_EMBED"] = embed
+    repo = Path(__file__).resolve().parents[2]
     try:
         r = subprocess.run(
             [sys.executable, "-m", "lmem.mcp_server", "--selfcheck"],
             capture_output=True, text=True, encoding="utf-8", timeout=120,
-            cwd=str(repo), env=env)
+            cwd=str(repo), env=e)
         out = (r.stdout or "").strip()
         err = (r.stderr or "").strip()
         return (out or err or f"exit={r.returncode}") + f"\n[exit={r.returncode}]"

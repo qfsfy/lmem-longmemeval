@@ -34,7 +34,19 @@ def create_app(memory) -> "FastAPI":  # noqa: F821
 
     @app.get("/health")
     def health():
-        return {"status": "ok", "service": "lmem-memory"}
+        out = {"status": "ok", "service": "lmem-memory"}
+        st = memory.stats()
+        if st.get("llm_status") and st["llm_status"] != "ok":
+            out["llm_status"] = st["llm_status"]
+        if st.get("degraded_to"):
+            out["degraded_to"] = st["degraded_to"]
+        return out
+
+    @app.get("/api-status")
+    def api_status():
+        """API 可用性详报（限流/余额/密钥/网络分类 + 降级链）。"""
+        _auth(None) if False else None
+        return memory.api_health()
 
     @app.get("/stats")
     def stats(authorization: Optional[str] = Header(default=None)):

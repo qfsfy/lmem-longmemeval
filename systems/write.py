@@ -188,9 +188,11 @@ def _lenient_atoms(text: str) -> list[dict] | None:
             imp = float(a.get("importance", 0.5))
         except (TypeError, ValueError):
             imp = 0.5
+        # 字段别名容错：模型常见把 object 写成 value（EXTRACT_SYSTEM 语义引导所致）
+        obj = a.get("object") or a.get("value") or ""
         out.append({
             "predicate": re.sub(r"\s+", "_", str(a.get("predicate", "")).strip().lower())[:40],
-            "object": str(a.get("object", "")).strip()[:120],
+            "object": str(obj).strip()[:120],
             "kind": a.get("kind", "other"),
             "date": str(a.get("date", "")).strip(),
             "quote": str(a.get("quote", "")).strip()[:300],
@@ -329,9 +331,18 @@ class AtomStore:
         for a in atom_dicts:
             if self.add_atom(a, session):
                 added += 1
+        # 情景层：V1 规则信息句 + 助手笔记。
+        # 修复：情景层 profile 卡同样参与冲突失效（此前仅原子层有——旧住址等
+        # 情景卡永远 active 干扰当前态问答，mock/降级路径尤甚）
         for card in extract_cards_rules(session):
             if card.kind == "note":
                 continue  # 助手内容统一走 _assistant_notes 切块
+            if (card.kind == "profile" and card.value
+                    and card.predicate in ("name", "lives_in")):
+                for old in self.store.active_at(session.date):
+                    if (old.predicate == card.predicate and old.kind == "profile"
+                            and old.value and old.value.lower() != card.value.lower()):
+                        self.store.supersede(old.id, card.id, session.date)
             self.store.add_card(card)
             self.store.conn.execute(
                 "INSERT OR REPLACE INTO atom_meta VALUES (?,?,0)", (card.id, 0.5))

@@ -45,8 +45,12 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
     """
     info = analyze_query_rules(question)
     date = None
-    if as_of and not info["include_past"] and info["qtype"] != "knowledge_update":
-        date = as_of  # 只看当时仍有效的记忆；追问过去状态或更新类题型放开时间旅行
+    # as-of 剪枝：默认只看当时有效的卡。三类放开——
+    # include_past（追问历史状态）/ knowledge_update（更新链）/ include_future
+    # （未来计划卡 valid_from>as_of，F2：不放开则"什么时候要去X"必然拒答）
+    if (as_of and not info.get("include_past") and not info.get("include_future")
+            and info["qtype"] != "knowledge_update"):
+        date = as_of
 
     k = AGG_BUDGET if info["qtype"] == "multi_session" else bm25_top_k
     bm25_hits = store.search(question, k=k, date=date)

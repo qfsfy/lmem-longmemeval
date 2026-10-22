@@ -213,9 +213,26 @@ def launch(memory, host: str = "127.0.0.1", port: int = 7860,
                 btn_chk.click(ac_selfcheck, None, ac_msg)
 
             with gr.Tab("⚙️ 状态"):
+                api_btn = gr.Button("🔌 检查 API 可用性（限流/余额/网络分类 + 降级链）")
+                api_out = gr.Markdown()
                 stats_page = gr.Markdown(_stats_md())
                 demo.load(_stats_md, None, stats_page)
 
+        def _api_status_md():
+            try:
+                r = memory.api_health()
+                lines = [f"**LLM**：{r['llm_summary']}",
+                         f"**备用供应商**：{'✅ DeepSeek（主端点失败自动切换，熔断 5 分钟）' if r['fallback']['available'] else '⚪ 未配置'}"]
+                if r.get("embed_summary"):
+                    lines.append(f"**嵌入端点**：{r['embed_summary']}")
+                st = memory.stats()
+                if st.get("degraded_to"):
+                    lines.append(f"⚠ **当前降级态**：{st['degraded_to']}（{st.get('llm_status','')[:60]}）")
+                return "\n".join(lines)
+            except Exception as e:  # noqa: BLE001
+                return f"探测失败：{e}"
+
+        api_btn.click(_api_status_md, None, api_out)
         demo.load(_stats_md, None, stats_md)
 
     demo.launch(server_name=host, server_port=port, inbrowser=True, share=share,

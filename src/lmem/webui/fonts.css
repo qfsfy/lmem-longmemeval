@@ -1,0 +1,38 @@
+/* LMem 桌面版字体注册：打包的 Saira 静态宽度实例（OFL，见 assets/fonts/）。
+   font-stretch 描述符让 CSS 的 font-stretch: 112%/125% 精确命中静态字面。 */
+
+@font-face {
+  font-family: 'Saira';
+  src: url('../assets/fonts/Saira-w112-400.ttf');
+  font-weight: 400;
+  font-stretch: 112%;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Saira';
+  src: url('../assets/fonts/Saira-w112-600.ttf');
+  font-weight: 600;
+  font-stretch: 112%;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Saira';
+  src: url('../assets/fonts/Saira-w112-700.ttf');
+  font-weight: 700;
+  font-stretch: 112%;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Saira';
+  src: url('../assets/fonts/Saira-w125-600.ttf');
+  font-weight: 600;
+  font-stretch: 125%;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Saira';
+  src: url('../assets/fonts/Saira-w125-700.ttf');
+  font-weight: 700;
+  font-stretch: 125%;
+  font-display: swap;
+}

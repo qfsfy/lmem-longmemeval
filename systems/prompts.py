@@ -43,7 +43,8 @@ EXTRACT_SYSTEM = """You are a memory-writing engine. From one chat session, extr
 4. predicate: short snake_case (lives_in, job, birthday, traveled_to, bought, finished_reading, likes, dislikes, has_pet, visited, attended, plans_to, ...).
 5. If the user UPDATES an earlier fact (moved cities, changed job, new follower count), extract the new state as an atom with its date — the store handles supersession.
 6. importance: identity/living-situation/relationships 0.9; significant events with dates 0.7-0.8; casual preferences 0.4-0.5; trivia 0.2.
-7. Extract at most 12 atoms per session; prefer fewer, higher-quality ones."""
+7. Extract at most 12 atoms per session; prefer fewer, higher-quality ones.
+8. Each atom JSON object must use EXACTLY these keys: "predicate", "object" (the fact's value, e.g. "Hangzhou"), "kind" (one of profile/event/preference/opinion/other), "date", "quote", "importance". Never use "value" as a key."""
 
 VERIFY_SYSTEM = """You are verifying an answer against memory evidence. Decide whether the proposed answer is directly supported by the memories.
 Rules:

@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>LMem · 长交互式AI记忆系统</title>
+    <link rel="stylesheet" href="fonts.css" />
+    <link rel="stylesheet" href="endfield.css" />
+    <link rel="stylesheet" href="lmem.css" />
+  </head>
+  <body class="ef ef-contours">
+    <div class="ef-tri ef-in-sweep" aria-hidden="true"><i></i><i></i><i></i></div>
+
+    <header class="ef-cmdbar">
+      <a class="brand" href="#/overview"><span class="seal" aria-hidden="true">L</span>LMEM</a>
+      <nav aria-label="分区">
+        <a href="#/overview" aria-current="page">总览<small>Overview</small></a>
+        <a href="#/records">记忆库<small>Records</small></a>
+        <a href="#/link">连接<small>Connection</small></a>
+        <a href="#/agents">接入<small>Agents</small><span class="count" id="nav-agents-count" hidden>0</span></a>
+      </nav>
+      <div class="util">
+        <span class="ef-field" id="cmdbar-status">未启动</span>
+        <button class="ef-btn small" type="button" data-theme-toggle>深浅</button>
+      </div>
+    </header>
+
+    <main>
+      <!-- ============================================================ 总览 -->
+      <section id="page-overview" class="page">
+        <div class="board">
+          <div class="orbit">
+            <figure class="hub">
+              <svg class="ef-dial" id="dial" role="group" aria-label="记忆构成"></svg>
+            </figure>
+
+            <section class="ef-panel cut-br l1 ef-in-power" style="--i: 0">
+              <h2><span class="ef-pair"><span class="ef-eyebrow">Cards</span><span>记忆卡</span></span></h2>
+              <div class="ef-figs">
+                <a href="#/records"><b data-fx-load id="fig-cards">0</b><span>总数</span></a>
+                <a href="#/records"><b data-fx-load id="fig-active">0</b><span>生效中</span></a>
+                <a href="#/records"><b data-fx-load id="fig-sessions">0</b><span>会话</span></a>
+              </div>
+            </section>
+
+            <section class="ef-panel cut-bl tab-right r1 ef-in-power" style="--i: 0">
+              <h2><span class="ef-pair"><span class="ef-eyebrow">Session</span><span>本会话</span></span></h2>
+              <div class="ef-figs">
+                <a href="#/overview"><b data-fx-load id="fig-qa">0</b><span>问答</span></a>
+                <a href="#/overview"><b data-fx-load id="fig-ingest">0</b><span>导入</span></a>
+              </div>
+            </section>
+
+            <section class="ef-panel l2 ef-in-power" style="--i: 1">
+              <h2>后端</h2>
+              <ul class="ef-ledger">
+                <li><span>LLM 协议</span><span class="ef-field" id="fig-llm">—</span></li>
+                <li><span>嵌入档位</span><span class="ef-field" id="fig-embed">—</span></li>
+                <li id="li-embedsrv" hidden><span>嵌入服务</span><span class="ef-field" id="fig-embedsrv">—</span></li>
+                <li><span>当前连接</span><span class="ef-field" id="fig-profile">—</span></li>
+              </ul>
+            </section>
+
+            <section class="ef-panel lead-left tab-right r2 ef-in-power" style="--i: 1" id="panel-start">
+              <h2>启动</h2>
+              <p class="ef-actions">
+                <button class="ef-btn go" id="btn-start" type="button">启动系统</button>
+              </p>
+              <p class="ef-field" id="fig-start-hint">连接 — │ 档位 —</p>
+              <p class="ef-notice" id="overview-notice" data-flag="注意" hidden></p>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================================================ 记忆库 -->
+      <section id="page-records" class="page" hidden>
+        <section class="ef-panel">
+          <h2><span class="ef-pair"><span class="ef-eyebrow">Records</span><span>记忆库</span></span>
+            <span class="ef-field" id="records-count">显示 0 │ 共 0 张</span></h2>
+          <form class="askrow" id="form-search">
+            <input id="search-q" placeholder="关键词 / 短语，回车搜索…" autocomplete="off" />
+            <button class="ef-btn go" type="submit">搜索</button>
+            <button class="ef-btn small" id="btn-demo" type="button">载入示例记忆</button>
+            <button class="ef-btn small danger" id="btn-reset" type="button">清空记忆库</button>
+          </form>
+          <ul class="ef-rows" id="records"></ul>
+          <p class="ef-empty" id="records-empty">这里会列出你的每一条记忆：导入会话后自动生成编号、日期与内容。</p>
+          <div class="record-detail" id="record-detail" hidden></div>
+        </section>
+
+        <section class="ef-panel">
+          <h2><span class="ef-pair"><span class="ef-eyebrow">Import</span><span>导入</span></span></h2>
+          <form class="ef-form" id="form-ingest">
+            <label class="field wide"><span>会话文本</span>
+              <textarea id="ingest-text" rows="4"
+                placeholder="粘贴对话或笔记。一段 = 一个会话，空行分段；行首可加 “2024-05-01 | ” 指定日期。"></textarea>
+            </label>
+            <p class="ef-actions">
+              <button class="ef-btn go" type="submit" id="btn-ingest">导入</button>
+            </p>
+          </form>
+          <p class="ef-notice" id="records-notice" data-flag="注意" hidden></p>
+        </section>
+      </section>
+
+      <!-- ============================================================ 连接 -->
+      <section id="page-link" class="page" hidden>
+        <section class="ef-panel">
+          <h2><span class="ef-pair"><span class="ef-eyebrow">Profiles</span><span>连接配置</span></span>
+            <span class="ef-field" id="active-profile">当前连接 │ —</span></h2>
+          <p class="ef-actions">
+            <button class="ef-btn go" id="btn-new-profile" type="button">新建连接</button>
+            <button class="ef-btn" id="btn-test" type="button">测试连接</button>
+          </p>
+          <ul class="ef-rows" id="profiles"></ul>
+          <p class="ef-notice" id="link-notice" data-flag="注意" hidden></p>
+        </section>
+
+        <section class="ef-panel" id="panel-editor" hidden>
+          <h2><span class="ef-pair"><span class="ef-eyebrow">Edit</span><span id="editor-title">新建连接</span></span></h2>
+          <div class="chips" id="presets">
+            <span class="ef-field">预设</span>
+            <button class="ef-chip" type="button">离线演示（Mock）</button>
+            <button class="ef-chip" type="button">自动（读 .env / 环境变量）</button>
+            <button class="ef-chip" type="button">智谱编程套餐</button>
+            <button class="ef-chip" type="button">DeepSeek</button>
+            <button class="ef-chip" type="button">OpenAI</button>
+            <button class="ef-chip" type="button">Anthropic</button>
+            <button class="ef-chip" type="button">本地服务（vLLM / llama-server / Ollama）</button>
+          </div>
+          <form class="ef-form" id="form-profile">
+            <label class="field"><span>名称</span><input id="pf-name" autocomplete="off" /></label>
+            <label class="field"><span>协议</span>
+              <select id="pf-protocol">
+                <option value="openai">OpenAI 兼容（智谱 / DeepSeek / vLLM / Ollama …）</option>
+                <option value="anthropic">Anthropic Messages</option>
+                <option value="mock">Mock（离线演示，无需 API）</option>
+              </select>
+            </label>
+            <label class="field"><span>Base URL</span><input id="pf-url" placeholder="https://api.deepseek.com/v1" autocomplete="off" /></label>
+            <label class="field"><span>模型名</span><input id="pf-model" placeholder="留空按协议默认" autocomplete="off" /></label>
+            <label class="field"><span>密钥</span><input id="pf-key" type="password" placeholder="明文或 ENV:变量名（推荐）" autocomplete="off" />
+              <small>支持 ENV:VARNAME 引用环境变量，避免明文落盘；留空沿用 .env 回退。</small></label>
+            <p class="ef-actions">
+              <button class="ef-btn go" type="submit">保存</button>
+              <button class="ef-btn" type="button" id="btn-cancel-edit">取消</button>
+            </p>
+          </form>
+        </section>
+
+        <section class="ef-panel">
+          <h2><span class="ef-pair"><span class="ef-eyebrow">Embedding</span><span>嵌入档位</span></span></h2>
+          <form class="ef-form" id="form-embed">
+            <label class="field"><span>档位</span>
+              <select id="embed-tier">
+                <option value="qwen4b">GPU Qwen3-Embedding-4B（默认 · 需嵌入服务）</option>
+                <option value="qwen8b">GPU Qwen3-Embedding-8B（最佳分数 · 显存更大）</option>
+                <option value="small">bge-small CPU（无 GPU 降级档）</option>
+                <option value="zhipu">智谱 embedding-3 API</option>
+                <option value="auto">自动探测</option>
+                <option value="none">纯词法 BM25（零模型）</option>
+              </select>
+              <small>切换连接或档位后需「启动系统」重新生效（记忆不丢）。Qwen3 档位在启动时会自动拉起本地 GPU 嵌入服务（首次装载约 30-90 秒）。</small>
+            </label>
+          </form>
+        </section>
+      </section>
+
+      <!-- ============================================================ 接入 -->
+      <section id="page-agents" class="page" hidden>
+        <section class="ef-panel">
+          <h2><span class="ef-pair"><span class="ef-eyebrow">Agents</span><span>一键接入</span></span>
+            <span class="ef-field" id="agents-count">已接入 0 / 7</span></h2>
+          <p class="intro">接入后可以直接对 Agent 说：「帮我记住我下周三看牙医」「我之前说过养什么宠物吗？」。
+            写入前自动备份原配置，只增删 lmem-memory 一项；完成后<b>完全退出并重开</b>该 Agent 生效。
+            「未接入（配置文件存在）」= 找到该 Agent 的配置文件但没有我们的条目（可能是曾安装过留下的），
+            点「移除」可清理我们写入的内容。</p>
+          <ul class="ef-rows" id="agents"></ul>
+          <p class="ef-notice" id="agents-notice" data-flag="注意" hidden></p>
+        </section>
+
+        <section class="ef-panel">
+          <h2><span class="ef-pair"><span class="ef-eyebrow">Custom</span><span>自定义路径</span></span></h2>
+          <form class="askrow" id="form-custom">
+            <input id="custom-path" placeholder="任意标准 mcp.json 的完整路径（顶层 mcpServers）" autocomplete="off" />
+            <button class="ef-btn go" type="submit">接入</button>
+          </form>
+          <p class="ef-actions custom-actions">
+            <button class="ef-btn small" id="btn-refresh-agents" type="button">刷新状态</button>
+            <button class="ef-btn small" id="btn-selfcheck" type="button">运行自检</button>
+          </p>
+          <pre class="log" id="selfcheck-log" hidden></pre>
+        </section>
+      </section>
+    </main>
+
+    <footer class="statusline">
+      <span id="status-text">选择连接与嵌入档位后点「启动系统」</span>
+      <span class="ef-field" id="status-date"></span>
+    </footer>
+
+    <!-- 原生确认对话框（pywebview/WebView2 下 window.confirm 不可靠，全部确认走这里） -->
+    <div class="dlg-scrim" id="dlg-scrim" hidden>
+      <div class="ef-panel dlg" role="dialog" aria-modal="true" aria-labelledby="dlg-title">
+        <h2 id="dlg-title">确认</h2>
+        <p class="dlg-text" id="dlg-text"></p>
+        <p class="ef-actions">
+          <button class="ef-btn go" id="dlg-ok" type="button">确认</button>
+          <button class="ef-btn" id="dlg-cancel" type="button">取消</button>
+        </p>
+      </div>
+    </div>
+
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

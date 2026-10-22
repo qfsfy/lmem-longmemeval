@@ -26,11 +26,11 @@
 
 ## 🧭 小白三步接入（推荐新手）
 
-1. **双击 `启动记忆系统.bat`** —— 首次运行自动安装全部依赖（约 2-5 分钟），随后自动打开浏览器进入控制台；
-2. **导入记忆**：到「📥 导入记忆」页点「⬇️ 载入示例记忆」（也可以粘贴你自己的对话）；
-3. **连接 AGENT**：到「🔌 Agent 接入」页点「🔗 一键接入 Cursor / Claude Desktop」——自动把记忆系统注册进它们的 MCP 配置（自动备份原配置），重启 AGENT 后即可直接说“帮我记住……”“我之前说过什么？”。
+1. **双击 `LMem桌面版.bat`** —— 首次运行自动安装依赖，打开原生桌面应用（也可以用 `启动记忆系统.bat` 走浏览器版）；
+2. **导入记忆**：启动系统后到「记忆库」页点「载入示例记忆」（也可以粘贴你自己的对话）；无 API 也能完整体验（默认离线演示连接）；
+3. **连接 AGENT**：到「接入」页一键接入 **Claude Code / Claude Desktop / Cursor / Codex CLI / OpenCode / Trae / ZCode**（或任意自定义 mcp.json 路径）——自动检测配置文件、合并写入、写前备份，重启 AGENT 后即可直接说“帮我记住……”“我之前说过什么？”。
 
-不需要手动改任何 JSON 或环境变量；命令行等价操作是 `run.bat connect cursor` / `run.bat connect claude-desktop`，`run.bat connect status` 查看状态。
+自定义 API：桌面版「连接」页可新建任意 OpenAI 兼容 / Anthropic 协议的连接（Base URL、模型名、密钥，密钥支持 `ENV:变量名` 引用不落明文），并带连接测试。命令行等价操作是 `run.bat connect cursor` / `run.bat connect codex` / `run.bat connect all`，`run.bat connect status` 查看状态。
 
 ## 快速开始
 
@@ -137,4 +137,4 @@ runs/                        # 各版本 JSONL / records / 判分结果
 2. **架构设计文档**：ITERATIONS.md（选型理由/取舍）+ 本 README 架构节
 3. **Oracle JSONL**：`deliverables/`（500 题 `question_id` + `hypothesis`）
 4. **评估报告**：`reports/evaluation_report.md`
-5. **答辩材料**：另行准备
+5. **答辩材料**：`答辩材料/`（答辩文档.md / 答辩文档.docx / 答辩PPT.pptx，生成脚本在 `答辩材料/build/`）

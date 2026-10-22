@@ -1,0 +1,221 @@
+/* LMem 桌面版布局：在 endfield.css 之上只做版式与间距。
+   字体：Latin 用打包的 Saira 静态宽度实例；中文用系统黑体。 */
+
+:root {
+  --lmem-font-ui: 'Saira', 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', sans-serif;
+  --lmem-font-text: 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', sans-serif;
+}
+
+.ef {
+  --ef-font-ui: var(--lmem-font-ui);
+  --ef-font-text: var(--lmem-font-text);
+}
+
+/* ---------- 骨架：留足呼吸感的页边距与分区距 ---------- */
+
+main {
+  max-width: 84rem;
+  margin-inline: auto;
+  padding: clamp(1.5rem, 3vw, 2.5rem) var(--ef-pad) 7rem;
+}
+
+.page > * + * {
+  margin-top: 1.75rem;
+}
+
+.ef-cmdbar .util {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding-inline: 0.5rem;
+}
+.ef-cmdbar .util .ef-field {
+  color: #ededed;
+  font-stretch: var(--ef-wide);
+}
+
+/* 底部状态行 */
+.statusline {
+  position: fixed;
+  inset: auto 0 0 0;
+  display: flex;
+  justify-content: space-between;
+  gap: 1.5rem;
+  padding: 0.55rem var(--ef-pad);
+  border-top: 1px solid var(--ef-rule);
+  background: var(--ef-paper);
+  font-size: var(--ef-t-field);
+  color: var(--ef-ink-2);
+}
+
+/* ---------- 总览：仪表盘 ---------- */
+
+.board { container: board / inline-size; }
+
+.orbit {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: 1.5rem;
+}
+
+.hub {
+  grid-column: 1 / -1;
+  justify-self: center;
+  width: min(100%, 30rem);
+  margin: 0;
+}
+
+@container board (max-width: 61.99rem) {
+  .orbit .ef-panel::after { display: none; }
+}
+
+@container board (min-width: 62rem) {
+  .orbit {
+    --gap: clamp(1.5rem, 3cqi, 2.75rem);
+    grid-template-columns: minmax(0, 1fr) clamp(26rem, 42cqi, 34rem) minmax(0, 1fr);
+    grid-template-rows: repeat(2, 1fr);
+    align-items: stretch;
+    gap: 1.5rem var(--gap);
+  }
+  .hub { grid-column: 2; grid-row: 1 / 3; align-self: center; width: 100%; }
+  .l1, .l2 { grid-column: 1; }
+  .r1, .r2 { grid-column: 3; }
+  .l1, .r1 { grid-row: 1; }
+  .l2, .r2 { grid-row: 2; }
+  .l1 { margin-right: -1rem; }
+  .r1 { margin-left: -1rem; }
+  .l2 { margin: 0 1.75rem 0 -0.75rem; --lead: calc(1.75rem + var(--gap) + 0.4rem); }
+  .r2 { margin: 0 -0.75rem 0 1.75rem; --lead: calc(1.75rem + var(--gap) + 0.4rem); }
+}
+
+.l1 .ef-figs b, .r1 .ef-figs b { font-size: 3rem; }
+
+/* ---------- 输入行 ---------- */
+.askrow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.85rem;
+  margin-top: 1.1rem;
+}
+.askrow input {
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+.askrow .asof {
+  display: flex; align-items: center; gap: 0.5rem;
+  font-family: var(--ef-font-ui);
+  font-stretch: var(--ef-wider);
+  font-size: 0.65rem; font-weight: 600;
+  letter-spacing: 0.14em; text-transform: uppercase;
+  color: var(--ef-ink-2);
+}
+.askrow .asof input { flex: 0 1 8.5rem; }
+
+/* 输入控件统一外观（kit 的 .ef-form .field 之外的独立输入） */
+.askrow input, .askrow textarea {
+  font: inherit;
+  color: var(--ef-ink);
+  background: var(--ef-panel);
+  border: 1px solid var(--ef-rule);
+  padding: 0.55rem 0.8rem;
+}
+.askrow input:focus-visible {
+  outline: none;
+  border-color: var(--ef-ink);
+}
+
+/* 建议问题 */
+.chips {
+  display: flex; flex-wrap: wrap; align-items: center;
+  gap: 0.6rem;
+  margin-top: 1.1rem;
+}
+
+/* ---------- 记忆库 ---------- */
+
+#records .meta { margin-top: 0.15rem; }
+.record-detail {
+  margin-top: 1.25rem;
+  padding: 1rem 1.1rem;
+  border: 1px solid var(--ef-rule);
+  background: var(--ef-panel);
+  font-family: var(--ef-font-text);
+  line-height: 1.75;
+  white-space: pre-wrap;
+}
+.record-detail .field { display: block; margin-bottom: 0.6rem; }
+
+/* ---------- 连接 ---------- */
+
+.ef-form { display: grid; gap: 1.1rem; }
+.ef-form .field.wide textarea { resize: vertical; }
+
+/* ---------- 接入 ---------- */
+
+.intro {
+  margin: 0 0 1.25rem;
+  color: var(--ef-ink-2);
+  max-width: 46rem;
+  line-height: 1.8;
+}
+.intro b { color: var(--ef-ink); }
+
+.log {
+  margin: 1rem 0 0;
+  padding: 0.85rem 1rem;
+  background: var(--ef-panel);
+  border: 1px solid var(--ef-rule);
+  font-family: var(--ef-font-mono);
+  font-size: 0.8rem;
+  line-height: 1.6;
+  max-height: 14rem;
+  overflow-y: auto;
+  white-space: pre-wrap;
+}
+
+/* ef-rows 里按钮组的间距（默认样式偏紧） */
+.ef-rows li { padding-block: 1rem; }
+.ef-rows li .acts { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+
+/* 长路径等无空格串在窄窗下必须能换行（不产生横向滚动）：
+   flex 子项先允许收缩，再允许任意断行 */
+.ef-rows li > div { min-width: 0; }
+.ef-rows .meta .ef-field { overflow-wrap: anywhere; }
+
+/* 记录行 hover：内容右移一点作为可点反馈 */
+#records li > div:first-child { transition: translate 120ms var(--ef-mech); }
+#records li:has(> div:first-child:hover) > div:first-child { translate: 4px 0; }
+
+/* 自定义路径/自检操作行与上方列表的间距 */
+.custom-actions { margin-top: 1rem; }
+
+/* 原生确认对话框 */
+.dlg-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  background: #16161680;   /* scrim */
+  padding: var(--ef-pad);
+}
+.dlg-scrim[hidden] { display: none; }
+.dlg {
+  width: min(26rem, 100%);
+  padding: 1.4rem 1.5rem 1.2rem;
+}
+.dlg h2 { margin: 0 0 0.6rem; }
+.dlg-text {
+  margin: 0 0 1.2rem;
+  font-family: var(--ef-font-text);
+  line-height: 1.8;
+  color: var(--ef-ink);
+}
+
+/* 深色主题下的输入与日志 */
+:root[data-theme='dark'] .askrow input,
+:root[data-theme='dark'] .record-detail,
+:root[data-theme='dark'] .log {
+  color: var(--ef-ink);
+}

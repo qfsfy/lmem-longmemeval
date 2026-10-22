@@ -76,6 +76,12 @@ class _RateLimiter:
 
 _rate_limiter = _RateLimiter()
 
+# 可重试异常族：按异常类名子串匹配。注意 openai 新版把 429 抛成 APIStatusError
+# 子类 RateLimitError，但部分版本只抛 APIStatusError——"Status" 必须在列（F3 修复）。
+RETRYABLE_EXC_FRAGMENTS = ("RateLimit", "APIError", "APIStatus", "APIConnection",
+                           "InternalServerError", "Timeout", "ReadTimeout",
+                           "RemoteProtocolError")
+
 
 class OpenAICompatBackend(BaseBackend):
     """OpenAI 兼容 Chat Completions 客户端（含 JSON 模式 + 一次解析重试）。"""
@@ -95,19 +101,28 @@ class OpenAICompatBackend(BaseBackend):
 
     @staticmethod
     def _create_with_retry(client: Any, kwargs: dict) -> Any:
-        """429/5xx/连接错误退避重试（coding plan 等严格限流端点必需）。"""
+        """退避重试：HTTP 状态类（429/5xx）长退避等限流恢复；连接类（连不上/超时）
+        仅 2 次快速重试即抛出——交给上层降级链（InteractiveMemory）切供应商。"""
         last_exc: Optional[Exception] = None
+        conn_fails = 0
         for attempt in range(12):
             _rate_limiter.wait_turn()
             try:
                 return client.chat.completions.create(**kwargs)
             except Exception as e:  # noqa: BLE001 - 按异常类名分流
                 name = type(e).__name__
-                if not any(s in name for s in ("RateLimit", "APIError", "APIConnection",
-                                               "InternalServerError", "Timeout")):
+                if not any(s in name for s in RETRYABLE_EXC_FRAGMENTS):
                     raise
                 last_exc = e
-                wait = min(90.0, (2 ** min(attempt, 5)) * 2.5)
+                is_conn = any(x in name for x in ("APIConnection", "Timeout",
+                                                  "RemoteProtocol"))
+                if is_conn:
+                    conn_fails += 1
+                    if conn_fails > 2:
+                        raise
+                    wait = 2.0 * conn_fails
+                else:
+                    wait = min(90.0, (2 ** min(attempt, 5)) * 2.5)
                 print(f"[llm] {name}, backoff {wait:.0f}s (attempt {attempt + 1})",
                       file=sys.stderr, flush=True)
                 time.sleep(wait)
@@ -207,7 +222,7 @@ class AnthropicMessagesBackend(BaseBackend):
                     return r.json()
             except Exception as e:  # noqa: BLE001
                 name = type(e).__name__
-                if not any(x in name for x in ("RateLimit", "Status", "HTTP")):
+                if not any(x in name for x in RETRYABLE_EXC_FRAGMENTS + ("Status", "HTTP")):
                     raise
                 last = e
             wait = min(60.0, (2 ** attempt) * 2.5)
