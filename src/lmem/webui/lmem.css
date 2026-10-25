@@ -221,8 +221,16 @@ main {
 }
 
 
-/* ---------- 总览布局修正（2026-10-22）：下方组件删除后整体偏上 ----------
-   orbit 网格内容垂直居中 + hub 与面板行之间恢复呼吸感，视觉重心回正 */
+/* ---------- 总览布局修正（v2，2026-10-22）：下方组件删除后整体偏上 ----------
+   v1 的 align-content 无效根因：main 为普通文档流，page 无富余高度可分配。
+   v2 建立高度链：#page-overview 占满视口剩余高度（扣除顶栏/底栏/页边距），
+   board 在其中垂直居中，orbit 网格再对内容居中——视觉重心回正。 */
+#page-overview {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;          /* board 在富余高度内垂直居中 */
+  min-height: calc(100dvh - 10.5rem); /* ≈ cmdbar 4 + main 上下 pad 5 + statusline 1.5 */
+}
+#page-overview .board { flex: 0 1 auto; }
 #page-overview .orbit { align-content: center; }
 #page-overview .hub { margin-bottom: clamp(0.75rem, 2.5vh, 1.75rem); }
-#page-overview .board { padding-top: clamp(0.5rem, 2vh, 1.5rem); }

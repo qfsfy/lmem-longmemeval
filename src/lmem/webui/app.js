@@ -216,7 +216,7 @@ function openEditor(p, originalName) {
   $('#pf-key').value = '';
   $('#dl-models').innerHTML = '';
   $('#pf-models-msg').textContent =
-    '点「查询模型」从端点拉取可用列表；不支持则直接输入';
+    '填写 Base URL 后自动查询可用模型；不支持查询的端点直接输入即可';
   const cm = $('#pf-check-msg'); cm.hidden = true; cm.textContent = '';
   $('#panel-editor').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
@@ -431,31 +431,44 @@ function bind() {
   $('#btn-new-profile').onclick = () => openEditor(null);
   $('#btn-cancel-edit').onclick = () => { $('#panel-editor').hidden = true; };
 
-  // —— 表单草稿：查询模型（datalist 下拉；失败降级手输）——
-  $('#btn-list-models').onclick = async () => {
-    const msg = $('#pf-models-msg');
-    msg.textContent = '查询中…';
-    try {
-      const out = await api('/api/profiles/models', { draft: {
-        base_url: $('#pf-url').value.trim(),
-        api_key: $('#pf-key').value.trim(),
-      } });
-      if (out.ok) {
-        $('#dl-models').innerHTML =
-          out.models.map(m => `<option value="${m}"></option>`).join('');
-        const cur = $('#pf-model').value.trim();
-        if (!cur || !out.models.includes(cur)) {
-          const pick = out.models.includes('deepseek-chat') ? 'deepseek-chat'
-            : out.models.includes('glm-5.3-flash') ? 'glm-5.3-flash'
-            : out.models[0];
-          $('#pf-model').value = pick;
+  // —— 模型自动查询：URL 填写正确（失焦/回车）即拉取 /v1/models 填 datalist；
+  // —— 不提供查询的端点静默降级为手输（提示但不打扰）——
+  let modelsTimer = null;
+  const autoQueryModels = () => {
+    clearTimeout(modelsTimer);
+    modelsTimer = setTimeout(async () => {
+      const proto = $('#pf-protocol').value;
+      const url = $('#pf-url').value.trim();
+      if (proto !== 'openai' || !/^https?:\/\//.test(url)) return;
+      const msg = $('#pf-models-msg');
+      const cur = $('#pf-model').value.trim();
+      try {
+        const out = await api('/api/profiles/models', { draft: {
+          base_url: url, api_key: $('#pf-key').value.trim(),
+        } });
+        if (out.ok) {
+          $('#dl-models').innerHTML =
+            out.models.map(m => `<option value="${m}"></option>`).join('');
+          if (!cur || !out.models.includes(cur)) {
+            const pick = out.models.includes('deepseek-chat') ? 'deepseek-chat'
+              : out.models.includes('glm-5.3-flash') ? 'glm-5.3-flash'
+              : out.models[0];
+            $('#pf-model').value = pick;
+          }
+          msg.textContent = `已自动查到 ${out.models.length} 个模型，点击模型名下拉选择`;
+        } else if (cur === '') {
+          msg.textContent = '该端点不提供模型查询，请直接输入模型名';
         }
-        msg.textContent = `✅ ${out.message}（输入框可下拉选择或继续手输）`;
-      } else {
-        msg.textContent = `⚠ ${out.message}`;
-      }
-    } catch (e) { msg.textContent = `查询失败：${e.message || e}`; }
+      } catch (e) { /* 查询失败不打扰填写；保存前可用「测试连接」验证 */ }
+    }, 350);
   };
+  $('#pf-url').addEventListener('change', autoQueryModels);
+  $('#pf-url').addEventListener('keydown', e => { if (e.key === 'Enter') autoQueryModels(); });
+  $('#pf-key').addEventListener('change', autoQueryModels);   // 补密钥后重查(私有模型)
+  $('#pf-protocol').addEventListener('change', () => {        // 协议切换重置提示
+    if ($('#pf-protocol').value !== 'openai')
+      $('#pf-models-msg').textContent = '该协议暂无列表服务，请直接输入模型名';
+  });
 
   // —— 表单草稿：测试连接（分类诊断，未保存即可测）——
   $('#btn-check-draft').onclick = async () => {
