@@ -131,6 +131,9 @@ function renderState(st) {
     if (location.hash === '#/records') loadRecords($('#search-q').value.trim());
   }
   $('#cmdbar-status').textContent = st.running ? '运行中' : '未启动';
+  // D9：页脚计数接入轮询（busy 操作中不覆盖瞬时提示）
+  if (st.running && document.body.dataset.busy !== '1')
+    $('#status-text').textContent = `记忆卡 ${st.cards} 张 · ${st.active} 活跃 · 就绪`;
   notice('#overview-notice', st.notice_overview || '');
   drawDialIfNeeded(st);
   renderProfiles(st);
@@ -252,9 +255,20 @@ async function startSystem() {
   }
 }
 
-async function loadRecords(query) {
+let lastRecordsRender = '';
+async function loadRecords(query, force) {
   try {
-    const out = await api(`/api/records${query ? `?q=${encodeURIComponent(query)}` : ''}`);
+    const kind = $('#sel-kind') ? $('#sel-kind').value : '';
+    const params = new URLSearchParams();
+    if (query) params.set('q', query);
+    if (kind) params.set('kind', kind);
+    const out = await api(`/api/records${params.toString() ? '?' + params : ''}`);
+    // D8 缓解：结果未变不重建列表（防轮询期重建吞点击/冲输入焦点）
+    const rk = JSON.stringify([query, out.total, out.rows.length,
+      out.rows[0] && out.rows[0].id,
+      out.rows[out.rows.length - 1] && out.rows[out.rows.length - 1].id]);
+    if (!force && rk === lastRecordsRender) return;
+    lastRecordsRender = rk;
     $('#records-count').textContent = `显示 ${out.rows.length} │ 共 ${out.total} 张`;
     $('#records-empty').hidden = out.rows.length > 0;
     const ul = $('#records');
@@ -284,7 +298,36 @@ function showRecordDetail(r) {
   d.hidden = false;
   const f = el('span', 'ef-field',
     `编号 ${r.id} │ 类型 ${KIND_CN[r.kind] || r.kind} │ 日期 ${(r.date || '').replaceAll('-', '.') || '—'} │ ${r.expired ? '已失效' : '有效'}`);
-  d.replaceChildren(f, el('div', '', r.content));
+  const body = el('div', '', r.content);
+  // P1-3：单卡管理——失效/恢复 + 删除（双时间轴入口）
+  const acts = el('p', 'ef-actions');
+  const btnV = el('button', 'ef-btn small',
+                  r.expired ? '恢复生效' : '标记失效（保留历史）');
+  btnV.onclick = async () => {
+    try {
+      const out = await api('/api/records/validity',
+                            { id: r.id, active: !!r.expired });
+      if (out.ok) {
+        notice('#records-notice', r.expired ? `已恢复 ${r.id}` : `已失效 ${r.id}（历史保留，as-of 仍可查）`);
+        loadRecords($('#search-q').value.trim(), true); refresh();
+        d.hidden = true;
+      } else notice('#records-notice', '操作失败：未找到该卡');
+    } catch (e) { notice('#records-notice', e.message); }
+  };
+  const btnD = el('button', 'ef-btn small danger', '删除');
+  btnD.onclick = async () => {
+    if (!(await uiConfirm(`删除记忆卡 ${r.id}？不可恢复。`, { danger: true }))) return;
+    try {
+      const out = await api('/api/records/delete', { id: r.id });
+      if (out.ok) {
+        notice('#records-notice', `已删除 ${r.id}`);
+        loadRecords($('#search-q').value.trim(), true); refresh();
+        d.hidden = true;
+      } else notice('#records-notice', '删除失败：未找到该卡');
+    } catch (e) { notice('#records-notice', e.message); }
+  };
+  acts.append(btnV, btnD);
+  d.replaceChildren(f, body, acts);
   d.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
@@ -389,6 +432,15 @@ function bind() {
     e.preventDefault();
     loadRecords($('#search-q').value.trim());
   };
+  $('#sel-kind').addEventListener('change', () =>
+    loadRecords($('#search-q').value.trim(), true));
+  // D10 双保险：document 级事件委托——列表/表单被轮询重建也不影响回车搜索
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.target && e.target.id === 'search-q') {
+      e.preventDefault();
+      loadRecords($('#search-q').value.trim());
+    }
+  });
 
   $('#btn-demo').onclick = async () => {
     const btn = $('#btn-demo');
@@ -415,7 +467,7 @@ function bind() {
   $('#form-ingest').onsubmit = async (e) => {
     e.preventDefault();
     const text = $('#ingest-text').value.trim();
-    if (!text) return;
+    if (!text) { notice('#records-notice', '导入内容为空：请粘贴会话文本后再点导入。'); return; }
     const btn = $('#btn-ingest');
     btn.setAttribute('aria-busy', 'true');
     try {

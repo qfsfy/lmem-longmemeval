@@ -178,7 +178,8 @@ class State:
                 self.start()
             return self.ingest(DEMO_TEXT)
 
-    def records(self, query: str = "") -> dict:
+    def records(self, query: str = "", kind: str = "") -> dict:
+        """P1-3：支持按类型筛选（profile/atom/fact/note）。"""
         with self.lock:
             mem = self.memory
             if mem is None:
@@ -196,7 +197,19 @@ class State:
                 rows = [{"id": c.id, "kind": c.kind, "date": c.valid_from,
                          "content": c.content, "expired": bool(c.valid_to)}
                         for c in mem.store.all_cards()[-50:]][::-1]
+            if kind:
+                rows = [r for r in rows if r["kind"] == kind]
             return {"rows": rows, "total": total}
+
+    def delete_card(self, card_id: str) -> dict:
+        """P1-3：删除单卡。"""
+        with self.lock:
+            return {"ok": self.memory.delete_card(card_id)}
+
+    def set_validity(self, card_id: str, active: bool) -> dict:
+        """P1-3：手动失效/恢复单卡（双时间轴入口）。"""
+        with self.lock:
+            return {"ok": self.memory.set_card_validity(card_id, active)}
 
     def reset(self) -> dict:
         with self.lock:
@@ -433,8 +446,9 @@ def make_handler() -> type:
                 if u.path == "/api/state":
                     self._json(STATE.snapshot())
                 elif u.path == "/api/records":
-                    q = (parse_qs(u.query).get("q") or [""])[0]
-                    self._json(STATE.records(q))
+                    qs = parse_qs(u.query)
+                    self._json(STATE.records((qs.get("q") or [""])[0],
+                                             (qs.get("kind") or [""])[0]))
                 elif u.path == "/api/agents":
                     sts = autoconfig.detect_all()
                     self._json({"agents": sts,
@@ -485,6 +499,11 @@ def make_handler() -> type:
                     self._json(STATE.set_embed(body.get("tier") or ""))
                 elif u.path == "/api/test":
                     self._json(STATE.test_connection())
+                elif u.path == "/api/records/delete":
+                    self._json(STATE.delete_card(body.get("id") or ""))
+                elif u.path == "/api/records/validity":
+                    self._json(STATE.set_validity(body.get("id") or "",
+                                                  bool(body.get("active"))))
                 elif u.path == "/api/profiles/check":
                     self._json(STATE.check_draft(body.get("draft") or {}))
                 elif u.path == "/api/profiles/models":
@@ -507,8 +526,10 @@ def make_handler() -> type:
                     self._json(autoconfig.connect_custom(
                         path, embed=STATE.embed_tier, env=profile.to_env()))
                 elif u.path == "/api/selfcheck":
+                    st = STATE.stats()
                     self._json({"text": autoconfig.selfcheck_text(
-                        llm="mock", embed="none")})
+                        llm=st.get("llm", "mock"),
+                        embed=st.get("embed_tier", "none"))})
                 else:
                     self._error("not found", 404)
             except Exception as e:  # noqa: BLE001

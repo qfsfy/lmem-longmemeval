@@ -21,6 +21,8 @@ Claude Desktop / Cursor 配置示例（claude_desktop_config.json）：
     answer_question(question)    让记忆系统回答问题（带证据与拒答门控）
     memory_stats()               记忆库统计（含 LLM 降级状态）
     api_status()                 查询 LLM/嵌入端点可用性（限流/余额/网络分类诊断）
+    delete_memory(card_id)       删除单卡（先确认）
+    set_memory_validity(id, a)   手动失效/恢复单卡（双时间轴入口）
 
 错误暴露约定：所有工具在 API 层失败时返回以 [API_ERROR] 开头的文本（含分类
 与处置建议），agent 应原样转告用户，不要静默吞掉。
@@ -70,7 +72,8 @@ def main(argv: list[str] | None = None) -> None:
             embed=EmbedChoice(tier=tier))
         st = memory.stats()
         tools = ["add_memory", "search_memory", "answer_question",
-                 "memory_stats", "api_status"]
+                 "memory_stats", "api_status", "delete_memory",
+                 "set_memory_validity"]
         # F3 加固：真实探一次 LLM 端点（提前暴露 429/402/模型名错），仅非 mock 时
         health = {}
         if os.environ.get("LMEM_LLM", "mock") != "mock":
@@ -248,6 +251,32 @@ def main(argv: list[str] | None = None) -> None:
         if st.get("degraded_to"):
             out += f"，degraded_to={st['degraded_to']}"
         return out
+
+    @mcp.tool()
+    def delete_memory(card_id: str) -> str:
+        """删除指定 id 的记忆卡（id 可从 search_memory 返回或 memory_stats 查询获得）。
+
+        用于用户要求"忘掉某条记忆"或纠正错误记忆；删除不可恢复，请先向用户确认。
+        """
+        try:
+            ok = memory.delete_card(card_id)
+        except Exception as exc:  # noqa: BLE001
+            return _api_error_text(exc, "删除")
+        return (f"已删除记忆卡 {card_id}。" if ok
+                else f"未找到 id 为 {card_id} 的记忆卡。")
+
+    @mcp.tool()
+    def set_memory_validity(card_id: str, active: bool) -> str:
+        """手动失效（active=false，保留历史可 as-of 查询）或恢复一张记忆卡。
+
+        用户说"这件事已经不对了/不再是事实"时优先用失效而非删除——历史仍可追溯。
+        """
+        try:
+            ok = memory.set_card_validity(card_id, active)
+        except Exception as exc:  # noqa: BLE001
+            return _api_error_text(exc, "失效/恢复")
+        return (f"记忆卡 {card_id} 已{'恢复为生效' if active else '标记为失效（历史保留）'}。"
+                if ok else f"未找到 id 为 {card_id} 的记忆卡。")
 
     @mcp.tool()
     def api_status() -> str:

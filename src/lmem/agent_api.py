@@ -67,7 +67,11 @@ def create_app(memory) -> "FastAPI":  # noqa: F821
         q = (payload or {}).get("query", "").strip()
         if not q:
             raise HTTPException(status_code=400, detail="query is required")
-        return {"query": q, "results": memory.search(q, int(payload.get("k", 8)))}
+        try:   # D6 修复：k 非数值返回 422 而非 500
+            k = int(payload.get("k", 8))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="k must be an integer")
+        return {"query": q, "results": memory.search(q, k)}
 
     @app.post("/chat")
     def chat(payload: dict, authorization: Optional[str] = Header(default=None)):

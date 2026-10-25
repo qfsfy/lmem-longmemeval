@@ -81,6 +81,13 @@
           <form class="askrow" id="form-search">
             <input id="search-q" placeholder="关键词 / 短语，回车搜索…" autocomplete="off" />
             <button class="ef-btn go" type="submit">搜索</button>
+            <select id="sel-kind" class="ef-btn small" style="padding:.35rem .5rem">
+              <option value="">全部类型</option>
+              <option value="profile">画像</option>
+              <option value="atom">原子</option>
+              <option value="fact">事实</option>
+              <option value="note">笔记</option>
+            </select>
             <button class="ef-btn small" id="btn-demo" type="button">载入示例记忆</button>
             <button class="ef-btn small danger" id="btn-reset" type="button">清空记忆库</button>
           </form>

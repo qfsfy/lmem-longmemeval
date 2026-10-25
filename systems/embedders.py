@@ -171,19 +171,25 @@ class ZhipuEmbedder:
         return hashlib.md5((self.name + "\x00" + text).encode("utf-8")).hexdigest()
 
     def _embed_remote(self, texts: list[str]) -> list[list[float]]:
-        for attempt in range(8):
+        # D4：GPU 嵌入服务冷启动/槽位争用偶发超时——首次快速重试一次再进退避
+        last = None
+        for attempt in range(9):
             try:
                 r = self._client.embeddings.create(
                     model=self.model, input=texts, dimensions=self.dimensions)
                 return [d.embedding for d in r.data]
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 name = type(e).__name__
-                if attempt == 7:
-                    raise
-                wait = min(60.0, (2 ** attempt) * 2.0)
+                last = e
+                if attempt == 0 and any(x in name for x in ("Timeout", "Connect")):
+                    time.sleep(1.0)          # 首次失败：1s 后快速重试
+                    continue
+                if attempt >= 8:
+                    break
+                wait = min(60.0, (2 ** min(attempt, 5)) * 2.0)
                 print(f"[embed] {name}, backoff {wait:.0f}s", flush=True)
                 time.sleep(wait)
-        raise RuntimeError("unreachable")
+        raise last  # type: ignore[misc]
 
     def embed(self, texts: list[str]):
         import numpy as np
@@ -249,18 +255,24 @@ class LlamaCppEmbedder:
                            .encode("utf-8")).hexdigest()
 
     def _embed_remote(self, texts: list[str]) -> list[list[float]]:
-        for attempt in range(8):
+        # D4：GPU 冷启动/槽位争用偶发超时——首次快速重试一次再进退避
+        last = None
+        for attempt in range(9):
             try:
                 r = self._client.embeddings.create(model=self.model, input=texts)
                 return [d.embedding for d in r.data]
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 name = type(e).__name__
-                if attempt == 7:
-                    raise
-                wait = min(60.0, (2 ** attempt) * 2.0)
+                last = e
+                if attempt == 0 and any(x in name for x in ("Timeout", "Connect")):
+                    time.sleep(1.0)
+                    continue
+                if attempt >= 8:
+                    break
+                wait = min(60.0, (2 ** min(attempt, 5)) * 2.0)
                 print(f"[embed] {name}, backoff {wait:.0f}s", flush=True)
                 time.sleep(wait)
-        raise RuntimeError("unreachable")
+        raise last  # type: ignore[misc]
 
     def _cached_embed(self, side: str, texts: list[str]):
         import numpy as np
