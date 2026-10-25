@@ -82,6 +82,22 @@ def create_app(memory) -> "FastAPI":  # noqa: F821
         out = memory.answer(q, payload.get("as_of"))
         return {"answer": out["answer"], "evidence": out["evidence"], "meta": out["meta"]}
 
+    @app.post("/memory/delete")
+    def memory_delete(payload: dict, authorization: Optional[str] = Header(default=None)):
+        _auth(authorization)
+        cid = (payload or {}).get("id", "").strip()
+        if not cid:
+            raise HTTPException(status_code=400, detail="id is required")
+        return {"ok": memory.delete_card(cid)}
+
+    @app.post("/memory/validity")
+    def memory_validity(payload: dict, authorization: Optional[str] = Header(default=None)):
+        _auth(authorization)
+        cid = (payload or {}).get("id", "").strip()
+        if not cid:
+            raise HTTPException(status_code=400, detail="id is required")
+        return {"ok": memory.set_card_validity(cid, bool(payload.get("active", True)))}
+
     @app.post("/reset")
     def reset(payload: dict, authorization: Optional[str] = Header(default=None)):
         _auth(authorization)

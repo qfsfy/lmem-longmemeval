@@ -220,8 +220,10 @@ def main(argv: list[str] | None = None) -> None:
             return _api_error_text(exc, "检索")
         if not rows:
             return "记忆库中没有匹配的记忆。"
-        return "\n".join(f"[{i}] ({r['date']}) {r['content']}"
-                         for i, r in enumerate(rows, 1))
+        return "\n".join(
+            f"[{i}] (id={r['id']}{' · 已失效' if r.get('valid_to') else ''} "
+            f"{r['date']}) {r['content']}"
+            for i, r in enumerate(rows, 1))
 
     @mcp.tool()
     def answer_question(question: str, as_of: str = "") -> str:

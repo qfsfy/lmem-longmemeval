@@ -295,10 +295,33 @@ class InteractiveMemory:
                 and session.turns and any(t.content.strip() for t in session.turns)
                 and len(self.store.all_cards()) == before):
             warning = "⚠ 抽取结果为空（0 原子且 0 规则卡），建议重试或检查 API 状态"
-        self._refresh_index()
+        try:
+            self._refresh_index()
+        except Exception as exc:  # noqa: BLE001 - D18 配套：索引失败不丢已写卡
+            warning = (warning + "；" if warning else "") + \
+                f"⚠ 索引更新失败（{type(exc).__name__}），本批卡已入库但暂不可语义检索"
         return {"atoms": len(atoms),
                 "cards_after": len(self.store.all_cards()),
                 "warning": warning}
+
+    def _ensure_index_fresh(self) -> None:
+        """D13：跨进程写入检测——外部进程（MCP/CLI）写库后，本进程的检索索引
+        不会自动更新（"列表有、搜索无"割裂）。用 (count, max_rowid) 轻量探测，
+        变化即同步（BM25 重建 + 稠密增量嵌入；被删卡由 allowed-id 过滤）。
+        embed=none 档 index 为 None 也需要检测（BM25 同样陈旧）。"""
+        row = self.store.conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(rowid),0) FROM cards").fetchone()
+        sig = (row[0], row[1])
+        if not hasattr(self, "_index_sig"):
+            self._index_sig = sig
+            return
+        if sig != self._index_sig:
+            # 外部写入绕过了本进程 add_card → BM25 的 _dirty 未置位，
+            # 稠密增量索引也缺新卡。双索引统一在此同步。
+            self.store._dirty = True
+            if self.index is not None:
+                self._refresh_index()   # 稠密：只嵌入新 id
+            self._index_sig = sig
 
     def _refresh_index(self) -> None:
         """P1-4：增量索引——只嵌入新增卡，不再全库重建（万卡级写入从 O(N) 降为 O(Δ)）。
@@ -373,8 +396,13 @@ class InteractiveMemory:
                 "n_evidence": len(cards),
                 "evidence_chars": sum(len(c.content) for c in cards)}
         # D5 修复：拒答门控基于检索信号而非"卡片非空"——画像直取让 cards 恒非空，
-        # 原判定被短路（无关问题也带证据交给生成端白耗 token）。两通道零信号 → 明确拒答。
-        if not cards or (bm25_top == 0 and (self.index is None or cos_top == 0.0)):
+        # 原判定被短路（无关问题也带证据交给生成端白耗 token）。
+        # 信号判定用阈值（BM25/余弦对虚词交集恒有微弱分，==0 永假）：
+        # 实测虚词交集 <0.3、同义改述弱命中 0.4（pets→corgi 卡）、实质命中 >0.6。
+        # 取 0.3：只滤纯虚词噪声，不误伤同义改述。
+        ZERO_SIGNAL_BM25 = 0.3
+        if not cards or (bm25_top < ZERO_SIGNAL_BM25
+                         and (self.index is None or cos_top < 0.35)):
             meta["abstain"] = "no_evidence"
             return {"answer": ABSTAIN, "meta": meta, "evidence": []}
 
@@ -421,6 +449,7 @@ class InteractiveMemory:
     # ------------------------------------------------------------ 查询/统计
     def search(self, query: str, k: int = 8) -> list[dict]:
         """混合检索（D3 修复：BM25 ∥ 稠密 RRF，支持跨语言），带失效标注（观察2）。"""
+        self._ensure_index_fresh()
         cards = self.store.search(query, k=k, date=None)
         by_id = {c.id: (c, s) for c, s in cards}
         scores: dict[str, float] = {c.id: 1.0 / (60 + r + 1)

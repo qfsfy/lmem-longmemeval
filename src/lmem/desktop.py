@@ -526,7 +526,7 @@ def make_handler() -> type:
                     self._json(autoconfig.connect_custom(
                         path, embed=STATE.embed_tier, env=profile.to_env()))
                 elif u.path == "/api/selfcheck":
-                    st = STATE.stats()
+                    st = STATE.snapshot()
                     self._json({"text": autoconfig.selfcheck_text(
                         llm=st.get("llm", "mock"),
                         embed=st.get("embed_tier", "none"))})

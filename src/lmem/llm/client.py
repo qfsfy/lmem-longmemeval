@@ -94,8 +94,12 @@ class OpenAICompatBackend(BaseBackend):
         if key not in self._clients:
             from openai import OpenAI  # 延迟导入：Mock 模式无需安装
 
+            # D17：SDK 内置重试关闭——重试/退避/降级职责完全由自研链承担
+            # （_create_with_retry + InteractiveMemory 降级链），否则两层重试
+            # 叠加会把单次故障拖到 10 分钟以上
             self._clients[key] = OpenAI(
-                base_url=model_cfg.base_url, api_key=model_cfg.api_key() or "EMPTY"
+                base_url=model_cfg.base_url, api_key=model_cfg.api_key() or "EMPTY",
+                max_retries=0,
             )
         return self._clients[key]
 

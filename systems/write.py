@@ -358,6 +358,8 @@ class AtomStore:
                 self.store.conn.execute(
                     "INSERT OR REPLACE INTO atom_meta VALUES (?,?,0)", (card.id, 0.3))
         self.store.conn.commit()
+        # D16：容量遗忘统一出口——规则情景层/助手笔记也参与淘汰（原先仅原子层）
+        self._enforce_capacity(session.date)
         return added
 
 

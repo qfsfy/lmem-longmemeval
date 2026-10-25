@@ -95,12 +95,16 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
 
     cards = [by_id[cid] for cid in ordered]
 
-    # 画像直取（身份题免检索）
+    # 画像直取（身份题免检索）——D5 修复：仅当检索已有命中或身份类题型时注入。
+    # 无条件注入会让无关问题（"法国的首都"）也带 5 张画像卡，短路拒答门控
+    # 且白耗生成 token；身份题（single_session_user/preference）仍免检索直取。
     existing = {c.id for c in cards}
-    profiles = [c for c in (store.active_at(date) if date is not None
-                            else store.all_cards()) if c.kind == "profile"]
-    profiles.sort(key=lambda c: c.observed_at, reverse=True)
-    cards += [c for c in profiles[:profile_max] if c.id not in existing]
+    if cards or info["qtype"] in ("single_session_user",
+                                  "single_session_preference"):
+        profiles = [c for c in (store.active_at(date) if date is not None
+                                else store.all_cards()) if c.kind == "profile"]
+        profiles.sort(key=lambda c: c.observed_at, reverse=True)
+        cards += [c for c in profiles[:profile_max] if c.id not in existing]
 
     return Evidence(cards=cards, bm25_top=bm25_top, cos_top=cos_top, info=info)
 

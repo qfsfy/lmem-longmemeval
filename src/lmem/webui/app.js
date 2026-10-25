@@ -195,11 +195,11 @@ function renderProfiles(st) {
     const acts = el('div', 'acts');
     const use = el('button', 'ef-btn small', p.active ? '使用中' : '设为当前');
     use.disabled = p.active;
-    use.onclick = () => activateProfile(p.name);
+    use.dataset.act = 'profile-use'; use.dataset.name = p.name;
     const edit = el('button', 'ef-btn small', '编辑');
-    edit.onclick = () => openEditor(p);
+    edit.dataset.act = 'profile-edit'; edit.dataset.name = p.name;
     const del = el('button', 'ef-btn small danger', '删除');
-    del.onclick = () => deleteProfile(p);
+    del.dataset.act = 'profile-del'; del.dataset.name = p.name;
     acts.append(use, edit, del);
     li.append(acts);
     ul.append(li);
@@ -303,29 +303,12 @@ function showRecordDetail(r) {
   const acts = el('p', 'ef-actions');
   const btnV = el('button', 'ef-btn small',
                   r.expired ? '恢复生效' : '标记失效（保留历史）');
-  btnV.onclick = async () => {
-    try {
-      const out = await api('/api/records/validity',
-                            { id: r.id, active: !!r.expired });
-      if (out.ok) {
-        notice('#records-notice', r.expired ? `已恢复 ${r.id}` : `已失效 ${r.id}（历史保留，as-of 仍可查）`);
-        loadRecords($('#search-q').value.trim(), true); refresh();
-        d.hidden = true;
-      } else notice('#records-notice', '操作失败：未找到该卡');
-    } catch (e) { notice('#records-notice', e.message); }
-  };
+  btnV.dataset.act = 'record-validity';
+  btnV.dataset.id = r.id;
+  btnV.dataset.active = r.expired ? '1' : '';
   const btnD = el('button', 'ef-btn small danger', '删除');
-  btnD.onclick = async () => {
-    if (!(await uiConfirm(`删除记忆卡 ${r.id}？不可恢复。`, { danger: true }))) return;
-    try {
-      const out = await api('/api/records/delete', { id: r.id });
-      if (out.ok) {
-        notice('#records-notice', `已删除 ${r.id}`);
-        loadRecords($('#search-q').value.trim(), true); refresh();
-        d.hidden = true;
-      } else notice('#records-notice', '删除失败：未找到该卡');
-    } catch (e) { notice('#records-notice', e.message); }
-  };
+  btnD.dataset.act = 'record-delete';
+  btnD.dataset.id = r.id;
   acts.append(btnV, btnD);
   d.replaceChildren(f, body, acts);
   d.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -426,7 +409,149 @@ function logSelfcheck(text) {
 
 // ---------------------------------------------------------------- 绑定
 function bind() {
-  $('#btn-start').onclick = startSystem;
+
+  // ============================================================
+  // D8 根治：document 级事件委托——所有交互经单一 listener 按 data-act
+  // 分发。元素被轮询/列表重建替换也永不丢响应；不再依赖元素存活。
+  // ============================================================
+  const ACTIONS = {
+    start: startSystem,
+    async demo(btn) {
+      btn.setAttribute('aria-busy', 'true');
+      try {
+        const out = await api('/api/demo', {});
+        notice('#records-notice', `示例记忆已载入（共 ${out.cards} 张卡）。可搜索查看，或通过「接入」页的 Agent 直接提问。`);
+        loadRecords(); refresh();
+      } catch (e) { notice('#records-notice', `载入失败：${e.message}`); }
+      finally { btn.removeAttribute('aria-busy'); }
+    },
+    async reset() {
+      if (!(await uiConfirm('将删除全部记忆卡与会话，无法恢复。确定清空？',
+                            { danger: true, title: '清空记忆库' }))) return;
+      try {
+        await api('/api/reset', {});
+        notice('#records-notice', '记忆库已清空。');
+        loadRecords(); refresh();
+      } catch (e) { notice('#records-notice', e.message); }
+    },
+    async test(btn) {
+      btn.setAttribute('aria-busy', 'true');
+      setStatus('测试连接', true);
+      try {
+        const out = await api('/api/test', {});
+        notice('#link-notice', out.ok ? out.message : `失败：${out.message}`);
+      } catch (e) { notice('#link-notice', e.message); }
+      finally { btn.removeAttribute('aria-busy'); setStatus('连接测试完成'); }
+    },
+    'refresh-agents': refreshAgents,
+    async selfcheck(btn) {
+      btn.setAttribute('aria-busy', 'true');
+      setStatus('自检运行中（约十几秒）', true);
+      try {
+        const out = await api('/api/selfcheck', {});
+        logSelfcheck(out.text);
+        setStatus('自检完成');
+      } catch (e) { logSelfcheck(`[FAIL] ${e.message}`); setStatus('自检失败'); }
+      finally { btn.removeAttribute('aria-busy'); }
+    },
+    'new-profile': () => openEditor(null),
+    'cancel-edit': () => { $('#panel-editor').hidden = true; },
+    'profile-use': (btn) => activateProfile(btn.dataset.name),
+    'profile-edit': (btn) => {
+      const p = (state?.profiles || []).find(x => x.name === btn.dataset.name);
+      if (p) openEditor(p);
+    },
+    'profile-del': (btn) => {
+      const p = (state?.profiles || []).find(x => x.name === btn.dataset.name);
+      if (p) deleteProfile(p);
+    },
+    async 'check-draft'() {
+      const cm = $('#pf-check-msg');
+      cm.hidden = false; cm.textContent = '测试中…'; cm.dataset.flag = '结果';
+      try {
+        const out = await api('/api/profiles/check', { draft: {
+          protocol: $('#pf-protocol').value,
+          base_url: $('#pf-url').value.trim(),
+          api_key: $('#pf-key').value.trim(),
+          model: $('#pf-model').value.trim(),
+        } });
+        cm.dataset.flag = out.status === 'ok' ? '成功' : '失败';
+        cm.textContent = out.summary + (out.status === 'ok' ? '' :
+          `（HTTP ${out.http_code ?? '—'}${out.detail ? ' · ' + out.detail.slice(0, 80) : ''}）`);
+      } catch (e) {
+        cm.dataset.flag = '失败';
+        cm.textContent = `测试失败：${e.message || e}`;
+      }
+    },
+    async 'api-status'() {
+      const log = $('#apistatus-log');
+      log.hidden = false; log.textContent = '探测中…';
+      setStatus('探测 API 状态…', true);
+      try {
+        const r = await api('/api/status', {});
+        const lines = [
+          `LLM    ：${r.llm_summary}`,
+          `备用   ：${r.fallback?.available
+            ? '✅ DeepSeek（主端点失败自动切换，熔断 5 分钟）' : '⚪ 未配置'}`,
+        ];
+        if (r.embed_summary) lines.push(`嵌入   ：${r.embed_summary}`);
+        if (r.degraded_to) lines.push(`⚠ 降级中：${r.degraded_to}（${(r.llm_status || '').slice(0, 60)}）`);
+        const tip = {
+          rate_limited: '限流中：等待重置时刻；期间写入自动走备用/规则兜底。',
+          insufficient_balance: '余额不足：请充值或更换 Key。',
+          auth_error: '密钥无效：请检查连接配置中的密钥。',
+          network_error: '网络不通：检查代理/防火墙；写入会自动降级。',
+          model_error: '模型名错误：在编辑连接里填好 Base URL 后自动查询可用模型。',
+          not_configured: '未配置密钥：当前为离线演示模式。',
+        }[r.llm?.status];
+        if (tip) lines.push(`建议   ：${tip}`);
+        log.textContent = lines.join('
+');
+        setStatus(`API：${r.llm_summary}`);
+      } catch (e) {
+        log.textContent = `探测失败：${e.message || e}`;
+        setStatus('API 状态探测失败');
+      }
+    },
+    async 'record-validity'(btn) {
+      const id = btn.dataset.id;
+      const active = btn.dataset.active === '1';
+      try {
+        const out = await api('/api/records/validity', { id, active });
+        if (out.ok) {
+          notice('#records-notice', active ? `已恢复 ${id}` : `已失效 ${id}（历史保留，as-of 仍可查）`);
+          loadRecords($('#search-q').value.trim(), true); refresh();
+          $('#record-detail').hidden = true;
+        } else notice('#records-notice', '操作失败：未找到该卡');
+      } catch (e) { notice('#records-notice', e.message); }
+    },
+    async 'record-delete'(btn) {
+      const id = btn.dataset.id;
+      if (!(await uiConfirm(`删除记忆卡 ${id}？不可恢复。`, { danger: true }))) return;
+      try {
+        const out = await api('/api/records/delete', { id });
+        if (out.ok) {
+          notice('#records-notice', `已删除 ${id}`);
+          loadRecords($('#search-q').value.trim(), true); refresh();
+          $('#record-detail').hidden = true;
+        } else notice('#records-notice', '删除失败：未找到该卡');
+      } catch (e) { notice('#records-notice', e.message); }
+    },
+    preset(chip) {
+      const preset = (state?.presets || []).find((p) => p.name === chip.textContent);
+      if (!preset) return;
+      openEditor({ name: preset.name, protocol: preset.protocol,
+                   base_url: preset.base_url, model: preset.model }, null);
+    },
+  };
+
+  document.addEventListener('click', (e) => {
+    const t = e.target.closest('[data-act], .ef-chip');
+    if (!t) return;
+    const act = t.dataset.act || (t.classList.contains('ef-chip') ? 'preset' : '');
+    const fn = ACTIONS[act];
+    if (fn) { e.preventDefault(); fn(t); }
+  });
 
   $('#form-search').onsubmit = (e) => {
     e.preventDefault();
@@ -442,27 +567,6 @@ function bind() {
     }
   });
 
-  $('#btn-demo').onclick = async () => {
-    const btn = $('#btn-demo');
-    btn.setAttribute('aria-busy', 'true');
-    try {
-      const out = await api('/api/demo', {});
-      notice('#records-notice', `示例记忆已载入（共 ${out.cards} 张卡）。可搜索查看，或通过「接入」页的 Agent 直接提问。`);
-      loadRecords();
-      refresh();
-    } catch (e) { notice('#records-notice', `载入失败：${e.message}`); }
-    finally { btn.removeAttribute('aria-busy'); }
-  };
-
-  $('#btn-reset').onclick = async () => {
-    if (!(await uiConfirm('将删除全部记忆卡与会话，无法恢复。确定清空？',
-                          { danger: true, title: '清空记忆库' }))) return;
-    try {
-      await api('/api/reset', {});
-      notice('#records-notice', '记忆库已清空。');
-      loadRecords(); refresh();
-    } catch (e) { notice('#records-notice', e.message); }
-  };
 
   $('#form-ingest').onsubmit = async (e) => {
     e.preventDefault();
@@ -480,8 +584,8 @@ function bind() {
     finally { btn.removeAttribute('aria-busy'); }
   };
 
-  $('#btn-new-profile').onclick = () => openEditor(null);
-  $('#btn-cancel-edit').onclick = () => { $('#panel-editor').hidden = true; };
+
+
 
   // —— 模型自动查询：URL 填写正确（失焦/回车）即拉取 /v1/models 填 datalist；
   // —— 不提供查询的端点静默降级为手输（提示但不打扰）——
@@ -523,7 +627,6 @@ function bind() {
   });
 
   // —— 表单草稿：测试连接（分类诊断，未保存即可测）——
-  $('#btn-check-draft').onclick = async () => {
     const cm = $('#pf-check-msg');
     cm.hidden = false; cm.textContent = '测试中…'; cm.dataset.flag = '结果';
     try {
@@ -543,7 +646,6 @@ function bind() {
   };
 
   // —— API 状态（当前激活连接的可用性/降级链报告）——
-  $('#btn-api-status').onclick = async () => {
     const log = $('#apistatus-log');
     log.hidden = false; log.textContent = '探测中…';
     setStatus('探测 API 状态…', true);
@@ -573,15 +675,7 @@ function bind() {
     }
   };
 
-  document.querySelectorAll('#presets .ef-chip').forEach((c) => {
-    c.onclick = () => {
-      const preset = (state?.presets || []).find((p) => p.name === c.textContent);
-      if (!preset) return;
-      // 预设 = 用模板填一张"新建"表单（原名必须是 null）
-      openEditor({ name: preset.name, protocol: preset.protocol,
-                   base_url: preset.base_url, model: preset.model }, null);
-    };
-  });
+
 
   $('#form-profile').onsubmit = async (e) => {
     e.preventDefault();
@@ -611,17 +705,6 @@ function bind() {
     } catch (err) { notice('#link-notice', err.message); }
   };
 
-  $('#btn-test').onclick = async () => {
-    const btn = $('#btn-test');
-    btn.setAttribute('aria-busy', 'true');
-    setStatus('测试连接', true);
-    try {
-      const out = await api('/api/test', {});
-      notice('#link-notice', out.ok ? out.message : `失败：${out.message}`);
-    } catch (e) { notice('#link-notice', e.message); }
-    finally { btn.removeAttribute('aria-busy'); setStatus('连接测试完成'); }
-  };
-
   $('#form-custom').onsubmit = async (e) => {
     e.preventDefault();
     const path = $('#custom-path').value.trim();
@@ -633,19 +716,6 @@ function bind() {
     } catch (err) { notice('#agents-notice', `接入失败：${err.message}`); }
   };
 
-  $('#btn-refresh-agents').onclick = refreshAgents;
-
-  $('#btn-selfcheck').onclick = async () => {
-    const btn = $('#btn-selfcheck');
-    btn.setAttribute('aria-busy', 'true');
-    setStatus('自检运行中（约十几秒）', true);
-    try {
-      const out = await api('/api/selfcheck', {});
-      logSelfcheck(out.text);
-      setStatus('自检完成');
-    } catch (e) { logSelfcheck(`[FAIL] ${e.message}`); setStatus('自检失败'); }
-    finally { btn.removeAttribute('aria-busy'); }
-  };
 }
 
 // ---------------------------------------------------------------- 启动
@@ -659,10 +729,10 @@ async function boot() {
   route();
   await refresh();
   setInterval(async () => {
-    if (pollInFlight) return;   // 上一次轮询未返回（如长问答占用）就不叠加
+    if (pollInFlight || document.hidden) return;  // 未返回不叠加；后台页暂停轮询
     pollInFlight = true;
     try { await refresh(); } finally { pollInFlight = false; }
-  }, 5000);
+  }, 6000);
 }
 
 boot();

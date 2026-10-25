@@ -64,7 +64,7 @@
             <section class="ef-panel lead-left tab-right r2 ef-in-power" style="--i: 1" id="panel-start">
               <h2>启动</h2>
               <p class="ef-actions">
-                <button class="ef-btn go" id="btn-start" type="button">启动系统</button>
+                <button class="ef-btn go" id="btn-start" data-act="start" type="button">启动系统</button>
               </p>
               <p class="ef-field" id="fig-start-hint">连接 — │ 档位 —</p>
               <p class="ef-notice" id="overview-notice" data-flag="注意" hidden></p>
@@ -88,8 +88,8 @@
               <option value="fact">事实</option>
               <option value="note">笔记</option>
             </select>
-            <button class="ef-btn small" id="btn-demo" type="button">载入示例记忆</button>
-            <button class="ef-btn small danger" id="btn-reset" type="button">清空记忆库</button>
+            <button class="ef-btn small" id="btn-demo" data-act="demo" type="button">载入示例记忆</button>
+            <button class="ef-btn small danger" id="btn-reset" data-act="reset" type="button">清空记忆库</button>
           </form>
           <ul class="ef-rows" id="records"></ul>
           <p class="ef-empty" id="records-empty">这里会列出你的每一条记忆：导入会话后自动生成编号、日期与内容。</p>
@@ -118,8 +118,8 @@
             <span class="ef-field" id="active-profile">当前连接 │ —</span></h2>
           <p class="ef-actions">
             <button class="ef-btn go" id="btn-new-profile" type="button">新建连接</button>
-            <button class="ef-btn" id="btn-test" type="button">测试连接（当前激活）</button>
-            <button class="ef-btn" id="btn-api-status" type="button">API 状态</button>
+            <button class="ef-btn" id="btn-test" data-act="test" type="button">测试连接（当前激活）</button>
+            <button class="ef-btn" id="btn-api-status" data-act="api-status" type="button">API 状态</button>
           </p>
           <pre class="log" id="apistatus-log" hidden></pre>
           <ul class="ef-rows" id="profiles"></ul>
@@ -155,8 +155,8 @@
               <small>支持 ENV:VARNAME 引用环境变量，避免明文落盘；留空沿用 .env 回退。</small></label>
             <p class="ef-actions">
               <button class="ef-btn go" type="submit">保存</button>
-              <button class="ef-btn" type="button" id="btn-check-draft">测试连接</button>
-              <button class="ef-btn" type="button" id="btn-cancel-edit">取消</button>
+              <button class="ef-btn" type="button" id="btn-check-draft" data-act="check-draft">测试连接</button>
+              <button class="ef-btn" type="button" id="btn-cancel-edit" data-act="cancel-edit">取消</button>
             </p>
             <p class="ef-notice" id="pf-check-msg" data-flag="结果" hidden></p>
           </form>
@@ -200,8 +200,8 @@
             <button class="ef-btn go" type="submit">接入</button>
           </form>
           <p class="ef-actions custom-actions">
-            <button class="ef-btn small" id="btn-refresh-agents" type="button">刷新状态</button>
-            <button class="ef-btn small" id="btn-selfcheck" type="button">运行自检</button>
+            <button class="ef-btn small" id="btn-refresh-agents" data-act="refresh-agents" type="button">刷新状态</button>
+            <button class="ef-btn small" id="btn-selfcheck" data-act="selfcheck" type="button">运行自检</button>
           </p>
           <pre class="log" id="selfcheck-log" hidden></pre>
         </section>
