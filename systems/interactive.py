@@ -145,6 +145,40 @@ class InteractiveMemory:
     def _rebuild_index(self) -> None:
         self._refresh_index()
 
+    @staticmethod
+    def extract_atoms_fast(backend, cfg, session):
+        """extract_atoms + fast_fail（交互路径，D17）。"""
+        from systems import write as _w
+        # write.extract_atoms 内部调 backend.complete——通过临时参数注入不可行，
+        # 这里直接用 fast_fail 版本调用（与 write.extract_atoms 同逻辑）
+        from lmem.memory.schema import MemoryCard
+        dialogue = "\n".join(f"[{t.role}] {t.content[:1500]}" for t in session.turns)
+        from systems.prompts import EXTRACT_SYSTEM
+        from systems.write import AtomOut, _lenient_atoms
+        import re as _re
+        comp = backend.complete(
+            task="extract", model_cfg=cfg, system=EXTRACT_SYSTEM,
+            user=f"Session date: {session.date}\n\nConversation:\n{dialogue}",
+            schema=AtomOut, extra={"date": session.date}, fast_fail=True)
+        atoms = None
+        if comp.data is not None:
+            atoms = [a.model_dump() for a in comp.data.atoms]
+        else:
+            atoms = _lenient_atoms(comp.text)
+        if not atoms:
+            return []
+        out = []
+        for a in atoms:
+            date = a["date"].strip()
+            if not _re.match(r"^\d{4}-\d{2}-\d{2}$", date):
+                date = session.date if a.get("kind") == "event" else ""
+            out.append({
+                "predicate": a["predicate"], "object": a["object"],
+                "kind": a["kind"] if a["kind"] in ("profile", "event", "preference", "opinion") else "other",
+                "date": date, "quote": a["quote"], "importance": a["importance"],
+            })
+        return [a for a in out if a["object"]]
+
     # ------------------------------------------------------------ 降级链
     @staticmethod
     def _is_infra_error(exc: Exception) -> bool:
@@ -169,6 +203,10 @@ class InteractiveMemory:
             base_url=os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1"),
             api_key_env="INTERACTIVE_FALLBACK_KEY", temperature=0.0, max_tokens=800)
 
+    def _call(self, *a, **kw):
+        """交互路径统一 LLM 调用入口：fast_fail（D17）+ 原样透传。"""
+        return self.backend.complete(*a, **kw, fast_fail=True)
+
     def _complete(self, *, task: str, system: str, user: str, extra=None,
                   purpose: str = "gen", schema=None):
         """带跨供应商降级的调用：主端点失败(配额/网络) → DeepSeek 重试一次。
@@ -179,11 +217,11 @@ class InteractiveMemory:
         fb = self._fallback_cfg() if time.time() < self._degrade_until else None
         if fb is not None:
             self.degraded_to = "deepseek"
-            return self.backend.complete(task=task, model_cfg=fb, system=system,
+            return self._call(task=task, model_cfg=fb, system=system,
                                          user=user, extra=extra, schema=schema)
         cfg = self._model_cfg(purpose)
         try:
-            out = self.backend.complete(task=task, model_cfg=cfg, system=system,
+            out = self._call(task=task, model_cfg=cfg, system=system,
                                         user=user, extra=extra, schema=schema)
             return out
         except Exception as exc:  # noqa: BLE001
@@ -197,7 +235,7 @@ class InteractiveMemory:
             self._degrade_until = time.time() + 300
             print(f"[lmem] 主端点失败，降级 DeepSeek（熔断 5 分钟）：{self.llm_status}",
                   flush=True)
-            return self.backend.complete(task=task, model_cfg=fb, system=system,
+            return self._call(task=task, model_cfg=fb, system=system,
                                          user=user, extra=extra, schema=schema)
 
     def _extract_via_fallback(self, session) -> Optional[list]:
@@ -278,7 +316,7 @@ class InteractiveMemory:
         atoms: list = []
         warning = ""
         try:
-            atoms = extract_atoms(self.backend, self._model_cfg("extract"), session)
+            atoms = extract_atoms_fast(self.backend, self._model_cfg("extract"), session)
         except Exception as exc:  # noqa: BLE001 - 抽取失败 → 降级链 → 规则卡兜底
             if self.llm_choice.protocol != "mock":
                 self.llm_status = f"extract_failed: {str(exc)[:100]}"
@@ -390,6 +428,7 @@ class InteractiveMemory:
 
     # ------------------------------------------------------------ 检索+作答
     def answer(self, question: str, as_of: Optional[str] = None) -> dict:
+        self._ensure_index_fresh()   # D13：answer 路径与 search 同步检测跨进程写入
         cards, bm25_top, info, cos_top = retrieve_atoms(
             self.store, self.index, question, as_of)
         meta = {"qtype": info["qtype"], "top_bm25": round(bm25_top, 2),

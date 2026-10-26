@@ -45,7 +45,12 @@ class BaseBackend:
         extra: Optional[dict] = None,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        fast_fail: bool = False,
     ) -> Completion:
+        """fast_fail=True → 重试降为 2 次 + 45s 预算（交互路径用，D17）。
+
+        评测路径保持默认（12 次长退避等限流恢复）。
+        """
         raise NotImplementedError
 
 
@@ -104,12 +109,21 @@ class OpenAICompatBackend(BaseBackend):
         return self._clients[key]
 
     @staticmethod
-    def _create_with_retry(client: Any, kwargs: dict) -> Any:
+    def _create_with_retry(client: Any, kwargs: dict,
+                           max_attempts: int = 12,
+                           total_budget_s: float = 0.0) -> Any:
         """退避重试：HTTP 状态类（429/5xx）长退避等限流恢复；连接类（连不上/超时）
-        仅 2 次快速重试即抛出——交给上层降级链（InteractiveMemory）切供应商。"""
+        仅 2 次快速重试即抛出——交给上层降级链切供应商。
+
+        max_attempts / total_budget_s 由调用方按场景收窄（D17 修复）：
+        交互路径（MCP/UI）传 max_attempts=2——快速失败交给降级链
+        （原 12 次退避累计 ~10 分钟，MCP 30s 工具时限必超）；评测路径保留长退避。
+        total_budget_s>0 时超预算立即抛出。
+        """
         last_exc: Optional[Exception] = None
         conn_fails = 0
-        for attempt in range(12):
+        deadline = (time.monotonic() + total_budget_s) if total_budget_s > 0 else None
+        for attempt in range(max_attempts):
             _rate_limiter.wait_turn()
             try:
                 return client.chat.completions.create(**kwargs)
@@ -127,6 +141,8 @@ class OpenAICompatBackend(BaseBackend):
                     wait = 2.0 * conn_fails
                 else:
                     wait = min(90.0, (2 ** min(attempt, 5)) * 2.5)
+                if deadline is not None and time.monotonic() + wait > deadline:
+                    raise last_exc  # type: ignore[misc]
                 print(f"[llm] {name}, backoff {wait:.0f}s (attempt {attempt + 1})",
                       file=sys.stderr, flush=True)
                 time.sleep(wait)
@@ -140,8 +156,10 @@ class OpenAICompatBackend(BaseBackend):
         return body
 
     def complete(self, *, task, model_cfg, system="", user="", schema=None,
-                 extra=None, temperature=None, max_tokens=None) -> Completion:
+                 extra=None, temperature=None, max_tokens=None,
+                 fast_fail: bool = False) -> Completion:
         client = self._client(model_cfg)
+        retry_kw = dict(max_attempts=2, total_budget_s=45.0) if fast_fail else {}
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         if schema is not None:
             schema_json = json.dumps(_slim_schema(schema), ensure_ascii=False)
@@ -273,7 +291,8 @@ class MockBackend(BaseBackend):
     """离线规则后端：演示模式下撑起全部 task。"""
 
     def complete(self, *, task, model_cfg, system="", user="", schema=None,
-                 extra=None, temperature=None, max_tokens=None) -> Completion:
+                 extra=None, temperature=None, max_tokens=None,
+                 fast_fail: bool = False) -> Completion:
         extra = extra or {}
         data = None
         if task == "extract":
