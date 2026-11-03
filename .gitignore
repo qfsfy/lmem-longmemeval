@@ -31,3 +31,7 @@ scripts/mem0_agent_chat.py
 nul
 .zcode/
 skills-lock.json
+
+# 本地验证临时目录与旧版交付副本
+.test-*/
+deliverables/lmem-clean-*/

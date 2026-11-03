@@ -9,10 +9,9 @@ from ..config import ModelConfig
 from ..llm.client import BaseBackend
 from ..memory.schema import MemoryCard
 
-GEN_SYSTEM = """你是长期记忆助手的回答引擎。回答必须遵守三条原则：
-1. 只依据给出的记忆证据回答，并在答案中用 [cite:编号] 标注所引用的证据；
-2. 证据不足或互相矛盾时，宁可弃权：设 abstained=true，answer 写明无法确定的原因；
-3. 涉及时间的问题必须基于证据里的日期推算，不要凭空猜测。"""
+from systems.prompts import GEN_SYSTEM_V3, build_prompt, evidence_lines
+
+GEN_SYSTEM = GEN_SYSTEM_V3
 
 
 class AnswerObj(BaseModel):
@@ -23,11 +22,7 @@ class AnswerObj(BaseModel):
 
 
 def build_context(cards: list[MemoryCard]) -> str:
-    lines = []
-    for i, c in enumerate(cards, start=1):
-        valid = c.valid_from + ("~仍有效" if not c.valid_to else f"~{c.valid_to}（已失效）")
-        lines.append(f"[cite:{i}]（{c.session_id} {valid}）{c.content}")
-    return "\n".join(lines) if lines else "（无证据）"
+    return "\n".join(evidence_lines(cards)) if cards else "(none)"
 
 
 def generate_answer(
@@ -37,21 +32,28 @@ def generate_answer(
     cards: list[MemoryCard],
     as_of: Optional[str] = None,
     qtype: str = "",
+    *, evidence_budgeted: bool = False,
 ) -> AnswerObj:
+    if not evidence_budgeted:
+        from systems.evidence import budget_evidence
+        cards, _ = budget_evidence(cards, question)
     evidence_briefs = [c.brief(cite=i + 1) for i, c in enumerate(cards)]
-    context = build_context(cards)
-    user = (
-        f"问题日期：{as_of or '未知'}\n查询类型：{qtype or '未知'}\n"
-        f"问题：{question}\n\n记忆证据：\n{context}"
-    )
+    user = build_prompt(cards, question, as_of, qtype)
     comp = backend.complete(
         task="generate",
         model_cfg=model_cfg,
-        system=GEN_SYSTEM,
+        system=GEN_SYSTEM + (
+            "\nReturn the AnswerObj JSON schema. Keep the answer itself citation-free; "
+            "citations contains the supporting snippet numbers. confidence describes "
+            "support for the answer; set abstained=true when the information is absent."
+        ),
         user=user,
         schema=AnswerObj,
         extra={"evidence": evidence_briefs, "question": question, "abstain_hint": not cards},
     )
     if comp.data is None:
         return AnswerObj(answer="生成失败：模型输出无法解析。", confidence=0.0, abstained=True)
-    return comp.data
+    answer = comp.data
+    answer.citations = list(dict.fromkeys(
+        i for i in answer.citations if 1 <= i <= len(cards)))
+    return answer

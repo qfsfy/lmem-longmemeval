@@ -7,7 +7,7 @@ JSON API；界面用 pywebview 包成桌面窗口（推荐，装了 WebView2 即
 apiprofiles / autoconfig。
 
 启动：LMem桌面版.bat（或 .venv\\Scripts\\python -m lmem.desktop）
-可选依赖：pip install -r requirements-desktop.txt   # pywebview
+可选依赖：pip install "lmem[desktop]"   # pywebview
 """
 
 from __future__ import annotations
@@ -46,6 +46,14 @@ _CONTENT_TYPES = {
 }
 
 
+class HTTPError(Exception):
+    """携带 HTTP 状态码的业务错误（listen_turn 409/429/503 等）。"""
+
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 # ---------------------------------------------------------------- 共享状态
 class State:
     """单实例桌面会话：记忆系统 + 配置档。所有请求经一把锁串行。"""
@@ -53,20 +61,12 @@ class State:
     def __init__(self, store_path: str | None = None) -> None:
         self.lock = threading.RLock()
         self.memory = None
-        self.store_path = store_path or str(_ROOT / "runs" / "interactive.sqlite3")
-        try:  # 与桌面版一致：先读 .env，默认连接才能感知密钥
-            from lmem.cli import _load_env_file
-            _load_env_file()
-        except Exception:  # noqa: BLE001
-            pass
-        # 从其他 CWD 启动时，cli 的 .env（相对路径）读不到 → 回退仓库根
-        root_env = Path(__file__).resolve().parents[2] / ".env"
-        if root_env.exists():
-            for line in root_env.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, v = line.split("=", 1)
-                    os.environ.setdefault(k.strip(), v.strip())
+        # .env 统一走 load_env：CWD 相对与仓库根各读一次（setdefault，不覆盖已有）
+        from systems.config import load_env
+        load_env()
+        load_env(_ROOT / ".env")
+        from lmem.runtime import resolve_store_path
+        self.store_path = resolve_store_path(store_path)
         self.profiles, self.active_name, self.embed_tier = apiprofiles.load_profiles()
         if not self.profiles:
             p = apiprofiles.default_profile()
@@ -76,6 +76,18 @@ class State:
             self.active_name = self.profiles[0].name
         self.qa = 0
         self.ingest_sessions = 0
+        # 主动监听 v2：唯一 root resolver + 启动迁移 + spool 消费者；
+        # 入库经 State 锁委托给当前 memory 实例（依赖注入，listener 不依赖门面）
+        from lmem.listener import ListenerService, migration
+        from lmem.listener.paths import resolve_listen_root
+        listen_root = resolve_listen_root(store_path=self.store_path,
+                                          env=os.environ)
+        self.listen_root = listen_root
+        self.migration_result = migration.migrate_listen_config(listen_root)
+        self.listener = ListenerService(
+            listen_root, ingest_fn=self._ingest_listened_session,
+            memory_ready=lambda: self.memory is not None)
+        self._listen_cache = (0.0, None)   # (ts, attention+简报缓存)
 
     # ------------------------------------------------------------ 快照
     def active_profile(self) -> Profile:
@@ -107,7 +119,14 @@ class State:
                 llm, embed_running = st["llm"], st["embed"]
             except Exception:  # noqa: BLE001 - 与写入并发时的瞬时错误
                 pass
-        return {
+        notice = ""
+        if not running:
+            notice = "系统未启动：「连接」页选好连接与嵌入档位后，点右上「启动系统」。"
+        elif llm == "mock":
+            # P2-8（design §3.10 第 1 条）：配置状态，不是入库失败
+            notice = ("桌面连接为 Mock（ZCode 内的 MCP 工具另按 config.json 的 "
+                      "LMEM_LLM）。当前自动监听入库不会调用真实模型。")
+        out = {
             "running": running, "cards": cards, "active": active,
             "sessions": sessions, "by_kind": by_kind,
             "llm": llm, "embed": embed_running, "embed_tier": embed_tier,
@@ -124,16 +143,73 @@ class State:
                 "base_url": p.base_url, "model": p.model,
                 "note": p.note,
             } for p in apiprofiles.PRESETS],
-            "notice_overview": "" if running else
-                "系统未启动：「连接」页选好连接与嵌入档位后，点右上「启动系统」。",
+            "notice_overview": notice,
             "embed_server": (None if embed_tier not in embedlaunch.TIERS
                              else embedlaunch.healthy(embed_tier)),
+        }
+        # 监听简报（service 自带锁，State 锁外取——避免 锁序倒置）。
+        # attention 计算含 Agent 配置探测：缓存 10s，监听页轮询会主动刷新。
+        try:
+            cached_at, cached = self._listen_cache
+            if cached is None or (time.time() - cached_at) > 10.0:
+                self.listen_overview()
+                cached_at, cached = self._listen_cache
+            out["listen"] = cached["brief"]
+        except Exception:  # noqa: BLE001 - 简报失败不影响总览
+            pass
+        # P3（design §4.2 评审第 13 条）：latest_batch 不走 10s 缓存——每次
+        # snapshot 直接读 state.history[-1]（不探测 Agent 配置），新批次 toast
+        # 最坏延迟 ≈ listener poll 3s + /api/state 6s ≤ 9s；读取失败返回 null。
+        try:
+            out["listen"] = dict(out.get("listen") or {})
+            out["listen"]["latest_batch"] = self._latest_batch_fresh()
+        except Exception:  # noqa: BLE001
+            pass
+        return out
+
+    def _latest_batch_fresh(self):
+        """绕过简报缓存直读 state.history[-1] → latest_batch（或 None）。"""
+        from lmem.listener import fileops
+        state = fileops.load_state(self.listen_root / "state.json")
+        hist = state.get("history") if isinstance(state.get("history"), list) else []
+        hist = [h for h in hist if isinstance(h, dict)]
+        return self._batch_summary(hist[-1]) if hist else None
+
+    @staticmethod
+    def _batch_summary(h: dict) -> dict:
+        """history 条目 → latest_batch 视图（listen_overview 与 snapshot 共用，
+        避免口径漂移；summary 按 atoms_added + rule_cards_added 口径，notes 只作附注）。"""
+        batch_id = str(h.get("batch_id") or "")
+        if not batch_id:
+            return None
+        atoms_added = int(h.get("atoms_added") or 0)
+        rule = int(h.get("rule_cards_added") or 0)
+        notes = int(h.get("note_cards_added") or 0)
+        seq = batch_id.rsplit("-c", 1)
+        summary = (f"入库完成 │ {seq[1] if len(seq) == 2 else batch_id[-8:]} │ "
+                   f"{h.get('rounds', 0)} 轮 │ atoms +{atoms_added} │ "
+                   f"规则卡 +{rule} │ 库存 {h.get('cards_after', 0)} 卡")
+        if notes:
+            summary += f" │ 笔记 +{notes}"
+        return {
+            "batch_id": batch_id, "ts": h.get("ts", ""),
+            "rounds": int(h.get("rounds") or 0), "final": bool(h.get("final")),
+            "atoms_added": atoms_added,
+            "atoms_extracted": int(h.get("atoms_extracted")
+                                   or h.get("atoms") or 0),
+            "rule_cards_added": rule, "note_cards_added": notes,
+            "cards_after": int(h.get("cards_after") or 0),
+            "llm": str(h.get("llm") or ""), "degraded_to": str(h.get("degraded_to") or ""),
+            "extract_status": str(h.get("extract_status") or ""),
+            "level": str(h.get("notice_level") or "none"),
+            "summary": summary,
         }
 
     # ------------------------------------------------------------ 动作
     def start(self) -> dict:
         with self.lock:
-            from systems.interactive import EmbedChoice, InteractiveMemory
+            from systems.interactive import EmbedChoice
+            from lmem.runtime import create_memory
             # qwen4b/qwen8b 需要本地 GPU 嵌入服务：不在线则自动拉起
             if self.embed_tier in embedlaunch.TIERS:
                 ok, msg = embedlaunch.ensure(self.embed_tier)
@@ -141,18 +217,35 @@ class State:
                     raise RuntimeError(msg)
             profile = self.active_profile()
             old = self.memory
-            mem = InteractiveMemory(
+            mem = create_memory(
                 llm=profile.to_llm_choice(),
                 embed=EmbedChoice(tier=self.embed_tier),
                 store_path=self.store_path)
             self.memory = mem
             if old is not None:   # 重启：释放旧库连接
                 try:
-                    old.store.conn.close()
+                    old.close()
                 except Exception:  # noqa: BLE001
                     pass
             st = mem.stats()
             return {"llm": st["llm"], "embed": st["embed"], "cards": st["cards"]}
+
+    def close(self) -> None:
+        # Stop intake before detaching the kernel. The state lock waits for an
+        # already-running listener operation before the old kernel is released.
+        self.listener.stop_background()
+        with self.lock:
+            memory, self.memory = self.memory, None
+        if memory is not None:
+            memory.close()
+
+    def purge_session(self, session_id: str, *, execute: bool = False) -> dict:
+        if not isinstance(execute, bool):
+            raise ValueError("execute must be a boolean")
+        with self.lock:
+            if self.memory is None:
+                raise RuntimeError("Memory system is not started")
+            return self.memory.purge_session(session_id, preview=not execute)
 
     def ask(self, question: str, as_of: str = "") -> dict:
         with self.lock:
@@ -163,11 +256,14 @@ class State:
             out["cards"] = self.memory.stats()["cards"]
             return out
 
-    def ingest(self, text: str) -> dict:
+    def ingest(self, text: str, conversation_id: str = "") -> dict:
         with self.lock:
             if self.memory is None:
                 raise RuntimeError("系统未启动：请先到「总览」点「启动系统」，再导入记忆")
-            out = self.memory.ingest_text(text)
+            if not isinstance(conversation_id, str):
+                raise HTTPError(400, "conversation_id 必须是字符串")
+            out = (self.memory.ingest_text(text, conversation_id=conversation_id)
+                   if conversation_id else self.memory.ingest_text(text))
             self.ingest_sessions += out.get("sessions", 0)
             return out
 
@@ -179,39 +275,73 @@ class State:
             return self.ingest(DEMO_TEXT)
 
     def records(self, query: str = "", kind: str = "") -> dict:
-        """P1-3：支持按类型筛选（profile/atom/fact/note）。"""
+        """管理视图（design §8.3）：显式 include_invalid=True（MANAGE 池，
+        可见失效/遗忘卡）；状态统一来自 card_status，禁止 bool(valid_to) 推断。"""
         with self.lock:
             mem = self.memory
             if mem is None:
                 return {"rows": [], "total": 0}
             total = mem.store.counts()["cards"]
             if query:
-                hits = mem.search(query, 50)
-                # 补上失效标记（search 不返回 valid_to）
-                rows = []
-                for r in hits:
-                    card = mem.store.get(r["id"])
-                    r["expired"] = bool(card and card.valid_to)
-                    rows.append(r)
+                hits = mem.search(query, 50, include_invalid=True)
+                rows = [{"id": r["id"], "kind": r["kind"], "date": r["date"],
+                         "session_id": r.get("session_id", ""),
+                         "content": r["content"], "expired": bool(r.get("valid_to")),
+                         "status": r.get("status", "active"),
+                         "access_count": r.get("access_count", 0)}
+                        for r in hits]
             else:
                 rows = [{"id": c.id, "kind": c.kind, "date": c.valid_from,
-                         "content": c.content, "expired": bool(c.valid_to)}
+                         "session_id": c.session_id,
+                         "content": c.content, "expired": bool(c.valid_to),
+                         "status": c.card_status,
+                         "access_count": c.access_count}
                         for c in mem.store.all_cards()[-50:]][::-1]
             if kind:
                 rows = [r for r in rows if r["kind"] == kind]
             return {"rows": rows, "total": total}
 
     def delete_card(self, card_id: str) -> dict:
-        """P1-3：删除单卡。"""
+        """删除派生卡及证据链接；原始会话保留，可另行预览会话清除。"""
         with self.lock:
-            return {"ok": self.memory.delete_card(card_id)}
+            return {"ok": self.memory.delete_card(card_id), "source_retained": True}
 
     def set_validity(self, card_id: str, active: bool) -> dict:
-        """P1-3：手动失效/恢复单卡（双时间轴入口）。"""
+        """P1-3：手动失效/恢复单卡（双时间轴入口）。
+
+        active=True 遇 forgotten/superseded 返回 False（分别走恢复遗忘/保留历史）。
+        """
         with self.lock:
             return {"ok": self.memory.set_card_validity(card_id, active)}
 
+    # ------------------------------------------------------------ 遗忘（REQ-4）
+    def forget_preview(self, request: str, request_type: str = "factual") -> dict:
+        """桌面永远先预览（design §8.1）：候选 status/forgotten_at + evidence_span。"""
+        with self.lock:
+            if self.memory is None:
+                raise RuntimeError("系统未启动：请先到「总览」点「启动系统」")
+            return self.memory.forget(request, request_type, dry_run=True)
+
+    def forget_confirm(self, token: str, approved_ids: list | None = None,
+                       approval: str = "") -> dict:
+        with self.lock:
+            return self.memory.forget_confirm(token, approved_ids, approval or None)
+
+    def forget_restore(self, request_id: str = "", card_id: str = "") -> dict:
+        """恢复遗忘：request_id XOR card_id。"""
+        with self.lock:
+            return self.memory.restore_forget(request_id=request_id or None,
+                                              card_id=card_id or None)
+
+    def forget_audit(self) -> dict:
+        """审计视图：#hash8 · 类型 · 状态 · N（不含请求原文，design §8.2）。"""
+        with self.lock:
+            if self.memory is None:
+                return {"rows": []}
+            return {"rows": self.memory.forget_audit(50)}
+
     def reset(self) -> dict:
+        """全清（design §2.4/§8.4）：卡片、会话、原子元数据与遗忘审计/墓碑全部清理。"""
         with self.lock:
             if self.memory is not None:
                 self.memory.reset()
@@ -219,14 +349,292 @@ class State:
                 # 未启动也允许清库：直接对持久化文件操作（导入才必须启动）
                 from lmem.memory.store import MemoryStore
                 store = MemoryStore(self.store_path)
-                for t in ("cards", "sessions", "meta", "atom_meta"):
-                    try:
-                        store.conn.execute(f"DELETE FROM {t}")
-                    except Exception:  # noqa: BLE001
-                        pass
-                store.conn.commit()
-                store.conn.close()
+                store.reset()
+                store.close()
             return {"ok": True}
+
+    # ------------------------------------------------------------ 主动监听
+    def _ingest_listened_session(self, session) -> dict:
+        """ListenerService 的入库委托：未启动系统时抛错（轮次保留待重试）。"""
+        with self.lock:
+            if self.memory is None:
+                raise RuntimeError("记忆系统未启动：开启监听前请先「启动系统」")
+            return self.memory.ingest_session(session)
+
+    # ------------------------------------------------ 监听总览与 attention
+    def listen_overview(self) -> dict:
+        """GET /api/listen 数据源：runtime + agents[]（每次重新探测）+ attention。
+
+        agents[] 覆盖 7 个内建 Agent + custom；diagnostics 区分 hook / mcp 通道。
+        """
+        import time as _time
+        from lmem.listener import hooks_install
+        root = self.listen_root
+        out = self.listener.status()
+        cfg = out["config"]
+        per_agent = out.get("per_agent", {})
+        source_meta = out.get("source_meta", {})
+        # P3（design §3.10/§4.2）：入库后端与最新批次（权威源 state.history，
+        # status() 已按 batch_id 去重倒序——history[0] 即最新）
+        try:
+            out["ingest_backend"] = (self.memory.stats()["llm"]
+                                     if self.memory is not None else "—")
+        except Exception:  # noqa: BLE001
+            out["ingest_backend"] = "—"
+        hist = out.get("history") or []
+        out["latest_batch"] = self._batch_summary(hist[0]) if hist else None
+
+        agents = []
+        for a in autoconfig.AGENT_ORDER + ["custom"]:
+            is_hook = a in hooks_install.HOOK_KINDS
+            entry = {
+                "agent": a,
+                "name": autoconfig.AGENT_NAMES.get(a, "自定义 MCP / REST"),
+                "cn": (hooks_install.HOOK_CN.get(a) if is_hook
+                       else autoconfig.AGENT_CN.get(a, "自定义 MCP / REST")),
+                "enabled": bool(cfg["sources"].get(a, False)),
+                "supported": is_hook,
+                "note": "",
+            }
+            agg = per_agent.get(a) or {}
+            entry.update({
+                "buffered_rounds": int(agg.get("buffered_rounds") or 0),
+                "error_sessions": int(agg.get("error_sessions") or 0),
+                "last_error": str(agg.get("last_error") or ""),
+                "last_error_at": float(agg.get("last_error_at") or 0.0),
+                "last_event": str(agg.get("last_event") or ""),
+                "last_channel": str(agg.get("last_channel") or ""),
+            })
+            if is_hook:
+                st = hooks_install.status(a, root)
+                entry.update({k: st.get(k) for k in
+                              ("present", "complete", "installed", "path_status",
+                               "needs_reinstall", "update_available", "events")})
+                entry["config_path"] = st.get("config_path", "")
+                entry["diagnostics"] = st.get("diagnostics", [])
+                m = source_meta.get(a) or {}
+                entry["hook_installed_at"] = m.get("hook_installed_at")
+            else:
+                entry.update({"present": False, "complete": False,
+                              "installed": False, "path_status": "",
+                              "needs_reinstall": False, "update_available": False,
+                              "events": {}, "config_path": "",
+                              "hook_installed_at": None, "diagnostics": []})
+            if a != "custom":
+                mcp = autoconfig.mcp_listen_status(a, root)
+                entry.update({
+                    "mcp_present": mcp["mcp_present"],
+                    "mcp_root_status": mcp["mcp_root_status"],
+                    "mcp_needs_reconnect": mcp["mcp_needs_reconnect"],
+                })
+                entry["diagnostics"] = entry["diagnostics"] + mcp["diagnostics"]
+                if not entry["config_path"]:
+                    entry["config_path"] = mcp.get("config_path", "")
+            else:
+                entry.update({"mcp_present": True, "mcp_root_status": "ok",
+                              "mcp_needs_reconnect": False})
+            agents.append(entry)
+        out["agents"] = agents
+        out["listen_root"] = str(root)
+        out["migration_notices"] = getattr(self.migration_result, "notices", [])
+        out["attention"] = self._listen_attention(out)
+        self._listen_cache = (_time.time(), {
+            "attention": out["attention"],
+            "brief": self._listen_brief(out)})
+        return out
+
+    @staticmethod
+    def _listen_brief(out: dict) -> dict:
+        cfg = out["config"]
+        selected = [s for s, v in (cfg.get("sources") or {}).items() if v]
+        buffered = int(out.get("total_buffered") or 0)
+        actionable = int(out.get("actionable_buffered")
+                         or out.get("runtime", {}).get("actionable_buffered") or 0)
+        return {"enabled": bool(cfg["enabled"]),
+                "selected_sources": selected,
+                "buffered": buffered,
+                "actionable": actionable,
+                "ingest_backend": out.get("ingest_backend", "—"),
+                "latest_batch": out.get("latest_batch"),
+                "attention": out.get("attention", [])}
+
+    # attention 排序（design §4.1）：后端统一排序，前端不猜
+    _ATTENTION_ORDER = {"ingest_error": 0, "state_write_error": 1,
+                        "consumer_stalled": 2, "memory_not_ready": 3,
+                        "hook_reinstall": 4, "mcp_reconnect": 5,
+                        "migration_required": 6, "config_unsupported": 7,
+                        "mock_backend": 8}
+
+    def _listen_attention(self, out: dict) -> list[dict]:
+        """八类提醒（§3.10/§4.1）：普通回填、已暂停旧错误、瞬时锁竞争不报警。
+        mock_backend 是配置状态提醒（不设 last_error、不触发冷却）。"""
+        attention: list[dict] = []
+        cfg = out["config"]
+        rt = out.get("runtime", {})
+        agents = out.get("agents", [])
+
+        def allowed(a: str) -> bool:
+            return bool(cfg["enabled"] and cfg["sources"].get(a))
+
+        actionable = int(rt.get("actionable_buffered") or 0)
+        # 1 memory_not_ready
+        if (cfg["enabled"] and any(cfg["sources"].values())
+                and actionable > 0 and not rt.get("memory_ready", True)):
+            attention.append({"kind": "memory_not_ready",
+                              "message": "记忆系统未启动：已开启来源的缓冲轮次无法入库，"
+                                         "请到「总览」点「启动系统」。"})
+        # 2 ingest_error（仅当前允许记录的来源）
+        for a in agents:
+            if allowed(a["agent"]) and a.get("error_sessions"):
+                attention.append({"kind": "ingest_error", "agent": a["agent"],
+                                  "message": f"最近入库失败：{a.get('last_error') or '未知错误'}"
+                                  f"（{a.get('error_sessions')} 个会话待重试）"})
+        # 3 hook_reinstall
+        for a in agents:
+            if allowed(a["agent"]) and a.get("supported") and a.get("needs_reinstall"):
+                d = (a.get("diagnostics") or [{}])[0]
+                attention.append({"kind": "hook_reinstall", "agent": a["agent"],
+                                  "message": f"监听 hook 需要重装（{a.get('path_status')}"
+                                  f"{' · ' + str(d.get('kind', '')) if d.get('kind') else ''}）。"
+                                  "重装并完全重启 Agent 后生效。"})
+        # 4 mcp_reconnect
+        for a in agents:
+            if allowed(a["agent"]) and a.get("mcp_needs_reconnect"):
+                d = next((x for x in (a.get("diagnostics") or [])
+                          if x.get("channel") == "mcp"), {})
+                msg = f"{a['name']} 的 MCP 需要重新接入"
+                if d.get("kind") == "root_mismatch":
+                    msg += (f"（旧 root：{d.get('actual_root')} → "
+                            f"新 root：{d.get('expected_root')}）")
+                elif d.get("kind") == "agent_mismatch":
+                    msg += "（LMEM_AGENT 与该 Agent 不一致）"
+                else:
+                    msg += "（条目结构异常）"
+                attention.append({"kind": "mcp_reconnect", "agent": a["agent"],
+                                  "message": msg})
+        # 5 consumer_stalled（心跳新鲜的入库尝试期间不评估时间阈值）
+        if actionable > 0:
+            prog = rt.get("ingest_in_progress")
+            stalled = False
+            if isinstance(prog, dict):
+                hb = float(prog.get("heartbeat_at") or 0)
+                if hb and (time.time() - hb) > 30:
+                    stalled = True            # 心跳超过 30 秒
+            else:
+                if not rt.get("consumer_alive") and not rt.get("contended"):
+                    stalled = True            # 无消费者且非锁竞争
+                else:
+                    last_ok = float(rt.get("last_successful_poll_at") or 0)
+                    if not last_ok or (time.time() - last_ok) >= float(
+                            rt.get("stall_after_s") or 45):
+                        stalled = True        # 本地/共享活性均超阈值
+            if stalled:
+                attention.append({"kind": "consumer_stalled",
+                                  "message": "监听消费者疑似停滞：缓冲轮次较久未入库。"
+                                             "可重启桌面版或运行 lmem listen 接管。"})
+        # 6 state_write_error
+        if rt.get("last_error"):
+            attention.append({"kind": "state_write_error",
+                              "message": f"状态写入异常：{rt['last_error']}"})
+        # 7 schema
+        schema = rt.get("schema_status")
+        if schema == "v1":
+            attention.append({"kind": "migration_required",
+                              "message": "监听配置为旧版本，正在按默认（全部关闭）运行；"
+                                         "本次启动已完成迁移，请到监听页确认来源。"})
+        elif schema == "unsupported":
+            attention.append({"kind": "config_unsupported",
+                              "message": "监听配置为未知新版本：捕获保持关闭，请升级 LMem。"})
+        # 8 mock_backend（design §3.10 第 2 条）：配置状态，常驻提醒
+        if (cfg["enabled"] and any(cfg["sources"].values())
+                and str(out.get("ingest_backend") or "") == "mock"):
+            attention.append({"kind": "mock_backend",
+                              "message": "桌面连接为 Mock（ZCode 内的 MCP 工具另按 "
+                                         "config.json 的 LMEM_LLM）。当前自动监听入库"
+                                         "不会调用真实模型。"})
+        # 去重 + 统一排序（§4.1：ingest_error → state_write_error → … → mock_backend）
+        seen, uniq = set(), []
+        for item in attention:
+            k = (item["kind"], item.get("agent"))
+            if k not in seen:
+                seen.add(k)
+                uniq.append(item)
+        uniq.sort(key=lambda x: self._ATTENTION_ORDER.get(x["kind"], 99))
+        return uniq
+
+    # ------------------------------------------------ 监听控制 API
+    def listen_config(self, body: dict) -> dict:
+        cfg = self.listener.set_config(enabled=body.get("enabled"),
+                                       rounds=body.get("rounds"))
+        if cfg["enabled"]:
+            self.listener.start_background()
+        return cfg
+
+    def listen_source(self, body: dict) -> dict:
+        agent = (body.get("agent") or "").strip()
+        if "enabled" not in body:
+            raise RuntimeError("需要 agent 与 enabled 字段")
+        from lmem.listener.config import BUILTIN_SOURCES
+        if agent not in BUILTIN_SOURCES:
+            raise RuntimeError(f"未知来源: {agent}")
+        cfg = self.listener.set_source(agent, bool(body.get("enabled")))
+        if cfg["enabled"] and any(cfg["sources"].values()):
+            self.listener.start_background()
+        return cfg
+
+    def listen_install(self, agent: str) -> dict:
+        from lmem.listener import hooks_install
+        out = hooks_install.install(agent, self.listen_root)
+        if out.get("installed"):
+            # 安装不改变任何开关；健康检查通过才登记安装时间
+            try:
+                self.listener.mark_hook_installed(agent, time.time())
+            except RuntimeError as e:   # 元数据同步失败：安装本身仍成功
+                out["metadata_synced"] = False
+                out["metadata_error"] = str(e)[:120]
+            out["note"] = ("监听 hook 已写入（两个事件齐全、路径健康）。"
+                           "请完全退出并重新打开该 Agent 后生效；"
+                           "安装不会自动打开监听开关。")
+        return out
+
+    def listen_uninstall(self, agent: str) -> dict:
+        from lmem.listener import hooks_install
+        out = hooks_install.uninstall(agent)
+        if out.get("removed") or out.get("absent"):
+            try:
+                self.listener.clear_hook_installed(agent)
+            except RuntimeError as e:
+                out["metadata_synced"] = False
+                out["metadata_error"] = str(e)[:120]
+        return out
+
+    def listen_turn(self, body: dict) -> dict:
+        """REST 直报通道 v2：适配层无条件 agent=custom / channel=rest；
+        请求里的 agent 字段一律丢弃（不进策略判断/spool/日志/UI）。"""
+        from lmem.listener import spool
+        role = (body.get("role") or "").strip().lower()
+        content = body.get("content") or ""
+        if role not in ("user", "assistant") or not content.strip():
+            raise HTTPError(400, "需要 role(user|assistant) 与非空 content")
+        result = spool.append_event_result(self.listener.root, {
+            "ts": spool.now_ts(),
+            "agent": "custom",
+            "channel": "rest",
+            "session_id": (body.get("session_id") or "rest").strip()[:64],
+            "event": "turn", "role": role,
+            "content": content,
+        }, wait_budget_s=spool.CHANNEL_BUDGET_S)
+        if result.accepted:
+            return {"ok": True, "accepted": True, "source": "custom"}
+        reason = result.reason
+        if reason in ("disabled", "source_disabled"):
+            return {"ok": True, "accepted": False, "source": "custom",
+                    "reason": reason}
+        if reason == "config_unsupported":
+            raise HTTPError(409, "监听配置为未知新版本：请先从桌面版或 CLI 完成迁移/升级")
+        if reason in ("session_capacity", "inbox_capacity"):
+            raise HTTPError(429, "事件被容量护栏丢弃（收件箱/单会话超限）")
+        raise HTTPError(503, f"暂存失败（{reason}），请稍后重试")
 
     # ------------------------------------------------------------ 配置档
     def save_profile(self, original: str | None, data: dict) -> dict:
@@ -315,23 +723,31 @@ class State:
                 "message": "端点不提供模型查询，请直接输入模型名"}
 
     def api_status(self) -> dict:
-        """API 可用性报告（限流/余额/密钥/网络分类 + 嵌入 + 降级链）。"""
-        import os
+        """API 可用性报告（限流/余额/密钥/网络分类 + 嵌入 + 降级链）。
+
+        端点/模型解析复用 interactive.resolve_openai_endpoint，
+        保证探测端点 == 实际调用端点（不再自造不完整副本）。
+        """
         with self.lock:
+            import os
             from systems.config import load_env
             from systems.health import health_report
+            from systems.interactive import resolve_openai_endpoint
             load_env()
             profile = self.active_profile()
             c = profile.to_llm_choice()
-            key = c.api_key
-            if not key:
-                for env in (("ZAI_CODING_KEY", "DEEPSEEK_API_KEY")
-                            if c.protocol == "openai"
-                            else ("ANTHROPIC_API_KEY",)):
-                    if os.environ.get(env):
-                        key = f"ENV:{env}"
-                        break
-            r = health_report(c.protocol, c.base_url, key, c.model)
+            if c.protocol == "anthropic":
+                base = c.base_url or "https://api.anthropic.com"
+                model = c.model or "claude-sonnet-4-20250514"
+                key = c.api_key or next(
+                    (f"ENV:{e}" for e in ("ANTHROPIC_API_KEY",)
+                     if os.environ.get(e)), None)
+            else:
+                base, model, key = resolve_openai_endpoint(c)
+                key = key or next(
+                    (f"ENV:{e}" for e in ("ZAI_CODING_KEY", "DEEPSEEK_API_KEY")
+                     if os.environ.get(e)), None)
+            r = health_report(c.protocol, base, key, model)
             mem = self.memory.stats() if self.memory else {}
             r["degraded_to"] = mem.get("degraded_to", "")
             r["llm_status"] = mem.get("llm_status", "")
@@ -343,8 +759,9 @@ class State:
             profile = self.active_profile()
             saved = os.environ.get("EMBED_BACKEND")
             try:
-                from systems.interactive import EmbedChoice, InteractiveMemory
-                mem = InteractiveMemory(llm=profile.to_llm_choice(),
+                from systems.interactive import EmbedChoice
+                from lmem.runtime import create_memory
+                mem = create_memory(llm=profile.to_llm_choice(),
                                         embed=EmbedChoice(tier="none"),
                                         store_path=":memory:")
                 comp = mem.backend.complete(
@@ -453,6 +870,8 @@ def make_handler() -> type:
                     sts = autoconfig.detect_all()
                     self._json({"agents": sts,
                                 "configured": sum(1 for s in sts if s["configured"])})
+                elif u.path == "/api/listen":
+                    self._json(STATE.listen_overview())
                 elif u.path == "/" or not u.path.startswith("/api/"):
                     rel = "index.html" if u.path in ("", "/") else u.path
                     if rel.startswith("/assets/"):
@@ -479,10 +898,12 @@ def make_handler() -> type:
                         raise RuntimeError("问题不能为空")
                     self._json(STATE.ask(q, body.get("as_of") or ""))
                 elif u.path == "/api/ingest":
-                    text = (body.get("text") or "").strip()
-                    if not text:
+                    text = body.get("text") or ""
+                    if not isinstance(text, str) or not text.strip():
                         raise RuntimeError("导入内容不能为空")
-                    self._json(STATE.ingest(text))
+                    conversation_id = body.get("conversation_id") or ""
+                    self._json(STATE.ingest(text, conversation_id=conversation_id)
+                               if conversation_id else STATE.ingest(text))
                 elif u.path == "/api/demo":
                     out = STATE.demo()
                     self._json(out)
@@ -501,9 +922,30 @@ def make_handler() -> type:
                     self._json(STATE.test_connection())
                 elif u.path == "/api/records/delete":
                     self._json(STATE.delete_card(body.get("id") or ""))
+                elif u.path == "/api/session/purge":
+                    self._json(STATE.purge_session(body.get("session_id") or "",
+                                                  execute=body.get("execute", False)))
                 elif u.path == "/api/records/validity":
                     self._json(STATE.set_validity(body.get("id") or "",
                                                   bool(body.get("active"))))
+                elif u.path == "/api/forget/preview":
+                    req = (body.get("request") or "").strip()
+                    if not req:
+                        raise RuntimeError("遗忘请求不能为空")
+                    self._json(STATE.forget_preview(
+                        req, body.get("request_type") or "factual"))
+                elif u.path == "/api/forget/confirm":
+                    token = (body.get("token") or "").strip()
+                    if not token:
+                        raise RuntimeError("缺少确认 token")
+                    self._json(STATE.forget_confirm(
+                        token, body.get("approved_ids"),
+                        body.get("approval_hash") or ""))
+                elif u.path == "/api/forget/restore":
+                    self._json(STATE.forget_restore(
+                        body.get("request_id") or "", body.get("card_id") or ""))
+                elif u.path == "/api/forget/audit":
+                    self._json(STATE.forget_audit())
                 elif u.path == "/api/profiles/check":
                     self._json(STATE.check_draft(body.get("draft") or {}))
                 elif u.path == "/api/profiles/models":
@@ -530,8 +972,26 @@ def make_handler() -> type:
                     self._json({"text": autoconfig.selfcheck_text(
                         llm=st.get("llm", "mock"),
                         embed=st.get("embed_tier", "none"))})
+                elif u.path == "/api/listen/config":
+                    self._json(STATE.listen_config(body))
+                elif u.path == "/api/listen/source":
+                    self._json(STATE.listen_source(body))
+                elif u.path == "/api/listen/install":
+                    agent = body.get("agent") or ""
+                    if agent not in ("zcode", "claude-code"):
+                        raise HTTPError(400, "hook 仅支持 zcode / claude-code")
+                    self._json(STATE.listen_install(agent))
+                elif u.path == "/api/listen/uninstall":
+                    agent = body.get("agent") or ""
+                    if agent not in ("zcode", "claude-code"):
+                        raise HTTPError(400, "hook 仅支持 zcode / claude-code")
+                    self._json(STATE.listen_uninstall(agent))
+                elif u.path == "/api/listen/turn":
+                    self._json(STATE.listen_turn(body))
                 else:
                     self._error("not found", 404)
+            except HTTPError as e:
+                self._error(str(e), e.code)
             except Exception as e:  # noqa: BLE001
                 self._error(e, 400)
 
@@ -560,29 +1020,35 @@ def main() -> None:
     _bound_port[0] = server.server_address[1]
     url = f"http://127.0.0.1:{_bound_port[0]}/"
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(f"[LMem] 桌面版服务已启动：{url}", flush=True)
-
-    try:  # 首选：pywebview 桌面窗口（需要 requirements-desktop.txt）
-        import webview  # noqa: PLC0415
-        webview.create_window("LMem · 长交互式AI记忆系统", url,
-                              width=1280, height=860, min_size=(1080, 760),
-                              background_color="#F4F4F2")
-        webview.start()
-        server.shutdown()
-        return
-    except ImportError:
-        pass
-    except Exception as e:  # noqa: BLE001 - webview 初始化失败也回退浏览器
-        print(f"[LMem] 桌面窗口不可用（{e}），回退浏览器")
-
-    webbrowser.open(url)
-    print(f"[LMem] 已在浏览器打开 {url}。安装 pywebview 可获得桌面窗口："
-          "pip install -r requirements-desktop.txt。关闭本窗口即退出。")
     try:
-        while True:
-            time.sleep(3600)
-    except KeyboardInterrupt:
+        # 主动监听消费线程：随桌面服务常驻（未开启时 poll 直接返回，零开销）
+        STATE.listener.start_background()
+        print(f"[LMem] 桌面版服务已启动：{url}", flush=True)
+
+        try:  # 首选：pywebview 桌面窗口（可选 desktop 依赖）
+            import webview  # noqa: PLC0415
+            webview.create_window("LMem · 长交互式AI记忆系统", url,
+                                  width=1280, height=860, min_size=(1080, 760),
+                                  background_color="#F4F4F2")
+            webview.start()
+            return
+        except ImportError:
+            pass
+        except Exception as e:  # noqa: BLE001 - webview 初始化失败也回退浏览器
+            print(f"[LMem] 桌面窗口不可用（{e}），回退浏览器")
+
+        webbrowser.open(url)
+        print(f"[LMem] 已在浏览器打开 {url}。安装 pywebview 可获得桌面窗口："
+              'pip install "lmem[desktop]"。关闭本窗口即退出。')
+        try:
+            while True:
+                time.sleep(3600)
+        except KeyboardInterrupt:
+            pass
+    finally:
         server.shutdown()
+        server.server_close()
+        STATE.close()
 
 
 if __name__ == "__main__":

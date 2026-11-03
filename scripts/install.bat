@@ -1,93 +1,107 @@
 @echo off
-REM LMem one-click installer (Windows)
-REM Usage: scripts\install.bat [--with-web] [--with-agent] [--with-desktop] [--data] [--no-gpu-embed]
-REM   --with-web     Web GUI + REST API dependencies
-REM   --with-agent   MCP (agent integration) dependencies
-REM   --with-desktop pywebview desktop window (Endfield UI)
-REM   --data         Download LongMemEval Oracle dataset (15MB)
-REM   --no-gpu-embed Skip GPU embed stack (llama.cpp + Qwen3-Embedding-4B, ~4.9GB;
-REM                  downloaded by default -- whether to use it is a runtime
-REM                  --embed choice, so the cost is yours to decide)
-setlocal EnableDelayedExpansion
-set PYTHONIOENCODING=utf-8
+setlocal DisableDelayedExpansion
+set "PYTHONIOENCODING=utf-8"
 chcp 65001 >nul
-cd /d %~dp0..
-
-set EXTRA=
-set DOWNLOAD_DATA=
-set GPU_EMBED=1
-:loop
-if "%1"=="" goto run
-if /I "%1"=="--with-web" set EXTRA=%EXTRA% -r requirements-web.txt
-if /I "%1"=="--with-agent" set EXTRA=%EXTRA% -r requirements-agent.txt
-if /I "%1"=="--with-desktop" set EXTRA=%EXTRA% -r requirements-desktop.txt
-if /I "%1"=="--data" set DOWNLOAD_DATA=1
-if /I "%1"=="--no-gpu-embed" set GPU_EMBED=0
+cd /d "%~dp0.."
+set "EXTRAS="
+set "DOWNLOAD_DATA="
+set "GPU_EMBED="
+:parse
+if "%~1"=="" goto install
+if /I "%~1"=="--help" goto help
+if /I "%~1"=="--with-web" (
+  set "EXTRAS=%EXTRAS%ui,api,"
+  goto next
+)
+if /I "%~1"=="--with-agent" (
+  set "EXTRAS=%EXTRAS%mcp,"
+  goto next
+)
+if /I "%~1"=="--with-desktop" (
+  set "EXTRAS=%EXTRAS%desktop,"
+  goto next
+)
+if /I "%~1"=="--with-embeddings" (
+  set "EXTRAS=%EXTRAS%embeddings,"
+  goto next
+)
+if /I "%~1"=="--dev" (
+  set "EXTRAS=%EXTRAS%dev,"
+  goto next
+)
+if /I "%~1"=="--data" (
+  set "DOWNLOAD_DATA=1"
+  goto next
+)
+if /I "%~1"=="--with-gpu-embed" (
+  set "GPU_EMBED=1"
+  goto next
+)
+if /I "%~1"=="--no-gpu-embed" (
+  set "GPU_EMBED="
+  goto next
+)
+echo [FAIL] Unknown option: %~1
+exit /b 2
+:next
 shift
-goto loop
-:run
+goto parse
 
-if not exist .venv (
-  echo [1/5] Creating virtualenv .venv ...
-  python -m venv .venv || goto :err
-) else (
-  echo [1/5] .venv exists, skip creating
+:install
+if not exist ".venv\Scripts\python.exe" (
+  echo [1/3] Creating .venv ...
+  python -m venv .venv || goto error
 )
+".venv\Scripts\python.exe" -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 'Python 3.10 or later is required')" || goto error
+set "INSTALL_TARGET=."
+if defined EXTRAS set "INSTALL_TARGET=.[%EXTRAS:~0,-1%]"
+echo [2/3] Installing %INSTALL_TARGET% from pyproject.toml ...
+".venv\Scripts\python.exe" -m pip install -e "%INSTALL_TARGET%" || goto error
 
-echo [2/5] Installing dependencies (Aliyun mirror, fallback to official) ...
-.venv\Scripts\python.exe -m pip install -q --upgrade pip || goto :err
-.venv\Scripts\python.exe -m pip install -q -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple/ || .venv\Scripts\python.exe -m pip install -q -r requirements.txt || goto :err
-if not "%EXTRA%"=="" .venv\Scripts\python.exe -m pip install -q %EXTRA% -i https://mirrors.aliyun.com/pypi/simple/
+if defined GPU_EMBED call :gpu
+if errorlevel 1 goto error
+if defined DOWNLOAD_DATA call :data
+if errorlevel 1 goto error
+echo [3/3] Installation complete.
+echo Offline demo: run.bat --llm mock --embed none demo
+echo CLI default qwen4b requires the GPU embedding service.
+echo CPU embeddings: install --with-embeddings and choose --embed small.
+exit /b 0
 
-echo [3/5] Injecting source path (editable-install equivalent) ...
-for /f "delims=" %%i in ('.venv\Scripts\python.exe -c "import site; print(site.getsitepackages()[0])"') do set SP=%%i
-echo %~dp0..\src> "%SP%\lmem-src.pth"
-
-if "%GPU_EMBED%"=="1" (
-  echo [4/5] Downloading GPU embed stack (default tier qwen4b: llama.cpp CUDA + Qwen3-Embedding-4B, ~4.9GB) ...
-  if not exist .tools\llama.cpp\llama-server.exe (
-    if not exist .tools mkdir .tools
-    curl -L --retry 5 --retry-all-errors -o .tools\llama.zip https://github.com/ggml-org/llama.cpp/releases/download/b11609/llama-b11609-bin-win-cuda-13.4-x64.zip || goto :embedfail
-    curl -L --retry 5 --retry-all-errors -o .tools\cudart.zip https://github.com/ggml-org/llama.cpp/releases/download/b11609/cudart-llama-bin-win-cuda-13.4-x64.zip || goto :embedfail
-    powershell -Command "Expand-Archive -Force .tools\llama.zip .tools\llama.cpp; Expand-Archive -Force .tools\cudart.zip .tools\llama.cpp" || goto :embedfail
-    del .tools\llama.zip .tools\cudart.zip
-  ) else (
-    echo        llama.cpp already present, skip
-  )
-  if not exist .models\qwen3-embedding-4b-q8_0.gguf (
-    if not exist .models mkdir .models
-    curl -L --retry 5 --retry-all-errors -o .models\qwen3-embedding-4b-q8_0.gguf.tmp https://hf-mirror.com/Qwen/Qwen3-Embedding-4B-GGUF/resolve/main/Qwen3-Embedding-4B-Q8_0.gguf || goto :embedfail
-    powershell -Command "$h=[System.IO.File]::ReadAllBytes('.models\qwen3-embedding-4b-q8_0.gguf.tmp')[0..3]; if(-not([System.Text.Encoding]::ASCII.GetString($h) -eq 'GGUF')){exit 1}" || goto :embedfail
-    move /y .models\qwen3-embedding-4b-q8_0.gguf.tmp .models\qwen3-embedding-4b-q8_0.gguf >nul
-  ) else (
-    echo        Qwen3-Embedding-4B already present, skip
-  )
-  echo        Done. Enable with: scripts\start_embed_server.bat (resident, ~5GB VRAM)
-  echo        Too heavy for you: run with --embed small (bge-small CPU); the
-  echo        download stays on disk and does no harm.
-) else (
-  echo [4/5] GPU embed stack skipped (--no-gpu-embed) -- use --embed small or --embed auto at runtime
+:gpu
+echo Downloading the explicitly selected GPU embedding stack, approximately 4.9GB ...
+if not exist ".tools\llama.cpp\llama-server.exe" (
+  if not exist ".tools" mkdir ".tools"
+  curl -fL --retry 5 --retry-all-errors -o ".tools\llama.zip" https://github.com/ggml-org/llama.cpp/releases/download/b11609/llama-b11609-bin-win-cuda-13.4-x64.zip || exit /b 1
+  curl -fL --retry 5 --retry-all-errors -o ".tools\cudart.zip" https://github.com/ggml-org/llama.cpp/releases/download/b11609/cudart-llama-bin-win-cuda-13.4-x64.zip || exit /b 1
+  powershell -NoProfile -Command "$ErrorActionPreference='Stop'; Expand-Archive -Force -LiteralPath '.tools\llama.zip' -DestinationPath '.tools\llama.cpp'; Expand-Archive -Force -LiteralPath '.tools\cudart.zip' -DestinationPath '.tools\llama.cpp'" || exit /b 1
 )
-
-:datasection
-if defined DOWNLOAD_DATA (
-  echo [5/5] Downloading LongMemEval Oracle dataset (15MB) ...
-  if not exist data\longmemeval mkdir data\longmemeval
-  curl -L -o data\longmemeval\longmemeval_oracle.json https://hf-mirror.com/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_oracle.json
-) else (
-  echo [5/5] Dataset skipped (--data to enable)
+if not exist ".models\qwen3-embedding-4b-q8_0.gguf" (
+  if not exist ".models" mkdir ".models"
+  curl -fL --retry 5 --retry-all-errors -o ".models\qwen3-embedding-4b-q8_0.gguf.tmp" https://hf-mirror.com/Qwen/Qwen3-Embedding-4B-GGUF/resolve/main/Qwen3-Embedding-4B-Q8_0.gguf || exit /b 1
+  ".venv\Scripts\python.exe" -c "from pathlib import Path; p=Path('.models/qwen3-embedding-4b-q8_0.gguf.tmp'); f=p.open('rb'); magic=f.read(4); f.close(); assert magic == b'GGUF', 'Invalid GGUF download'; p.replace(p.with_suffix(''))" || exit /b 1
 )
+echo Start the service with scripts\start_embed_server.bat.
+exit /b 0
 
-echo.
-echo [OK] Install finished. Quick start (see docs\ for manuals):
-echo    Desktop app : double-click the "LMem desktop" .bat (native UI)
-echo    Web GUI     : double-click the "start system" .bat, or: run.bat serve
-echo    Offline demo: run.bat demo
-goto :eof
-:embedfail
-echo [WARN] GPU embed stack download failed (network). Re-run this script later,
-echo        or use --embed small / --embed auto at runtime.
-goto :datasection
-:err
-echo [FAIL] Install failed, check the error above.
+:data
+if not exist "data\longmemeval" mkdir "data\longmemeval"
+curl -fL --retry 3 -o "data\longmemeval\longmemeval_oracle.json.tmp" https://hf-mirror.com/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_oracle.json || exit /b 1
+".venv\Scripts\python.exe" -c "import json; from pathlib import Path; p=Path('data/longmemeval/longmemeval_oracle.json.tmp'); data=json.loads(p.read_text(encoding='utf-8')); assert isinstance(data, list) and data, 'Invalid Oracle data'; p.replace(p.with_suffix(''))" || exit /b 1
+exit /b 0
+
+:help
+echo Usage: scripts\install.bat [options]
+echo   --with-web         Gradio and REST API extras
+echo   --with-agent       MCP extra
+echo   --with-desktop     pywebview desktop extra
+echo   --with-embeddings  CPU embedding extra
+echo   --dev              Test and build tools
+echo   --data             Download LongMemEval Oracle data
+echo   --with-gpu-embed   Download llama.cpp and the 4B GPU model explicitly
+echo   --no-gpu-embed     Compatibility option; GPU download is off by default
+exit /b 0
+
+:error
+echo [FAIL] Installation failed. See the error above.
 exit /b 1

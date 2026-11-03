@@ -22,14 +22,6 @@ class QueryAnalysis(BaseModel):
     keywords: list[str] = Field(default_factory=list)
 
 
-ANALYZE_SYSTEM = """你是记忆检索的查询分析器。对用户问题输出 JSON：
-- qtype：single_session_user / single_session_assistant / single_session_preference /
-  multi_session / temporal_reasoning / knowledge_update 之一；
-- entities：提到的实体名；time_expressions：时间表达（原样）；
-- subqueries：若需要多跳/跨会话，给出拆解后的子查询（至多 3 条）；
-- keywords：用于 BM25 检索的关键词列表（8~24 个，中英混合时都给）。"""
-
-
 @dataclass
 class Evidence:
     cards: list[MemoryCard] = field(default_factory=list)
@@ -48,45 +40,23 @@ class Retriever:
         self.flash_cfg = flash_cfg
         self.cfg = retriever_cfg
 
-    # -- 阶段 1：查询分析 ------------------------------------------------
     def analyze(self, question: str) -> QueryAnalysis:
-        comp = self.backend.complete(
-            task="analyze_query", model_cfg=self.flash_cfg,
-            system=ANALYZE_SYSTEM, user=question,
-            schema=QueryAnalysis, extra={"question": question},
-        )
-        if comp.data is None:
-            kws = list(dict.fromkeys(tokenize(question)))
-            return QueryAnalysis(keywords=kws)
-        return comp.data
+        from systems.query import analyze_query_rules
+        info = analyze_query_rules(question)
+        return QueryAnalysis(qtype=info["qtype"],
+                             keywords=list(dict.fromkeys(tokenize(question))))
 
-    # -- 阶段 2+3：召回 + 打包 -------------------------------------------
     def retrieve(self, question: str, as_of: Optional[str] = None) -> Evidence:
-        analysis = self.analyze(question)
-        date = as_of if self.cfg.as_of_filter else None
-        if analysis.qtype == "knowledge_update":
-            # 历史/更新类问题需要看到"已失效"的旧记忆（时间旅行查询）
-            date = None
+        from systems.retrieval import hybrid_retrieve, evidence_coverage
+        ev = hybrid_retrieve(self.store, None, question, as_of,
+                             bm25_top_k=self.cfg.bm25_top_k,
+                             profile_max=self.cfg.profile_max,
+                             as_of_filter=self.cfg.as_of_filter)
+        return Evidence(cards=ev.cards, coverage=evidence_coverage(ev),
+                        analysis=QueryAnalysis(qtype=ev.info["qtype"],
+                            keywords=list(dict.fromkeys(tokenize(question)))))
 
-        query = question + " " + " ".join(analysis.subqueries)
-        hits = self.store.search(query, k=self.cfg.bm25_top_k, date=date)
-        hit_cards = [c for c, _ in hits]
-
-        # 画像直取：身份/偏好问题直接补齐有效画像卡（不计入覆盖率）
-        profiles = [c for c in self.store.active_at(date) if c.kind == "profile"]
-        profiles.sort(key=lambda c: c.observed_at, reverse=True)
-        existing = {c.id for c in hit_cards}
-        padding = [c for c in profiles[: self.cfg.profile_max] if c.id not in existing]
-
-        cards = hit_cards + padding
-        coverage = self._coverage(hit_cards)
-        return Evidence(cards=cards, coverage=coverage, analysis=analysis)
-
-    # -- 阶段 4：覆盖率评估 -----------------------------------------------
-    # 脚手架启发式：以 BM25 是否有相关命中为信号（无命中 → 0 → 门控拒答）。
-    # roadmap：升级为 Flash 结构化证据充分性评估（research/06 §3）。
     @staticmethod
     def _coverage(hit_cards: list[MemoryCard]) -> float:
-        if not hit_cards:
-            return 0.0
-        return min(1.0, 0.45 + 0.05 * len(hit_cards))
+        # Retained for callers that already hold relevant lexical hits.
+        return min(1.0, 0.45 + 0.05 * len(hit_cards)) if hit_cards else 0.0

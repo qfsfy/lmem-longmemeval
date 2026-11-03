@@ -69,42 +69,52 @@ def run(questions: list[dict], out_dir: str | Path, tag: str = "v3",
     model_cfg = model_cfg or deepseek_config()
     extract_cfg = extract_cfg or model_cfg
     backend = OpenAICompatBackend()
+    try:
 
-    if limit:
-        questions = questions[:limit]
-    groups = group_by_haystack(questions)
+        if limit:
+            questions = questions[:limit]
+        groups = group_by_haystack(questions)
 
-    def build_group(g):
-        store = MemoryStore(":memory:")
-        atoms = AtomStore(store)
-        extracted = extract_group_cached(backend, extract_cfg, g)
-        for s, atom_dicts in zip(g["sessions"], extracted):
-            atoms.apply_atoms(s, atom_dicts)
-        index = DenseIndex()
-        index.add(store.all_cards())
-        return store, index
+        def build_group(g):
+            from contextlib import ExitStack
+            with ExitStack() as resources:
+                store = resources.enter_context(MemoryStore(":memory:"))
+                atoms = AtomStore(store)
+                extracted = extract_group_cached(backend, extract_cfg, g)
+                from lmem.memory.grounding import contextual_episodes
+                ordered = sorted(zip(g["sessions"], extracted), key=lambda pair: pair[0].date)
+                for session, _ in ordered:
+                    atoms.sources.capture(session, contextual_episodes(session), record_attempts=False)
+                for session, atom_dicts in ordered:
+                    atoms.apply_atoms_with_stats(session, atom_dicts, sources_captured=True)
+                index = resources.enter_context(DenseIndex())
+                index.add(store.all_cards())
+                resources.pop_all()
+                return store, index
 
-    def answer_one(ctx, q):
-        store, index = ctx
-        try:
-            ans, meta = answer_question(store, index, backend, model_cfg,
-                                        q["question"], q.get("question_date"))
-        except Exception as e:
-            ans = ABSTAIN
-            meta = {"qtype": "error", "error": str(e)[:200]}
-        return ans, meta
+        def answer_one(ctx, q):
+            store, index = ctx
+            try:
+                ans, meta = answer_question(store, index, backend, model_cfg,
+                                            q["question"], q.get("question_date"))
+            except Exception as e:
+                ans = ABSTAIN
+                meta = {"qtype": "error", "error": str(e)[:200]}
+            return ans, meta
 
-    t0 = time.time()
-    records, usage_total = run_pipeline(
-        groups, build_group, answer_one, out_dir, tag, workers=workers)
+        t0 = time.time()
+        records, usage_total = run_pipeline(
+            groups, build_group, answer_one, out_dir, tag, workers=workers)
 
-    summary = {"tag": tag, "n_questions": len(records),
-               "elapsed_s": round(time.time() - t0, 1), "usage": usage_total,
-               "qtype_dist": dict(Counter(r["question_type"] for r in records))}
-    (out_dir / f"run_summary_{tag}.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(json.dumps(summary, ensure_ascii=False))
-    return summary
+        summary = {"tag": tag, "n_questions": len(records),
+                   "elapsed_s": round(time.time() - t0, 1), "usage": usage_total,
+                   "qtype_dist": dict(Counter(r["question_type"] for r in records))}
+        (out_dir / f"run_summary_{tag}.json").write_text(
+            json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
+        print(json.dumps(summary, ensure_ascii=False))
+        return summary
+    finally:
+        backend.close()
 
 
 def main() -> None:

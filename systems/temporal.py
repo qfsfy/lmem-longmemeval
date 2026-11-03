@@ -39,7 +39,16 @@ def build_timeline(cards, question_date: str | None, max_items: int = 24) -> str
     qd = parse_date(question_date) if question_date else None
     by_date: dict[date, list[int]] = {}
     for i, c in enumerate(cards, 1):
-        d = parse_date(c.valid_from or "")
+        if getattr(c, "assertion_type", "fact") != "fact":
+            continue  # Plans/conditions are not a timeline of completed events.
+        if getattr(c, "event_time", ""):
+            if getattr(c, "time_precision", "unknown") != "day":
+                continue
+            d = parse_date(c.event_time)
+        elif "time=unknown" in c.content:
+            continue
+        else:
+            d = parse_date(c.valid_from or "")
         if d is None:
             d = parse_date(c.content)   # 卡正文里显式日期兜底
         if d is not None:

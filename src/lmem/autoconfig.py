@@ -90,23 +90,24 @@ def _appdata() -> Path | None:
 
 
 # ---------------------------------------------------------------- 服务器块
+def _listen_env(agent: str) -> dict[str, str]:
+    """MCP 环境里的监听身份与根目录：LMEM_AGENT（归组标签）+
+    解析后的绝对 LMEM_LISTEN_DIR（防 Agent 启动 cwd 不同分库）。"""
+    from lmem.listener.paths import resolve_listen_root
+    root = resolve_listen_root(env=os.environ)
+    return {"LMEM_AGENT": agent, "LMEM_LISTEN_DIR": str(root)}
+
+
 def server_block(llm: str | None = None, embed: str | None = None,
-                 env: dict | None = None) -> dict:
-    """写入 AGENT 配置的 MCP 服务器块（stdio 子进程 + 环境变量）。"""
-    e: dict[str, str] = {}
+                 agent: str = "custom") -> dict:
+    """写入 AGENT 配置的 MCP 服务器块——与生产写入路径（_std_block+_listen_env）
+    同构的别名，避免第二份手拼实现漂移。"""
+    e = _listen_env(agent)
     if llm:
         e["LMEM_LLM"] = llm
     if embed:
         e["LMEM_EMBED"] = embed
-    if env:
-        for k in ("LMEM_LLM_URL", "LMEM_LLM_MODEL", "LMEM_API_KEY", "LMEM_STORE"):
-            v = env.get(k)
-            if v:
-                e[k] = v
-    block = {"command": _python_exe(), "args": ["-m", "lmem.mcp_server"]}
-    if e:
-        block["env"] = e
-    return block
+    return _std_block(e)
 
 
 def _std_block(env_block: dict) -> dict:
@@ -191,9 +192,9 @@ def _read_json(path: Path) -> dict:
 
 
 def _write_json(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2),
-                    encoding="utf-8")
+    """用户 Agent 配置落盘：统一走原子写（写中途被杀不留半截 JSON）。"""
+    from lmem.listener.fileops import atomic_write_json
+    atomic_write_json(path, data, indent=2)
 
 
 def _backup(path: Path) -> str | None:
@@ -208,9 +209,10 @@ def _backup(path: Path) -> str | None:
     return bak
 
 
-def _env_block(llm, embed, env) -> dict[str, str]:
-    """llm/embed 显式参数优先；其余 LMEM_* 键从 env 字典透传（含 LMEM_LLM）。"""
-    e: dict[str, str] = {}
+def _env_block(llm, embed, env, agent: str = "custom") -> dict[str, str]:
+    """llm/embed 显式参数优先；其余 LMEM_* 键从 env 字典透传（含 LMEM_LLM）。
+    v2：恒写入 LMEM_AGENT 与解析后的 LMEM_LISTEN_DIR（agent 侧不写死回退链）。"""
+    e: dict[str, str] = _listen_env(agent)
     if llm:
         e["LMEM_LLM"] = llm
     if embed:
@@ -419,7 +421,7 @@ def connect(agent: str, llm: str | None = None, embed: str | None = None,
     """写入/更新 lmem-memory 服务器块。返回接入结果说明。"""
     path = agent_config_path(agent)
     kind = _KINDS[agent]
-    env_block = _env_block(llm, embed, env)
+    env_block = _env_block(llm, embed, env, agent=agent)
     if kind == KIND_CODEX:
         # 先校验合并结果、成功后才备份+写盘（避免失败时留下多余备份）
         lines = (_read_text_or_empty(path)).splitlines()
@@ -437,14 +439,10 @@ def connect(agent: str, llm: str | None = None, embed: str | None = None,
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(out, encoding="utf-8")
     else:
-        data = _read_json(path) if path.exists() else {}   # 损坏即抛错，不动文件
         if path.suffix.lower() == ".jsonc":
             # jsonc 含注释无法安全合并 → 改写同目录 .json（OpenCode 两者都读）
-            try:
-                data = _read_json(path)
-            except RuntimeError:
-                path = path.with_suffix(".json")
-                data = {}
+            path = path.with_suffix(".json")
+        data = _read_json(path) if path.exists() else {}   # 损坏即抛错，不动文件
         _apply_block(kind, data, env_block)
         backup = _backup(path)
         _write_json(path, data)
@@ -490,7 +488,7 @@ def connect_custom(path: str | Path, llm: str | None = None,
     p = Path(path).expanduser()
     if p.suffix.lower() != ".json":
         raise ValueError("自定义接入仅支持 .json（标准 mcpServers 结构）")
-    env_block = _env_block(llm, embed, env)
+    env_block = _env_block(llm, embed, env, agent="custom")
     backup = _backup(p)
     data = _read_json(p) if p.exists() else {}
     _apply_block(KIND_MCP, data, env_block)
@@ -500,12 +498,85 @@ def connect_custom(path: str | Path, llm: str | None = None,
             "note": "配置已写入。"}
 
 
+# ---------------------------------------------------------------- MCP 监听健康
+def _mcp_entry(agent: str) -> tuple[dict | None, Path]:
+    """读取该 Agent 配置里的 lmem-memory MCP 条目 → (entry, path)。"""
+    path = agent_config_path(agent)
+    kind = _KINDS[agent]
+    if not path.exists():
+        return None, path
+    try:
+        if kind == KIND_CODEX:
+            import tomllib
+            data = tomllib.loads(_read_text_or_empty(path))
+            entry = (data.get("mcp_servers") or {}).get(SERVER_KEY)
+            return (entry if isinstance(entry, dict) else None), path
+        data = _read_json(path)
+        if kind == KIND_MCP:
+            entry = (data.get("mcpServers") or {}).get(SERVER_KEY)
+        elif kind == KIND_OPENCODE:
+            entry = (data.get("mcp") or {}).get(SERVER_KEY)
+        else:   # KIND_ZCODE
+            mcp = data.get("mcp") or {}
+            entry = ((mcp.get("servers") or {}).get(SERVER_KEY)
+                     if isinstance(mcp, dict) else None)
+        return (entry if isinstance(entry, dict) else None), path
+    except (RuntimeError, OSError, ValueError):
+        return None, path
+
+
+def mcp_listen_status(agent: str, listen_root) -> dict:
+    """MCP env / effective root 漂移诊断（§4.1）。
+
+    把条目 env 与 default_store 原样交给唯一 resolver 得 effective root——
+    与 mcp_server 生产路径同一函数，诊断与生产一致；绝不在本函数预选 store。
+    """
+    from lmem.listener.paths import default_store_path, resolve_listen_root
+    entry, path = _mcp_entry(agent)
+    out = {"agent": agent, "mcp_present": False, "mcp_root_status": "not_configured",
+           "mcp_needs_reconnect": False, "diagnostics": [], "config_path": str(path)}
+    if entry is None:
+        return out
+    out["mcp_present"] = True
+    env = entry.get("env") if isinstance(entry.get("env"), dict) else {}
+    if not env and isinstance(entry.get("environment"), dict):   # opencode
+        env = entry.get("environment")
+    try:
+        effective = resolve_listen_root(env=env, default_store=str(default_store_path()))
+    except Exception:  # noqa: BLE001
+        out["mcp_root_status"] = "malformed"
+        out["mcp_needs_reconnect"] = True
+        out["diagnostics"].append({"channel": "mcp", "kind": "malformed",
+                                   "actual_root": "", "expected_root": str(listen_root)})
+        return out
+    out["effective_root"] = str(effective)
+    expected = str(resolve_listen_root(explicit=listen_root))
+    if str(effective).lower() != expected.lower():
+        out["mcp_root_status"] = "root_mismatch"
+        out["mcp_needs_reconnect"] = True
+        out["diagnostics"].append({"channel": "mcp", "kind": "root_mismatch",
+                                   "actual_root": str(effective),
+                                   "expected_root": expected})
+    else:
+        out["mcp_root_status"] = "ok"
+    baked_agent = str(env.get("LMEM_AGENT") or "").strip().lower()
+    if baked_agent and baked_agent != agent:
+        out["mcp_needs_reconnect"] = True
+        out["diagnostics"].append({"channel": "mcp", "kind": "agent_mismatch",
+                                   "actual_root": baked_agent,
+                                   "expected_root": agent})
+    return out
+
+
 # ---------------------------------------------------------------- 自检
 def selfcheck_text(llm: str = "mock", embed: str = "none") -> str:
     """以子进程运行 MCP 服务的自检（构造记忆系统 + 列出工具），返回可读报告。"""
     e = dict(os.environ)
     e["LMEM_LLM"] = llm
     e["LMEM_EMBED"] = embed
+    # The parent explicitly decodes UTF-8. Windows redirected stdout otherwise
+    # uses the active legacy code page, so Chinese diagnostics can break decoding.
+    e["PYTHONIOENCODING"] = "utf-8"
     repo = Path(__file__).resolve().parents[2]
     try:
         r = subprocess.run(

@@ -19,50 +19,115 @@ import sqlite3
 import subprocess
 import sys
 import time
+import threading
 from pathlib import Path
+from lmem.listener.paths import asset_root, data_root
 
-_CACHE_PATH = Path("runs/emb_cache.sqlite3")
+_CACHE_PATH = data_root() / "emb_cache.sqlite3"
 
-# 默认模型缓存：仓库内 .models/fastembed（首次由 fastembed 下载，之后完全离线）
-_REPO = Path(__file__).resolve().parents[1]
-_DEFAULT_FASTEMBED_CACHE = _REPO / ".models" / "fastembed"
+# Model assets and writable inference caches have independent roots.
+_DEFAULT_FASTEMBED_CACHE = asset_root() / ".models" / "fastembed"
 
 
 def _fastembed_cache_dir() -> str:
     return os.environ.get("FASTEMBED_CACHE_PATH", str(_DEFAULT_FASTEMBED_CACHE))
 
 
-class FastembedEmbedder:
+class _ClosableEmbedder:
+    """Lifecycle for resources owned by one embedder instance.
+
+    The facade waits for its worker before closing; an external embedding server
+    is borrowed infrastructure and is never stopped by this method.
+    """
+    def __init__(self) -> None:
+        self._resource_lock = threading.RLock()
+        self._closed = False
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("Embedder is closed")
+
+    def _init_cache(self) -> None:
+        try:
+            _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            self._db = sqlite3.connect(str(_CACHE_PATH), check_same_thread=False)
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS vec(h TEXT PRIMARY KEY, d INTEGER, v BLOB)")
+            self._db.commit()
+        except BaseException:
+            # Construction has already acquired an HTTP client. No caller can
+            # close this instance if the subsequent cache initialization fails.
+            try:
+                self.close()
+            except Exception:
+                pass
+            raise
+
+    def close(self) -> None:
+        with self._resource_lock:
+            if self._closed:
+                return
+            self._closed = True
+            failures = []
+            for name in ("_db", "_client", "_m", "sess", "_tok"):
+                resource = getattr(self, name, None)
+                if resource is None:
+                    continue
+                setattr(self, name, None)
+                closer = getattr(resource, "close", None)
+                if closer is not None:
+                    try:
+                        closer()
+                    except Exception as exc:
+                        failures.append(exc)
+            if failures:
+                raise RuntimeError("Could not close all embedding resources") from failures[0]
+
+    def __enter__(self):
+        self._ensure_open()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
+
+
+class FastembedEmbedder(_ClosableEmbedder):
     """V5 精确路径：fastembed bge-small-en-v1.5（batch 256、512 截断，均与 V5 相同）。"""
 
     BATCH = 32  # batch 256 x seq512 的注意力瞬时分配 3.2GB/层, 会打出 9GB RSS 尖峰;
     # mask 感知 mean pooling 下批大小不影响结果, 降批安全
 
     def __init__(self) -> None:
+        super().__init__()
         from fastembed import TextEmbedding
         self._m = TextEmbedding("BAAI/bge-small-en-v1.5",
                                 cache_dir=_fastembed_cache_dir())
         self.name = "bge-small-en-v1.5"
 
     def embed(self, texts: list[str]):
-        import numpy as np
-        vecs = []
-        for i in range(0, len(texts), self.BATCH):
-            vecs.extend(self._m.embed(texts[i:i + self.BATCH]))
-        return [np.asarray(v, dtype=np.float32) for v in vecs]
+        with self._resource_lock:
+            self._ensure_open()
+            import numpy as np
+            vecs = []
+            for i in range(0, len(texts), self.BATCH):
+                vecs.extend(self._m.embed(texts[i:i + self.BATCH]))
+            return [np.asarray(v, dtype=np.float32) for v in vecs]
 
     def query_embed(self, questions: list[str]):
-        import numpy as np
-        return [np.asarray(v, dtype=np.float32) for v in self._m.query_embed(questions)]
+        with self._resource_lock:
+            self._ensure_open()
+            import numpy as np
+            return [np.asarray(v, dtype=np.float32) for v in self._m.query_embed(questions)]
 
 
-class DirectOnnxEmbedder:
+class DirectOnnxEmbedder(_ClosableEmbedder):
     """直连 ONNX + arena 关闭（备用：内存有界，但与 fastembed 分布存在差异）。"""
 
     BATCH = 32
     MAX_LEN = 192
 
     def __init__(self) -> None:
+        super().__init__()
         import onnxruntime as ort
         from tokenizers import Tokenizer
 
@@ -108,64 +173,70 @@ class DirectOnnxEmbedder:
         return mean / np.maximum(norm, 1e-9)
 
     def embed(self, texts: list[str]):
-        vecs = []
-        for i in range(0, len(texts), self.BATCH):
-            vecs.extend(self._forward(texts[i:i + self.BATCH]))
-        return vecs
+        with self._resource_lock:
+            self._ensure_open()
+            vecs = []
+            for i in range(0, len(texts), self.BATCH):
+                vecs.extend(self._forward(texts[i:i + self.BATCH]))
+            return vecs
 
     def query_embed(self, questions: list[str]):
-        return self.embed(questions)
+        with self._resource_lock:
+            self._ensure_open()
+            return self.embed(questions)
 
 
-class SubprocessEmbedder:
+class SubprocessEmbedder(_ClosableEmbedder):
     """DirectOnnxEmbedder 的子进程隔离封装（备用：根治原生内存碎片增长）。"""
 
     BATCH = 1024
 
     def __init__(self, worker_embedder: str = "onnx") -> None:
+        super().__init__()
         self._python = sys.executable
         self._worker = str(Path(__file__).resolve().parent / "embed_worker.py")
         self._worker_embedder = worker_embedder
         self.name = "bge-small-en-v1.5" if worker_embedder == "fastembed"             else "bge-small-en-v1.5-onnx"
 
     def embed(self, texts: list[str]):
-        out: list = []
-        env = dict(os.environ)
-        env["WORKER_EMBEDDER"] = self._worker_embedder
-        env["FASTEMBED_CACHE_PATH"] = _fastembed_cache_dir()
-        for start in range(0, len(texts), self.BATCH):
-            batch = texts[start:start + self.BATCH]
-            r = subprocess.run(
-                [self._python, self._worker],
-                input=json.dumps(batch), capture_output=True, text=True,
-                encoding="utf-8", timeout=600, env=env)
-            if r.returncode != 0:
-                raise RuntimeError(f"embed worker failed: {r.stderr[-400:]}")
-            payload = json.loads(r.stdout.strip().splitlines()[-1])
-            out.extend(payload["vecs"])
-        return out
+        with self._resource_lock:
+            self._ensure_open()
+            out: list = []
+            env = dict(os.environ)
+            env["WORKER_EMBEDDER"] = self._worker_embedder
+            env["FASTEMBED_CACHE_PATH"] = _fastembed_cache_dir()
+            for start in range(0, len(texts), self.BATCH):
+                batch = texts[start:start + self.BATCH]
+                r = subprocess.run(
+                    [self._python, self._worker],
+                    input=json.dumps(batch), capture_output=True, text=True,
+                    encoding="utf-8", timeout=600, env=env)
+                if r.returncode != 0:
+                    raise RuntimeError(f"embed worker failed: {r.stderr[-400:]}")
+                payload = json.loads(r.stdout.strip().splitlines()[-1])
+                out.extend(payload["vecs"])
+            return out
 
     def query_embed(self, questions: list[str]):
-        return self.embed(questions)
+        with self._resource_lock:
+            self._ensure_open()
+            return self.embed(questions)
 
 
-class ZhipuEmbedder:
+class ZhipuEmbedder(_ClosableEmbedder):
     """智谱 embedding-3（1024 维，逐文本 sqlite 缓存）。"""
 
     BATCH = 64
 
     def __init__(self, api_key: str, base_url: str = "https://open.bigmodel.cn/api/paas/v4",
                  model: str = "embedding-3", dimensions: int = 1024) -> None:
+        super().__init__()
         from openai import OpenAI
         self.model = model
         self.dimensions = dimensions
         self.name = f"{model}-{dimensions}d"
         self._client = OpenAI(base_url=base_url, api_key=api_key, timeout=120)
-        _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(str(_CACHE_PATH), check_same_thread=False)
-        self._db.execute(
-            "CREATE TABLE IF NOT EXISTS vec(h TEXT PRIMARY KEY, d INTEGER, v BLOB)")
-        self._db.commit()
+        self._init_cache()
 
     def _hash(self, text: str) -> str:
         return hashlib.md5((self.name + "\x00" + text).encode("utf-8")).hexdigest()
@@ -187,36 +258,42 @@ class ZhipuEmbedder:
                 if attempt >= 8:
                     break
                 wait = min(60.0, (2 ** min(attempt, 5)) * 2.0)
-                print(f"[embed] {name}, backoff {wait:.0f}s", flush=True)
+                # MCP stdio 用 stdout 承载 JSON-RPC：运行期日志只进 stderr
+                print(f"[embed] {name}, backoff {wait:.0f}s",
+                      file=sys.stderr, flush=True)
                 time.sleep(wait)
         raise last  # type: ignore[misc]
 
     def embed(self, texts: list[str]):
-        import numpy as np
-        out: list = [None] * len(texts)
-        missing: list[int] = []
-        for i, t in enumerate(texts):
-            row = self._db.execute("SELECT d, v FROM vec WHERE h=?", (self._hash(t),)).fetchone()
-            if row is not None:
-                out[i] = np.frombuffer(row[1], dtype=np.float32)
-            else:
-                missing.append(i)
-        for start in range(0, len(missing), self.BATCH):
-            idx = missing[start:start + self.BATCH]
-            vecs = self._embed_remote([texts[i] for i in idx])
-            for i, v in zip(idx, vecs):
-                arr = np.asarray(v, dtype=np.float32)
-                out[i] = arr
-                self._db.execute("INSERT OR REPLACE INTO vec VALUES (?,?,?)",
-                                 (self._hash(texts[i]), len(arr), arr.tobytes()))
-        self._db.commit()
-        return out
+        with self._resource_lock:
+            self._ensure_open()
+            import numpy as np
+            out: list = [None] * len(texts)
+            missing: list[int] = []
+            for i, t in enumerate(texts):
+                row = self._db.execute("SELECT d, v FROM vec WHERE h=?", (self._hash(t),)).fetchone()
+                if row is not None:
+                    out[i] = np.frombuffer(row[1], dtype=np.float32)
+                else:
+                    missing.append(i)
+            for start in range(0, len(missing), self.BATCH):
+                idx = missing[start:start + self.BATCH]
+                vecs = self._embed_remote([texts[i] for i in idx])
+                for i, v in zip(idx, vecs):
+                    arr = np.asarray(v, dtype=np.float32)
+                    out[i] = arr
+                    self._db.execute("INSERT OR REPLACE INTO vec VALUES (?,?,?)",
+                                     (self._hash(texts[i]), len(arr), arr.tobytes()))
+            self._db.commit()
+            return out
 
     def query_embed(self, questions: list[str]):
-        return self.embed(questions)
+        with self._resource_lock:
+            self._ensure_open()
+            return self.embed(questions)
 
 
-class LlamaCppEmbedder:
+class LlamaCppEmbedder(_ClosableEmbedder):
     """本地 llama.cpp `--embedding` 服务（GPU 推理，OpenAI 兼容 /v1/embeddings）。
 
     用于 Qwen3-Embedding GGUF（指令感知模型）：
@@ -232,6 +309,7 @@ class LlamaCppEmbedder:
     )
 
     def __init__(self, base_url: str | None = None, model: str = "qwen3-embedding-4b") -> None:
+        super().__init__()
         import os
         from openai import OpenAI
         self.base_url = base_url or os.environ.get(
@@ -244,11 +322,7 @@ class LlamaCppEmbedder:
         self.model = model
         self.name = f"llamacpp-{model}"
         self._client = OpenAI(base_url=self.base_url, api_key="EMPTY", timeout=300)
-        _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(str(_CACHE_PATH), check_same_thread=False)
-        self._db.execute(
-            "CREATE TABLE IF NOT EXISTS vec(h TEXT PRIMARY KEY, d INTEGER, v BLOB)")
-        self._db.commit()
+        self._init_cache()
 
     def _hash(self, side: str, text: str) -> str:
         return hashlib.md5((self.name + "\x00" + side + "\x00" + text)
@@ -270,7 +344,8 @@ class LlamaCppEmbedder:
                 if attempt >= 8:
                     break
                 wait = min(60.0, (2 ** min(attempt, 5)) * 2.0)
-                print(f"[embed] {name}, backoff {wait:.0f}s", flush=True)
+                print(f"[embed] {name}, backoff {wait:.0f}s",
+                      file=sys.stderr, flush=True)
                 time.sleep(wait)
         raise last  # type: ignore[misc]
 
@@ -297,11 +372,15 @@ class LlamaCppEmbedder:
         return out
 
     def embed(self, texts: list[str]):
-        return self._cached_embed("doc", texts)
+        with self._resource_lock:
+            self._ensure_open()
+            return self._cached_embed("doc", texts)
 
     def query_embed(self, questions: list[str]):
-        return self._cached_embed(
-            "query", [f"{self.QUERY_INSTRUCTION}\n{q}" for q in questions])
+        with self._resource_lock:
+            self._ensure_open()
+            return self._cached_embed(
+                "query", [f"{self.QUERY_INSTRUCTION}\n{q}" for q in questions])
 
 
 def embed_server_alive(url: str | None = None, timeout: float = 1.5) -> bool:
@@ -310,9 +389,9 @@ def embed_server_alive(url: str | None = None, timeout: float = 1.5) -> bool:
     import urllib.request
     base = url or os.environ.get("LLAMACPP_EMBED_URL", "http://127.0.0.1:8322")
     try:
-        r = urllib.request.urlopen(base.rstrip("/").removesuffix("/v1") + "/health",
-                                   timeout=timeout)
-        return r.status == 200
+        with urllib.request.urlopen(base.rstrip("/").removesuffix("/v1") + "/health",
+                                    timeout=timeout) as response:
+            return response.status == 200
     except Exception:
         return False
 
@@ -332,7 +411,7 @@ def make_embedder():
     backend = os.environ.get("EMBED_BACKEND", "qwen4b")
     if backend == "auto":
         backend = probe_default_tier()
-        print(f"[embed] auto 档位解析为 {backend}", flush=True)
+        print(f"[embed] auto 档位解析为 {backend}", file=sys.stderr, flush=True)
     if backend in ("none",):
         return None
     if backend == "zhipu":

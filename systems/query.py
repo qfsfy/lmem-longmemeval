@@ -27,18 +27,18 @@ def analyze_query_rules(question: str) -> dict:
     include_past=True 时检索放开 as-of 过滤（追问历史状态）。
     """
     ql = question.lower()
-    if _UPDATE_RE.search(ql):
+    if _UPDATE_RE.search(ql) or re.search(r"现在|如今|最近|改成|变成|不再", ql):
         qtype = "knowledge_update"
-    elif _TEMPORAL_RE.search(ql):
+    elif _TEMPORAL_RE.search(ql) or re.search(r"多久|多长时间|哪一年|什么时候|几岁|多少天|几个月|几年", ql):
         qtype = "temporal_reasoning"
-    elif _MULTI_RE.search(ql):
+    elif _MULTI_RE.search(ql) or re.search(r"哪些|几次|每次|分别|一共|所有", ql):
         qtype = "multi_session"
-    elif re.search(r"\b(favorite|prefer|like best|love most)\b", ql):
+    elif re.search(r"\b(favorite|prefer|like best|love most)\b|喜欢|爱好|偏好|讨厌", ql):
         qtype = "single_session_preference"
     else:
         qtype = "single_session_user"
     return {"qtype": qtype,
-            "include_past": bool(_PAST_STATE_RE.search(ql)),
+            "include_past": bool(_PAST_STATE_RE.search(ql) or re.search(r"以前|之前|原来|曾经|过去|当时", ql)),
             "include_future": bool(_FUTURE_RE.search(ql))}
 
 

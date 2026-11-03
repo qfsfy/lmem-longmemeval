@@ -1,0 +1,212 @@
+# -*- coding: utf-8 -*-
+"""主动监听的用户设置 v2（runs/listener/config.json）。
+
+v2 新增来源开关：总开关与来源开关共同决定"是否允许记录"，默认均为关闭；
+策略唯一：capture_allowed(agent) = enabled && sources[normalize(agent)]。
+
+schema_status：
+    ok            version==2 且字段合法
+    v1            旧版（无 version 字段）——生产者按关闭处理，仅桌面/CLI 可迁移
+    unsupported   高于 2 的未知版本——不得降级覆盖，保持捕获关闭
+    corrupt       JSON 损坏 / 顶层非对象——按关闭处理
+
+写入一律经 fileops.atomic_write_json，且必须持有 policy.lock（调用方负责）。
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
+
+from lmem.listener import fileops
+
+DEFAULT_ROUNDS = 5          # 每 N 轮自动入库
+MIN_ROUNDS, MAX_ROUNDS = 1, 50
+
+# 8 个来源归组标签（7 个内建 Agent + custom）。来源 id 只是记录偏好与归组
+# 标签，不是认证结果。
+BUILTIN_SOURCES = ("zcode", "claude-code", "claude-desktop", "cursor",
+                   "codex", "opencode", "trae", "custom")
+
+CONFIG_VERSION = 2
+
+SCHEMA_OK = "ok"
+SCHEMA_V1 = "v1"
+SCHEMA_UNSUPPORTED = "unsupported"
+SCHEMA_CORRUPT = "corrupt"
+
+
+def normalize_agent(agent: str) -> str:
+    """配置归组标签：7 个内建 id 原样；空 / mcp 旧值 / 其他自定义 → custom。"""
+    a = (agent or "").strip().lower()
+    if a in BUILTIN_SOURCES and a != "custom":
+        return a
+    return "custom"
+
+
+def _num(value, default, cast):
+    """数值字段安全夹取前置：类型漂移（字符串/None/异常类型）回落默认值，
+    绝不因 clamp 抛错——加载路径必须失败关闭而非崩溃。"""
+    try:
+        v = cast(value)
+    except (TypeError, ValueError):
+        v = default
+    return default if not v else v      # 0/None/非法 → 默认（与旧 `or` 语义一致）
+
+
+def _bool_strict(value) -> bool:
+    """布尔字段严格归一：只接受真正的 bool；"false"/"true"/1/0 等类型漂移
+    一律按 False（§3.1「字段非法不得意外开启」——bool("false")==True 是坑）。"""
+    return value is True
+
+
+def _default_sources() -> dict[str, bool]:
+    return {s: False for s in BUILTIN_SOURCES}
+
+
+@dataclass
+class ListenConfig:
+    enabled: bool = False                    # 总开关：默认关闭（隐私优先）
+    sources: dict[str, bool] = field(default_factory=_default_sources)
+    rounds_per_store: int = DEFAULT_ROUNDS   # 每 N 轮触发一次自动入库
+    session_idle_minutes: int = 120          # 闲置超过该分钟数 → 冲尾批并归档
+    poll_interval_s: float = 3.0             # 消费者轮询间隔（秒）
+    backfill_interval_s: float = 30.0        # 多批回填间隔（秒）
+    max_turn_chars: int = 4000               # 旧配置兼容；不再截断原文，容量由字节配额控制
+    max_session_bytes: int = 5 * 1024 * 1024   # 单会话 spool 文件上限
+    max_inbox_bytes: int = 200 * 1024 * 1024   # 收件箱总上限
+    # 消费者存活门控（默认开启）：消费者不在运行时 hook 不捕获，
+    # 避免"系统退出后仍监听 + 下次启动积压冲批"。关闭后回到旧行为。
+    require_consumer_alive: bool = True
+    schema_status: str = SCHEMA_OK           # 载入时的磁盘状态（不落盘）
+
+    def clamp(self) -> "ListenConfig":
+        self.rounds_per_store = max(MIN_ROUNDS, min(
+            MAX_ROUNDS, int(_num(self.rounds_per_store, DEFAULT_ROUNDS, int))))
+        self.session_idle_minutes = max(10, min(
+            1440, int(_num(self.session_idle_minutes, 120, int))))
+        self.poll_interval_s = max(1.0, min(
+            60.0, _num(self.poll_interval_s, 3.0, float)))
+        self.backfill_interval_s = max(5.0, min(
+            600.0, _num(self.backfill_interval_s, 30.0, float)))
+        self.max_turn_chars = max(200, min(
+            200_000, int(_num(self.max_turn_chars, 4000, int))))
+        self.max_session_bytes = max(64 * 1024, int(
+            _num(self.max_session_bytes, 5 * 1024 * 1024, int)))
+        self.max_inbox_bytes = max(256 * 1024, int(
+            _num(self.max_inbox_bytes, 200 * 1024 * 1024, int)))
+        if not isinstance(self.sources, dict):
+            self.sources = _default_sources()
+        else:
+            self.sources = {s: _bool_strict(self.sources.get(s, False))
+                            for s in BUILTIN_SOURCES}
+        self.enabled = _bool_strict(self.enabled)
+        self.require_consumer_alive = _bool_strict(self.require_consumer_alive)
+        return self
+
+    # ------------------------------------------------------------ 策略
+    def capture_allowed(self, agent: str) -> bool:
+        """唯一策略判断：v1/未知版本/任何异常按 False。"""
+        try:
+            if self.schema_status != SCHEMA_OK or not self.enabled:
+                return False
+            return bool(self.sources.get(normalize_agent(agent), False))
+        except Exception:  # noqa: BLE001 - 策略判断绝不抛错
+            return False
+
+    def selected_sources(self) -> list[str]:
+        try:
+            return [s for s in BUILTIN_SOURCES if self.sources.get(s)]
+        except Exception:  # noqa: BLE001
+            return []
+
+    # ------------------------------------------------------------ 读写
+    @classmethod
+    def load(cls, path: Path) -> "ListenConfig":
+        cfg, _ = cls.load_with_status(path)
+        return cfg
+
+    @classmethod
+    def load_with_status(cls, path: Path) -> tuple["ListenConfig", str]:
+        """读配置并返回 (配置, schema_status)。损坏/未知版本均不得意外开启。"""
+        try:
+            raw = fileops.read_json_with_retry(Path(path))
+        except fileops.LockTimeout:
+            # 共享冲突重试耗尽（如杀毒/外部进程占用）：按"暂不可读"失败
+            # 关闭（corrupt 口径），绝不崩溃、绝不据此当作 v1 迁移
+            cfg = cls()
+            cfg.schema_status = SCHEMA_CORRUPT
+            return cfg.clamp(), SCHEMA_CORRUPT
+        if raw is None:
+            # 区分"不存在"（视为 v1：从未初始化，桌面/CLI 迁移后才有 v2）与损坏
+            p = Path(path)
+            if not p.exists():
+                cfg = cls()
+                cfg.schema_status = SCHEMA_V1
+                return cfg, SCHEMA_V1
+            cfg = cls()
+            cfg.schema_status = SCHEMA_CORRUPT
+            return cfg.clamp(), SCHEMA_CORRUPT
+        if not isinstance(raw, dict):
+            cfg = cls()
+            cfg.schema_status = SCHEMA_CORRUPT
+            return cfg.clamp(), SCHEMA_CORRUPT
+        version = raw.get("version")
+        cfg = cls()
+        if version == CONFIG_VERSION:
+            cfg.schema_status = SCHEMA_OK
+        elif version is None or version == 1:
+            cfg.schema_status = SCHEMA_V1
+        else:
+            cfg.schema_status = SCHEMA_UNSUPPORTED
+        if cfg.schema_status == SCHEMA_UNSUPPORTED:
+            # 未知高版本：不读其字段（可能含不认识语义），保持全关
+            return cls().clamp(), SCHEMA_UNSUPPORTED
+        for f in ("enabled", "require_consumer_alive", "rounds_per_store",
+                  "session_idle_minutes", "poll_interval_s", "backfill_interval_s",
+                  "max_turn_chars", "max_session_bytes", "max_inbox_bytes"):
+            if f in raw and raw[f] is not None:
+                if f in ("enabled", "require_consumer_alive"):
+                    # 字符串 "false" 为真值 → 布尔字段必须严格归一
+                    setattr(cfg, f, _bool_strict(raw[f]))
+                else:
+                    setattr(cfg, f, raw[f])
+        src = raw.get("sources")
+        if isinstance(src, dict):
+            cfg.sources = {s: _bool_strict(src.get(s, False))
+                           for s in BUILTIN_SOURCES}
+        status = cfg.schema_status
+        cfg = cfg.clamp()
+        cfg.schema_status = status
+        return cfg, status
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d.pop("schema_status", None)
+        d["version"] = CONFIG_VERSION
+        # 固定键序，便于测试与人工检查
+        order = ["version", "enabled", "require_consumer_alive", "sources",
+                 "rounds_per_store", "session_idle_minutes", "poll_interval_s",
+                 "backfill_interval_s", "max_turn_chars", "max_session_bytes",
+                 "max_inbox_bytes"]
+        return {k: d[k] for k in order if k in d}
+
+    def save(self, path: Path) -> None:
+        """原子写（调用方必须已持有 policy.lock）。"""
+        fileops.atomic_write_json(Path(path), self.to_dict())
+
+    # ------------------------------------------------------------ 修改入口
+    def update(self, enabled: bool | None = None,
+               rounds: int | None = None) -> "ListenConfig":
+        """UI 修改入口：只改全局开关与轮数；来源经 set_source 单独改。"""
+        if enabled is not None:
+            self.enabled = bool(enabled)
+        if rounds is not None:
+            self.rounds_per_store = int(rounds)
+        return self.clamp()
+
+    def set_source(self, agent: str, enabled: bool) -> "ListenConfig":
+        """只改一个来源开关。"""
+        key = normalize_agent(agent)
+        self.sources[key] = bool(enabled)
+        return self

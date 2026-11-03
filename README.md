@@ -4,10 +4,12 @@
 > 立项 2026-09-21 ｜ 当前：多版本迭代评测阶段
 
 一套**与底层 LLM 解耦**的记忆中间层，覆盖记忆五能力（积累 / 更新 / 检索 / 复用 / 遗忘），
-以 **5 个渐进版本**实现并通过 **LongMemEval Oracle 500 题**统一基准做可复现评估，
+以多个渐进版本实现并通过 **LongMemEval Oracle 500 题**统一基准做可复现评估，
 每次迭代只改一个变量，逐版本归因增益（详见 [ITERATIONS.md](ITERATIONS.md)）。
 
 ## 版本总览
+
+2026-11-03 工程收尾：MCP、CLI、GUI 和公开 Python API 共享记忆内核，补齐来源上下文、安装入口与资源释放。详见 [最新技术栈与交付报告](reports/closure-engineering-report-2026-11-03.md)；[11 月 2 日输入改造报告](reports/input-kernel-tech-stack-2026-11-02.md)保留为历史记录。下表分数为历史版本结果；新版尚未取得新的全量 Oracle 官方裁判得分。
 
 | 版本 | 一句话 | 写入 | 检索 | 读取 | 状态 |
 |---|---|---|---|---|---|
@@ -24,11 +26,12 @@
 ᶻ = 智谱口径（glm-5.3-flash 答题/判分，难题路由 glm-5.3），官方 grader prompt；
 另有口径D（DeepSeek）快照：V1 0.714 / V2 0.696。正式得分由项目组以 GPT-4o judge 统一复跑。
 
-## 🧭 小白三步接入（推荐新手）
+## 🧭 小白快速上手（推荐新手，三步接入 + 可选监听）
 
 1. **双击 `LMem桌面版.bat`** —— 首次运行自动安装依赖，打开原生桌面应用（也可以用 `启动记忆系统.bat` 走浏览器版）；
 2. **导入记忆**：启动系统后到「记忆库」页点「载入示例记忆」（也可以粘贴你自己的对话）；无 API 也能完整体验（默认离线演示连接）；
-3. **连接 AGENT**：到「接入」页一键接入 **Claude Code / Claude Desktop / Cursor / Codex CLI / OpenCode / Trae / ZCode**（或任意自定义 mcp.json 路径）——自动检测配置文件、合并写入、写前备份，重启 AGENT 后即可直接说“帮我记住……”“我之前说过什么？”。
+3. **连接 AGENT**：到「接入」页一键接入 **Claude Code / Claude Desktop / Cursor / Codex CLI / OpenCode / Trae / ZCode**（或任意自定义 mcp.json 路径）——自动检测配置文件、合并写入、写前备份，重启 AGENT 后即可直接说“帮我记住……”“我之前说过什么？”；
+4. **主动监听（可选，两层开关默认全关）**：到「监听」页先**允许来源**、再开**总开关**（有隐私确认），并可给 ZCode / Claude Code **安装监听 hook**（安装不代替你开关）；hook 来源对话全自动被动记录、按设定轮数（默认 5 轮）存入长期记忆，其余 AGENT 走 MCP `listen_turn` 工具或 REST `POST /api/listen/turn` **主动上报**（一律归入 custom 来源，不采纳上报方自填的 Agent 名）。
 
 自定义 API：桌面版「连接」页可新建任意 OpenAI 兼容 / Anthropic 协议的连接（Base URL、模型名、密钥，密钥支持 `ENV:变量名` 引用不落明文），并带连接测试。命令行等价操作是 `run.bat connect cursor` / `run.bat connect codex` / `run.bat connect all`，`run.bat connect status` 查看状态。
 
@@ -47,8 +50,30 @@ scripts\install.bat --with-web --with-agent --data    # Windows
 ./scripts/install.sh --with-web --with-agent --data   # Linux/macOS
 ```
 
-`--with-web`（Gradio GUI + REST）、`--with-agent`（MCP）、`--data`（下载 15MB Oracle
-数据集）为可选附加；基础依赖 8 个纯 Python 包。
+安装器通过 `pip install -e ".[可选组]"` 安装项目；所有 Python 依赖只在
+`pyproject.toml` 定义。基础安装包含 CLI 与共享内核，不下载 GPU 模型。
+
+| 安装选项 | `pyproject.toml` 可选组 | 用途 |
+|---|---|---|
+| `--with-web` | `ui,api` | Gradio Web GUI + REST |
+| `--with-agent` | `mcp` | MCP stdio 服务 |
+| `--with-desktop` | `desktop` | pywebview 桌面窗口 |
+| `--with-embeddings` | `embeddings` | CPU 嵌入；首次使用可能下载模型 |
+| `--dev` | `dev` | 测试与构建工具 |
+| `--data` | — | 下载 LongMemEval Oracle 数据集 |
+| `--with-gpu-embed` | — | 显式下载 4B 模型；Windows 同时下载 llama.cpp |
+
+Linux/macOS 的 GPU 服务需另备本平台的 llama.cpp。`--no-gpu-embed` 保留兼容，
+基础安装本就关闭 GPU 下载。无需模型的首次验证：
+
+```text
+run.bat --llm mock --embed none demo
+# Linux/macOS: bash run.sh --llm mock --embed none demo
+```
+
+也可以在已有环境直接运行 `python -m pip install -e ".[mcp,api,desktop]"`。
+安装后提供 `lmem`、`lmem-mcp`、`lmem-desktop` 三个命令；它们通过共享工厂构造同一个
+`InteractiveMemory` 内核。`run.bat` / `run.sh` 是源码仓库兼容入口。
 
 ### 2️⃣ 启动方式总览（协议 × 嵌入档位矩阵）
 
@@ -59,22 +84,23 @@ run.bat [全局参数] <命令>            # Windows（Linux/macOS: ./run.sh）
   --llm {mock,openai,anthropic}  LLM 协议（默认自动探测：有 Key=openai，无=mock）
   --llm-model M / --llm-url URL  覆盖模型与端点
   --api-key KEY 或 ENV:NAME      密钥
-  --embed {qwen4b,small,auto,none,zhipu,onnx,onnx_sub}
-       qwen4b  默认：GPU Qwen3-Embedding-4B（安装脚本默认下载；先 scripts/start_embed_server.bat 启动）
+  --embed {qwen4b,qwen8b,small,auto,none,zhipu,onnx,onnx_sub}
+       qwen4b  CLI 默认：GPU Qwen3-Embedding-4B（需显式安装并启动嵌入服务）
        small   bge-small-en-v1.5（66MB 量化 ONNX，CPU 子进程；认为 4B 开销过大时的显式降级档）
        auto    探测：GPU 服务在线用 qwen4b，离线自动降级 small
        none    纯词法 BM25（零模型）
        zhipu   智谱 embedding-3 API（需 ZHIPU_EMBED_KEY）
 
-命令：demo / chat / serve / api / mcp / eval / judge / probe
+命令：demo / chat / ingest / serve / api / mcp / connect / listen / eval / judge / probe
 ```
 
 | 场景 | 命令 |
 |---|---|
-| 无 API 离线演示 | `run.bat --llm mock demo` |
+| 无 API、无嵌入模型演示 | `run.bat --llm mock --embed none demo` |
 | OpenAI 兼容协议对话 | `run.bat --llm openai chat` |
 | Anthropic 协议对话 | `run.bat --llm anthropic --llm-model claude-sonnet-4-20250514 chat` |
-| **Web GUI**（+REST AGENT 端点） | `run.bat serve --llm openai --embed qwen4b --api` |
+| **Web GUI**（+REST AGENT 端点） | `run.bat --llm openai --embed qwen4b serve --api` |
+| 保留对话上下文的导入 | `run.bat --llm mock --embed none ingest --file dialogue.txt --conversation-id family` |
 | GPU 嵌入服务 | `scripts\start_embed_server.bat`（Qwen3-Embedding-4B，端口 8322） |
 | LongMemEval 评测 | `run.bat eval -- --system v7 --backend zhipu` |
 | 官方口径判分 | `run.bat judge runs/v5/hyp_v5_full_zh_qe4b.jsonl` |
@@ -92,10 +118,21 @@ run.bat [全局参数] <命令>            # Windows（Linux/macOS: ./run.sh）
 | **MCP** | `run.bat mcp` 启动 stdio 服务；Claude Desktop / Cursor 配置见 GUI「Agent 接入」页 |
 | **OpenAI 兼容** | AGENT 侧把 `POST /chat` 作为工具调用，或在系统提示注入检索结果 |
 
+全局参数须放在子命令前。CLI 默认 `qwen4b`、直接 MCP 启动默认 `small`、桌面使用已保存配置；
+共享内核不强制覆盖这些启动偏好。基础安装可明确选择 `none`。
+
+状态目录：`LMEM_DATA_DIR` 可统一指定可写数据根；源码运行默认仓库 `runs/`，
+wheel 安装默认用户应用数据目录。`LMEM_STORE` 单独覆盖数据库，`LMEM_LISTEN_DIR`
+单独覆盖监听目录。`LMEM_ASSET_ROOT` 指向存有 `.tools/`、`.models/` 的资产根，
+模型资产和运行日志可放在不同磁盘。
+
 ## 架构（共享平台 + 可替换策略）
 
 ```
 src/lmem/                    # 平台层（各版本共享）
+├── runtime.py               # CLI / MCP / GUI 共享配置与内核工厂
+├── memory/input_pipeline.py # 原文保留、结构边界、预算窗口和重叠上下文
+├── memory/sources.py        # 原文版本、抽取尝试、来源引用与待解析输入
 ├── memory/schema.py         # 记忆卡：双时间轴 valid_from/to + observed_at，失效不删除
 ├── memory/store.py          # SQLite + 进程内 BM25（Okapi，中英混合分词+轻词干化）
 ├── llm/client.py            # OpenAI 兼容后端（DeepSeek/GLM/本地 llama-server）+ Mock
@@ -111,6 +148,12 @@ scripts/ + run.py            # 评测驱动与统一入口
 runs/                        # 各版本 JSONL / records / 判分结果
 ```
 
+工程自检：`python -m pytest tests -q`，`python -m build --wheel`，
+`python scripts/check_wheel_install.py --wheel-dir dist`。最后一步会建立干净虚拟环境、
+真正安装 wheel，并在源码目录之外检查 CLI、MCP、共享内核和桌面静态资源；
+需要安装包下载网络，不调用模型 API。CI 在 Windows/Linux 的 Python 3.10、3.12 上运行。
+这些检查不替代 Oracle 全量官方裁判评分。
+
 ## 与 LongMemEval 的关系（诚信声明）
 
 - 数据与判分协议来自官方 [xiaowu0162/LongMemEval](https://github.com/xiaowu0162/LongMemEval)：
@@ -124,7 +167,7 @@ runs/                        # 各版本 JSONL / records / 判分结果
 | 文档 | 内容 |
 |---|---|
 | [docs/架构设计文档.md](docs/架构设计文档.md) | **架构图、记忆数据模型、写入/更新/检索/遗忘流程、选型理由与已知局限**（交付物 #2） |
-| [docs/接口文档.md](docs/接口文档.md) | **全部公开接口**：平台层/共享层/版本层/交互门面/REST/MCP/autoconfig/评测协议（解耦重构后） |
+| [docs/接口文档.md](docs/接口文档.md) | 当前接口、共享内核、来源数据、REST/MCP 与评测协议 |
 | [docs/使用说明书.md](docs/使用说明书.md) | **详尽使用说明书**：安装/三种入口/桌面版与Web GUI/Agent接入/记忆管理/模型切换/评测复现/FAQ |
 | [ITERATIONS.md](ITERATIONS.md) | **每次迭代的技术栈选择理由、被否方案、得分与失败模式** |
 | [research/](research/) | 立项调研（基准/开源仓库/论文/幻觉抑制/harness 设计） |

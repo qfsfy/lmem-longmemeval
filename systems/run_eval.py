@@ -27,6 +27,11 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--cos-min", type=float, default=0.0, help="v2 稠密通道拒答阈值")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--workers", type=int, default=3, help="答题并发线程（限流严格的后端用 2）")
+    ap.add_argument("--arm", default="a0", choices=["a0", "a1", "a2"],
+                    help="V8 协议臂：a0=legacy（默认） a1=citation-control a2=decay")
+    ap.add_argument("--decay", action="store_true", help="V8 强度衰减重排（默认关闭）")
+    ap.add_argument("--decay-temperature-days", type=float, default=None)
+    ap.add_argument("--capacity", type=int, default=400, help="V8 card capacity per Oracle history; 0 disables eviction")
     args = ap.parse_args(argv)
 
     load_env()
@@ -85,27 +90,29 @@ def main(argv: list[str] | None = None) -> None:
     elif args.system == "v6":
         from systems.archive.v6_optimized import run as run_v6
         if args.backend == "zhipu":
-            from systems.config import zhipu_flagship_config
             run_v6(questions, out, tag=tag, model_cfg=model_cfg,
                    flagship_cfg=zhipu_flagship_config(), **common)
         else:
             run_v6(questions, out, tag=tag, model_cfg=model_cfg, **common)
     elif args.system == "v8":
+        # design §5.1：官方 records 只来自 systems/runner.py 的 V8 链；
+        # 修复：删除历史遗留的“V8 之后同 tag 再跑 run_v6 覆盖 hyp/records”问题
         from systems.v8 import run as run_v8
+        from lmem.memory.strength import load_decay_config
         flagship = None
         if args.backend == "zhipu":
             flagship = zhipu_flagship_config()
         elif args.backend == "deepseek":
             from systems.config import make_reasoner_cfg
             flagship = make_reasoner_cfg(model_cfg)
+        arm = args.arm
         run_v8(questions, out, tag=tag, model_cfg=model_cfg,
-               flagship_cfg=flagship, **common)
-        if args.backend in ("zhipu", "deepseek"):
-            flagship = zhipu_flagship_config() if args.backend == "zhipu" else None
-            run_v6(questions, out, tag=tag, model_cfg=model_cfg,
-                   flagship_cfg=flagship, **common)
-        else:  # local：无旗舰路由
-            run_v6(questions, out, tag=tag, model_cfg=model_cfg, flagship_cfg=None, **common)
+               flagship_cfg=flagship,
+               use_citations=arm in ("a1", "a2"),
+               decay_cfg=load_decay_config(
+                   enabled=(arm == "a2" or args.decay),
+                   temperature_days=args.decay_temperature_days),
+               arm=arm, data_path=args.data, capacity=args.capacity, **common)
 
 
 if __name__ == "__main__":

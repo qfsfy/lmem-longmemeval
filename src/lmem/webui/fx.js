@@ -7,15 +7,14 @@
 //     <b data-fx-load>1,284</b>            settles once when the page opens
 //     <a data-fx-host> … <b data-fx>16</b>  settles every data-fx inside when pointed at / focused
 //     <a data-fx-host="k"> … <b data-fx-of="k">  the same, for matching data-fx-of anywhere
-//   Theme switch, pointer parallax, sheets and dialogs, toasts, removing a row,
-//   and "done" on a button: see each function below.
+//   Theme switch, sheets and dialogs, and "done" on a button: see each
+//   function below.
 //
 //   import { wireReadouts, wireTheme } from './fx.js'; wireReadouts(); wireTheme();
 
 const still = matchMedia('(prefers-reduced-motion: reduce)');
 const running = new WeakMap();
 const MECH = 'cubic-bezier(0.7, 0, 0.2, 1)';
-const SNAP = 'cubic-bezier(0.16, 1, 0.3, 1)';
 
 const stand = (ch) => {
   if (/\d/.test(ch)) return String(Math.floor(Math.random() * 10));
@@ -124,16 +123,6 @@ export function wireTheme(root = document, { reveal = true } = {}) {
   sync();
 }
 
-// Pointer parallax: sets --mx / --my (-0.5…0.5) on the element as the pointer moves over it.
-export function wireParallax(el) {
-  if (!el || !matchMedia('(prefers-reduced-motion: no-preference) and (hover: hover)').matches) return;
-  el.addEventListener('pointermove', (e) => {
-    const box = el.getBoundingClientRect();
-    el.style.setProperty('--mx', ((e.clientX - box.left) / box.width - 0.5).toFixed(3));
-    el.style.setProperty('--my', ((e.clientY - box.top) / box.height - 0.5).toFixed(3));
-  });
-}
-
 // Waits for the CSS animation an element just started, or not at all when
 // motion is off or nothing runs.
 const settled = (el) =>
@@ -171,36 +160,6 @@ export function wireDialogs(root = document) {
       if (c) closeDialog(d, c.value || c.dataset.close || '');
     });
   });
-}
-
-// A toast: one line on a dark bar, held for `ms`, then wiped away.
-export function toast(text, ms = 2000) {
-  const el = document.createElement('div');
-  el.className = 'ef-toast';
-  el.setAttribute('role', 'status');
-  el.textContent = text;
-  (document.querySelector('.ef') ?? document.body).append(el);
-  setTimeout(async () => {
-    el.classList.add('is-closing');
-    await settled(el);
-    el.remove();
-  }, ms);
-  return el;
-}
-
-// Removing a row from a list: it wipes out to the right (200ms mech), then the
-// rows below close the gap by sliding up (200ms snap). Only transforms move.
-export async function removeRow(row) {
-  if (still.matches) return row.remove();
-  row.classList.add('ef-out-wipe');
-  await settled(row);
-  const after = [];
-  for (let n = row.nextElementSibling; n; n = n.nextElementSibling) after.push([n, n.getBoundingClientRect().top]);
-  row.remove();
-  for (const [n, top] of after) {
-    const dy = top - n.getBoundingClientRect().top;
-    if (dy) n.animate([{ transform: `translateY(${dy}px)` }, { transform: 'none' }], { duration: 200, easing: SNAP });
-  }
 }
 
 // "Done" on a button after it worked: yellow passes once through it, and the

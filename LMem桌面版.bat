@@ -1,4 +1,5 @@
 @echo off
+setlocal DisableDelayedExpansion
 chcp 65001 >nul
 set PYTHONIOENCODING=utf-8
 title LMem Desktop (Endfield UI)
@@ -12,5 +13,7 @@ if not exist .venv\Scripts\python.exe (
     exit /b 1
   )
 )
-.venv\Scripts\python.exe -m lmem.desktop
-if errorlevel 1 pause
+".venv\Scripts\python.exe" -m lmem.desktop %*
+set "LMEM_EXIT=%errorlevel%"
+if not "%LMEM_EXIT%"=="0" pause
+exit /b %LMEM_EXIT%

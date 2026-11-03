@@ -100,46 +100,56 @@ def run(questions: list[dict], out_dir: str | Path, tag: str = "v5",
     elif reasoner_cfg is None:
         reasoner_cfg = make_reasoner_cfg(chat_cfg)
     backend = OpenAICompatBackend()
+    try:
 
-    if limit:
-        questions = questions[:limit]
-    groups = group_by_haystack(questions)
+        if limit:
+            questions = questions[:limit]
+        groups = group_by_haystack(questions)
 
-    def build_group(g):
-        store = MemoryStore(":memory:")
-        atoms = AtomStore(store)
-        # 与 V3 共享抽取磁盘缓存（V3 建过缓存则此处零 LLM 成本）
-        from systems.write import extract_group_cached
-        extracted = extract_group_cached(backend, chat_cfg, g)
-        for s, atom_dicts in zip(g["sessions"], extracted):
-            atoms.apply_atoms(s, atom_dicts)
-        index = DenseIndex()
-        index.add(store.all_cards())
-        return store, index
+        def build_group(g):
+            from contextlib import ExitStack
+            with ExitStack() as resources:
+                store = resources.enter_context(MemoryStore(":memory:"))
+                atoms = AtomStore(store)
+                # 与 V3 共享抽取磁盘缓存（V3 建过缓存则此处零 LLM 成本）
+                from systems.write import extract_group_cached
+                extracted = extract_group_cached(backend, chat_cfg, g)
+                from lmem.memory.grounding import contextual_episodes
+                ordered = sorted(zip(g["sessions"], extracted), key=lambda pair: pair[0].date)
+                for session, _ in ordered:
+                    atoms.sources.capture(session, contextual_episodes(session), record_attempts=False)
+                for session, atom_dicts in ordered:
+                    atoms.apply_atoms_with_stats(session, atom_dicts, sources_captured=True)
+                index = resources.enter_context(DenseIndex())
+                index.add(store.all_cards())
+                resources.pop_all()
+                return store, index
 
-    def answer_one(ctx, q):
-        store, index = ctx
-        try:
-            ans, meta = answer_v5(store, index, backend, chat_cfg, reasoner_cfg,
-                                  q["question"], q.get("question_date"))
-        except Exception as e:
-            ans = "I don't have that information in my memory."
-            meta = {"qtype": "error", "error": str(e)[:200]}
-        return ans, meta
+        def answer_one(ctx, q):
+            store, index = ctx
+            try:
+                ans, meta = answer_v5(store, index, backend, chat_cfg, reasoner_cfg,
+                                      q["question"], q.get("question_date"))
+            except Exception as e:
+                ans = "I don't have that information in my memory."
+                meta = {"qtype": "error", "error": str(e)[:200]}
+            return ans, meta
 
-    t0 = time.time()
-    records, usage_total = run_pipeline(
-        groups, build_group, answer_one, out_dir, tag, workers=workers)
-    n_recovered = sum(1 for r in records if r.get("recovered"))
+        t0 = time.time()
+        records, usage_total = run_pipeline(
+            groups, build_group, answer_one, out_dir, tag, workers=workers)
+        n_recovered = sum(1 for r in records if r.get("recovered"))
 
-    summary = {"tag": tag, "n_questions": len(records),
-               "recovered_from_abstain": n_recovered,
-               "elapsed_s": round(time.time() - t0, 1), "usage": usage_total,
-               "qtype_dist": dict(Counter(r["question_type"] for r in records))}
-    (out_dir / f"run_summary_{tag}.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(json.dumps(summary, ensure_ascii=False))
-    return summary
+        summary = {"tag": tag, "n_questions": len(records),
+                   "recovered_from_abstain": n_recovered,
+                   "elapsed_s": round(time.time() - t0, 1), "usage": usage_total,
+                   "qtype_dist": dict(Counter(r["question_type"] for r in records))}
+        (out_dir / f"run_summary_{tag}.json").write_text(
+            json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
+        print(json.dumps(summary, ensure_ascii=False))
+        return summary
+    finally:
+        backend.close()
 
 
 def main() -> None:

@@ -16,13 +16,20 @@ Claude Desktop / Cursor 配置示例（claude_desktop_config.json）：
 （实际接入无需手写——桌面版「接入」页或 `run.bat connect <agent>` 一键完成）
 
 提供工具：
-    add_memory(text, date?)      写入记忆（自动抽取/分层/索引，带原子数反馈与降级告警）
-    search_memory(query, k?)     检索相关记忆
+    add_memory(text, date?)      写入记忆（自动抽取/分层/索引；返回本次**落库**原子数
+                                 与提示——抽取条数可能更高，去重/墓碑会让落库数小于抽取数；
+                                 含 info/warning 与降级告警）
+    search_memory(query, k?)     检索相关记忆（返回 search_id + 结构化结果，供 touch 回告）
+    touch_memories(sid, ids)     引用即强化：回告实际引用的卡（LRU 白名单，限当次搜索子集）
     answer_question(question)    让记忆系统回答问题（带证据与拒答门控）
     memory_stats()               记忆库统计（含 LLM 降级状态）
     api_status()                 查询 LLM/嵌入端点可用性（限流/余额/网络分类诊断）
-    delete_memory(card_id)       删除单卡（先确认）
+    delete_memory(card_id)       删除派生单卡及证据链接（保留原始会话）
     set_memory_validity(id, a)   手动失效/恢复单卡（双时间轴入口）
+    forget(request, ...)         自然语言遗忘（默认 dry_run 预览；软失效可恢复）
+    forget_confirm(token, ...)   确认执行遗忘计划（token/approval_hash 校验）
+    restore_memory(...)          恢复被遗忘的卡（按请求 id 或卡 id，二选一）
+    listen_turn(role, content)   主动监听：上报一轮对话文本（攒够用户设定轮数自动存记忆）
 
 错误暴露约定：所有工具在 API 层失败时返回以 [API_ERROR] 开头的文本（含分类
 与处置建议），agent 应原样转告用户，不要静默吞掉。
@@ -32,6 +39,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 from pathlib import Path
 
 # 自举：独立以 `python -m lmem.mcp_server` 启动时，确保 src 与仓库根可导入
@@ -43,87 +51,215 @@ for _p in (str(_ROOT / "src"), str(_ROOT)):
 
 def _load_repo_env() -> None:
     """agent 拉起的子进程没有 .env 里的密钥——启动时补读（不覆盖已有变量）。"""
-    env_file = _ROOT / ".env"
-    if not env_file.exists():
-        return
-    for line in env_file.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        os.environ.setdefault(k.strip(), v.strip())
+    from systems.config import load_env
+    load_env(_ROOT / ".env")
 
 
-def main(argv: list[str] | None = None) -> None:
+class SearchWhitelist:
+    """外部 search_id 白名单（design §3.3）：有界 LRU + TTL + 逐对一次 touch。
+
+    - 最近 8 个 search_id → {ordered_ids, created_at}，TTL 1800 秒；
+    - touch_memories：ids 必须为该搜索子集、去重后 ≤20；
+      每个 (search_id, card_id) 只允许成功 touch 一次（重复 already_touched）；
+    - 支持"搜索 A→搜索 B→综合两轮回告"：A 未过期仍有效。
+    """
+
+    def __init__(self, capacity: int = 8, ttl_s: float = 1800.0) -> None:
+        self.capacity = capacity
+        self.ttl_s = ttl_s
+        self._entries: dict[str, dict] = {}   # 有序：最早在前
+        self._touched: set[tuple[str, str]] = set()
+
+    def put(self, ordered_ids: list[str]) -> str:
+        import secrets as _secrets
+        import time as _time
+        sid = "sr-" + _secrets.token_hex(8)
+        self._entries[sid] = {"ids": list(ordered_ids), "created_at": _time.time()}
+        while len(self._entries) > self.capacity:     # LRU 淘汰最旧
+            self._entries.pop(next(iter(self._entries)))
+        return sid
+
+    def get(self, search_id: str) -> list[str] | None:
+        import time as _time
+        entry = self._entries.get(search_id)
+        if entry is None:
+            return None
+        if _time.time() - entry["created_at"] > self.ttl_s:
+            self._entries.pop(search_id, None)
+            return None
+        return entry["ids"]
+
+    def touch(self, memory, search_id: str, card_ids: list[str]) -> dict:
+        ids = list(dict.fromkeys(card_ids))[:20] if card_ids else []
+        allowed = self.get(search_id)
+        out = {"touched": 0, "already_touched": 0, "rejected": 0, "unknown": 0}
+        if allowed is None:
+            out["rejected"] = len(ids)
+            out["reason"] = "unknown_or_expired_search_id"
+            return out
+        subset = [i for i in ids if i in set(allowed)]
+        out["rejected"] = len(ids) - len(subset)
+        fresh, seen_again = [], 0
+        for cid in subset:
+            if (search_id, cid) in self._touched:
+                seen_again += 1
+            else:
+                fresh.append(cid)
+        out["already_touched"] = seen_again
+        if fresh:
+            res = memory.store.touch(fresh)
+            out["touched"] = res["touched"]
+            out["unknown"] = res["unknown"]
+            for cid in fresh:
+                self._touched.add((search_id, cid))
+        return out
+
+
+class LazyMemory:
+    """构造失败（写锁风暴超出重试预算等）时的延迟门面。
+
+    评审 Bug1/Bug2：MCP 首启时若记忆库被监听写入风暴长期持锁，构造抛
+    DatabaseBusy；此前异常直接冒出 main() → 进程死 → zcode 判启动失败。
+    这里先让 stdio 服务就绪，每次工具调用前尝试重建；未恢复前抛带
+    memory_unavailable 标记的可重试错误，恢复后自动透明切回真实门面。
+    """
+
+    def __init__(self, factory, initial_error: Exception) -> None:
+        self._factory = factory
+        self._error = initial_error
+        self._real = None
+        self._closed = False
+        self._lock = threading.Lock()
+
+    def _resolve(self):
+        if self._closed:
+            raise RuntimeError("Memory service is closed")
+        if self._real is not None:
+            return self._real
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Memory service is closed")
+            if self._real is None:
+                try:
+                    self._real = self._factory()
+                except Exception as exc:  # noqa: BLE001 - 保持可重试语义
+                    self._error = exc
+                    raise RuntimeError(
+                        f"memory_unavailable（可重试）：初始化仍未完成 "
+                        f"{type(exc).__name__}: {str(exc)[:160]}") from exc
+        return self._real
+
+    def close(self):
+        # Closing an unresolved proxy must never construct a memory merely to
+        # release it, especially when startup failed because the store was busy.
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            real = self._real
+        if real is not None:
+            real.close()
+
+    def __getattr__(self, name):
+        return getattr(self._resolve(), name)
+
+
+def main(argv: list[str] | None = None, *, config=None) -> None:
+    from lmem.runtime import RuntimeConfig
+    _load_repo_env()
+    config = config or RuntimeConfig.from_env()
     if "--selfcheck" in (argv if argv is not None else sys.argv[1:]):
         # 自检：不启动 stdio 循环，仅验证记忆系统可构造、工具可注册
         import json as _json
-        from systems.interactive import EmbedChoice, InteractiveMemory, LLMChoice
-        tier = os.environ.get("LMEM_EMBED", "none")
+        tier = config.embed_tier
         if tier in ("qwen4b", "qwen8b"):
             from lmem import embedlaunch
-            ok, msg = embedlaunch.ensure(tier)
+            ok, msg = embedlaunch.ensure(
+                tier, log=lambda msg: print(msg, file=sys.stderr, flush=True))
             if not ok:
                 print(f"[lmem-mcp] 嵌入服务自动启动失败：{msg}；自检降级 small",
                       file=sys.stderr, flush=True)
                 tier = "small"
-        memory = InteractiveMemory(
-            llm=LLMChoice(protocol=os.environ.get("LMEM_LLM", "mock")),
-            embed=EmbedChoice(tier=tier))
-        st = memory.stats()
-        tools = ["add_memory", "search_memory", "answer_question",
-                 "memory_stats", "api_status", "delete_memory",
-                 "set_memory_validity"]
-        # F3 加固：真实探一次 LLM 端点（提前暴露 429/402/模型名错），仅非 mock 时
-        health = {}
-        if os.environ.get("LMEM_LLM", "mock") != "mock":
-            try:
-                from systems.health import check_llm
-                c = memory.llm_choice
-                memory._model_cfg()
-                r = memory._resolved_cache
-                h = check_llm(c.protocol, r.get("base_url"), r.get("key"),
-                              r.get("model"))
-                health = h.as_dict()
-            except Exception as e:  # noqa: BLE001
-                health = {"status": "probe_failed", "detail": str(e)[:80]}
-        print(_json.dumps({"ok": True, "tools": tools, "cards": st["cards"],
-                           "llm": st["llm"], "embed": st["embed"],
-                           "requested_embed": os.environ.get("LMEM_EMBED", "none"),
-                           "llm_health": health}, ensure_ascii=False))
-        return
+        memory = config.create_memory(embed_tier=tier)
+        try:
+            st = memory.stats()
+            tools = ["add_memory", "search_memory", "touch_memories",
+                     "answer_question", "memory_stats", "api_status",
+                     "delete_memory", "purge_session", "set_memory_validity",
+                     "forget", "forget_confirm", "restore_memory", "listen_turn"]
+            # F3 加固：真实探一次 LLM 端点（提前暴露 429/402/模型名错），仅非 mock 时
+            health = {}
+            if config.protocol != "mock":
+                try:
+                    from systems.health import check_llm
+                    c = memory.llm_choice
+                    memory._model_cfg()
+                    r = memory._resolved_cache
+                    h = check_llm(c.protocol, r.get("base_url"), r.get("key"),
+                                  r.get("model"))
+                    health = h.as_dict()
+                except Exception as e:  # noqa: BLE001
+                    health = {"status": "probe_failed", "detail": str(e)[:80]}
+            print(_json.dumps({"ok": True, "tools": tools, "cards": st["cards"],
+                               "llm": st["llm"], "embed": st["embed"],
+                               "requested_embed": config.embed_tier,
+                               "llm_health": health}, ensure_ascii=False))
+            return
+        finally:
+            memory.close()
     try:
         from mcp.server.fastmcp import FastMCP
     except ImportError:
-        raise SystemExit("MCP 服务需要安装: pip install -r requirements-agent.txt")
+        raise SystemExit('MCP 服务需要安装: pip install "lmem[mcp]"')
 
-    from systems.interactive import (EmbedChoice, InteractiveMemory, LLMChoice)
-
-    _load_repo_env()
     # 记忆库默认落在仓库 runs/ 下（与桌面版/CLI 共享同一份记忆），
     # 不依赖 agent 启动时的当前目录；可用 LMEM_STORE 覆盖。
-    default_store = str(Path(__file__).resolve().parents[2] /
-                        "runs" / "interactive.sqlite3")
-    embed_tier = os.environ.get("LMEM_EMBED", "small")
-    # qwen 档需要本地 GPU 嵌入服务：MCP 被独立拉起时外部服务未必在线，
-    # 这里自动拉起（复用桌面版同一模块；已在线则原样返回）。
+    default_store = config.store_path
+    embed_tier = config.embed_tier
+    # qwen 档需要本地 GPU 嵌入服务：MCP 被独立拉起时外部服务未必在线。
+    # Bug2 修复：GPU 首次装载 30-180s 绝不能计入 MCP 启动/握手预算（zcode
+    # 超时判失败后进程滞留 stdio 循环成僵尸）——服务已在线才用 qwen 档；
+    # 未在线则**后台线程**拉起（供之后的进程使用），本进程立即降级 small，
+    # 保证 mcp.run 秒级可达。任何人类可读日志只进 stderr（stdout 是 stdio
+    # 传输的 JSON-RPC 载荷，污染即握手失败）。
     if embed_tier in ("qwen4b", "qwen8b"):
         from lmem import embedlaunch
-        ok, msg = embedlaunch.ensure(embed_tier)
-        if not ok:
-            # 服务起不来：降级 small 保住 MCP 连接（宁可降级也不让 agent 侧
-            # connection closed），并在工具输出里如实说明。
-            print(f"[lmem-mcp] 嵌入服务自动启动失败：{msg}；降级 small", flush=True)
-            embed_tier = "small"
-    memory = InteractiveMemory(
-        llm=LLMChoice(protocol=os.environ.get("LMEM_LLM", "mock"),
-                      model=os.environ.get("LMEM_LLM_MODEL") or None,
-                      base_url=os.environ.get("LMEM_LLM_URL") or None,
-                      api_key=os.environ.get("LMEM_API_KEY") or None),
-        embed=EmbedChoice(tier=embed_tier),
-        store_path=os.environ.get("LMEM_STORE") or default_store,
-    )
 
+        def _embed_log(msg: str) -> None:
+            print(msg, file=sys.stderr, flush=True)
+
+        if embedlaunch.healthy(embed_tier, timeout=0.5):
+            pass   # 已在线：直接用该档（ensure 也只会原样返回）
+        else:
+            threading.Thread(
+                target=lambda tier=embed_tier: embedlaunch.ensure(tier, log=_embed_log),
+                daemon=True, name="lmem-embed-launch").start()
+            _embed_log("[lmem-mcp] 嵌入服务未在线，已转后台拉起（GPU 装载约 "
+                       "30-90 秒，日志 runs/embed_server.log）；本次降级 small，"
+                       "下次启动自动用回 qwen 档")
+            embed_tier = "small"
+    def _build_memory():
+        return config.create_memory(embed_tier=embed_tier)
+
+    try:
+        memory = _build_memory()
+    except Exception as exc:  # noqa: BLE001 - 启动期绝不让 MCP 进程死掉
+        # 评审 Bug1/Bug2：全新库首启 + 监听写入风暴持锁超过重试预算时，
+        # 构造会抛 DatabaseBusy。stdio 服务照常就绪（工具调用时再重试初始化），
+        # 否则异常冒出 main() → zcode 判启动失败 → 僵尸进程。
+        print(f"[lmem-mcp] 记忆系统初始化未完成（{type(exc).__name__}: "
+              f"{str(exc)[:160]}）；服务先就绪，工具调用时自动重试",
+              file=sys.stderr, flush=True)
+        memory = LazyMemory(_build_memory, exc)
+
+    try:
+        _serve_mcp(memory, config, default_store, FastMCP)
+    finally:
+        memory.close()
+
+
+def _serve_mcp(memory, config, default_store, FastMCP) -> None:
+    """Register tools and run the server while main owns the kernel lifetime."""
     def _api_error_text(exc: Exception, action: str) -> str:
         """把一切"用户可通过配置解决"的失败翻译成 agent 可读、可转述的
         诊断文本（分类 + 具体配置建议）。绝不静默吞错。
@@ -136,14 +272,25 @@ def main(argv: list[str] | None = None) -> None:
         cls = type(exc).__name__
         msg = str(exc)
         detail = msg[:160]
-        st = memory.stats()
-        degraded = st.get("degraded_to", "")
+        try:
+            st = memory.stats()
+            degraded = st.get("degraded_to", "")
+        except Exception:  # noqa: BLE001 - 记忆库尚不可用时不掩盖原始错误
+            degraded = ""
 
         def _wrap(kind: str, advice: str) -> str:
             extra = f"（已自动降级 {degraded}，本次{action}可能仍部分成功）" if degraded else ""
             return (f"[API_ERROR:{kind}] {cls}: {detail}{extra}\n"
                     f"建议（请转告用户）：{advice}")
 
+        # 写入风暴/初始化未完成（显著优先于"未知错误"：可重试，不是配置问题）
+        if ("database is locked" in msg or "DatabaseBusy" in cls
+                or "memory_unavailable" in msg):
+            return _wrap("写锁繁忙",
+                         "记忆库正被其他进程写入（监听回填/桌面写入风暴）。"
+                         "稍后重试同一操作即可；期间请勿连续重试。"
+                         "若持续超过 1 分钟，检查桌面版/监听 consumer 是否在"
+                         "回填大批会话。")
         # 嵌入服务类（GPU 服务未启动 / 档位不可用）
         if "嵌入服务未启动" in msg or "embed" in cls.lower():
             return _wrap("嵌入服务",
@@ -190,40 +337,178 @@ def main(argv: list[str] | None = None) -> None:
                      "若持续出现请把上方错误信息反馈给用户/开发者。")
 
     mcp = FastMCP("lmem-memory")
+    _whitelist = SearchWhitelist()
+
+    # 主动监听：MCP 侧上报通道（与 hook 写同一个 spool；消费在桌面版/lmem listen）。
+    # 根目录与身份都经唯一 resolver / 归一化：LMEM_AGENT 只是归组标签，不是认证。
+    from lmem.listener.paths import resolve_listen_root
+    from lmem.listener.config import normalize_agent
+    _listen_root = resolve_listen_root(store_path=config.store_path, env=os.environ,
+                                      default_store=default_store)
+    _agent_tag = normalize_agent(os.environ.get("LMEM_AGENT") or "custom")
 
     @mcp.tool()
-    def add_memory(text: str, date: str = "") -> str:
-        """写入一条或多条长期记忆。空行分段=多会话；可用 "YYYY-MM-DD | 内容" 指定会话日期。
+    def listen_turn(role: str, content: str, session_id: str = "") -> str:
+        """主动监听模式：上报一轮对话文本（role=user 或 assistant），按用户设定轮次自动存记忆。
 
-        返回写入原子数；若 LLM 不可用会自动降级（备用供应商→规则情景卡），
-        降级信息会出现在返回文本中——请如实转告用户，不要重试超过一次。
+        用户在桌面版「监听」页开启主动监听并允许本来源后，系统每攒够设定轮数
+        （默认 5 轮）自动提取并保存长期记忆。建议每个回合按实际说话方各调用一次：
+        用户提问后 role=user；你回复完成后 role=assistant。
+        若本来源已安装 hook 通道（hook 在每回合原生上报同一对话），本工具会
+        跳过不重复记录——同一对话只允许一个上报通道，防止双写重复入库。
+        未开启监听或本来源未启用时本次不记录（返回提示，不算错误）；
+        本工具必定秒回，不会阻塞对话。
+        """
+        from lmem.listener import fileops, spool
+        from lmem.listener.config import ListenConfig
+        role_n = role.strip().lower()
+        if role_n not in ("user", "assistant"):
+            return "[API_ERROR:参数] role 必须是 user 或 assistant。"
+        # 原文完整进入 spool；容量不足由 spool 明确拒绝，不能静默截断尾部。
+        cfg, _st = ListenConfig.load_with_status(_listen_root / "config.json")
+        # 双通道互斥（评审 Bug3 根因）：hook 已安装且该来源开启时，hook 已在
+        # 每回合原生上报同一对话；MCP 再报就是同一对话的第二份 spool。消费者
+        # 侧账本虽能兜底，但源头不双写才是根治。
+        if cfg.capture_allowed(_agent_tag):
+            state = fileops.load_state(_listen_root / "state.json")
+            meta = state.get("source_meta") if isinstance(
+                state.get("source_meta"), dict) else {}
+            hook_on = bool((meta.get(_agent_tag) or {}).get("hook_installed_at"))
+            if hook_on:
+                return ("此来源已安装 hook 通道并在每回合原生上报，本通道不重复"
+                        "记录（同一对话只保留一份）。")
+        result = spool.append_event_result(_listen_root, {
+            "ts": spool.now_ts(), "agent": _agent_tag, "channel": "mcp",
+            "session_id": (session_id or "").strip()[:64] or "mcp",
+            "event": "turn", "role": role_n,
+            "content": content or ""},
+            wait_budget_s=spool.CHANNEL_BUDGET_S)
+        if result.accepted:
+            return f"已上报 1 条 {role_n} 文本。"
+        if result.reason == "disabled":
+            return ("监听未开启：本次未记录。可请用户在 LMem 桌面版「监听」页"
+                    "打开总开关并允许本 Agent 来源。")
+        if result.reason == "source_disabled":
+            return ("此来源未启用：本次未记录。可请用户在 LMem 桌面版「监听」页"
+                    "允许本 Agent 来源。")
+        if result.reason == "config_unsupported":
+            return ("监听配置为未知新版本：请先从桌面版或 CLI 完成配置迁移/升级，"
+                    "本次未记录。")
+        if result.reason in ("session_capacity", "inbox_capacity"):
+            return ("上报被容量护栏丢弃（收件箱或单会话超容量），本次不监听；"
+                    "可提醒用户检查 runs/listener/。")
+        return (f"上报暂存失败（{result.reason}），本次不监听；"
+                "可提醒用户稍后重试或检查 runs/listener/hook.log。")
+
+    @mcp.tool()
+    def add_memory(text: str, date: str = "", conversation_id: str = "") -> str:
+        """写入一条或多条长期记忆；可用 "YYYY-MM-DD | 内容" 指定会话日期。
+
+        同一对话的多次写入可传相同 conversation_id，以补全此前的指代；不同对话使用不同值。
+
+        返回本次**落库**原子数（atoms_added）与提示；抽取条数（atoms_extracted）
+        可能更高，去重/墓碑会让落库数小于抽取数。LLM 不可用会自动降级
+        （备用供应商→规则情景卡），info/warning 与降级信息都会出现在返回文本中
+        ——请如实转告用户，不要重试超过一次。
         """
         try:
-            out = memory.ingest_text(text, date or None)
+            out = (memory.ingest_text(text, date or None, conversation_id=conversation_id)
+                   if conversation_id else memory.ingest_text(text, date or None))
         except Exception as exc:  # noqa: BLE001 - 暴露给 agent
             return _api_error_text(exc, "写入")
-        msg = (f"已写入 {out['sessions']} 个会话，新增 {out.get('atoms', 0)} 条记忆原子，"
+        msg = (f"已写入 {out['sessions']} 个会话，"
+               f"落库 {out.get('atoms_added', 0)} 条记忆原子"
+               f"（抽取 {out.get('atoms', 0)} 条），"
                f"记忆库现有 {out['cards']} 张卡片。")
-        st = memory.stats()
-        if st.get("degraded_to"):
-            msg += f"（⚠ 当前经备用供应商 {st['degraded_to']} 写入）"
+        # §3.9 评审第 11 条：用本次 out 的局部 trace，不用 stats() 的全局值
+        if out.get("degraded_to"):
+            msg += f"（当前经备用供应商 {out['degraded_to']} 写入）"
+        if out.get("info"):
+            msg += "\n" + str(out["info"])[:400]
         if out.get("warning"):
-            msg += "\n" + out["warning"]
+            msg += "\n⚠ " + str(out["warning"])[:400]
         return msg
 
     @mcp.tool()
     def search_memory(query: str, k: int = 8) -> str:
-        """按语义+关键词检索记忆库，返回最相关的记忆条目。"""
+        """按语义+关键词检索记忆库（当前有效记忆，排除已失效/已遗忘）。
+
+        返回 JSON：{"search_id": "...", "results": [{id, kind, date, content, score}]}。
+        引用了某些条目时，请随后调用 touch_memories(search_id, [id...]) 回告
+        （只传实际引用的 id，最多 20 个）——这是"引用即强化"管道的信用分配。
+        search_id 30 分钟内有效，支持"搜索 A→搜索 B→综合两轮回告"。
+        """
+        import json as _json
         try:
             rows = memory.search(query, k)
         except Exception as exc:  # noqa: BLE001
             return _api_error_text(exc, "检索")
         if not rows:
             return "记忆库中没有匹配的记忆。"
-        return "\n".join(
-            f"[{i}] (id={r['id']}{' · 已失效' if r.get('valid_to') else ''} "
-            f"{r['date']}) {r['content']}"
-            for i, r in enumerate(rows, 1))
+        sid = _whitelist.put([r["id"] for r in rows])
+        return _json.dumps({"search_id": sid, "results": [
+            {"id": r["id"], "kind": r["kind"], "date": r["date"],
+             "content": r["content"], "score": r["score"]} for r in rows
+        ]}, ensure_ascii=False)
+
+    @mcp.tool()
+    def touch_memories(search_id: str, card_ids: list[str]) -> str:
+        """引用即强化：回告刚才 search_memory 结果中实际被引用的卡 id。
+
+        规则（防滥用）：card_ids 必须是该 search_id 结果的子集、去重后至多 20 个；
+        每个 (search_id, card_id) 只允许成功 touch 一次，重复返回 already_touched；
+        search_id 未知/过期（30 分钟）拒绝。跨搜索 id、未知 id 分项回报。
+        """
+        try:
+            out = _whitelist.touch(memory, search_id, card_ids)
+        except Exception as exc:  # noqa: BLE001
+            return _api_error_text(exc, "强化回告")
+        return (f"已强化 {out['touched']} 张卡（access_count+1、last_accessed 更新）；"
+                f"already_touched={out['already_touched']}，rejected={out['rejected']}，"
+                f"unknown_id={out['unknown']}。")
+
+    @mcp.tool()
+    def forget(request: str, request_type: str = "factual",
+               dry_run: bool = True) -> str:
+        """自然语言遗忘：按请求定位记忆并软失效（不物理删除、可恢复）。
+
+        默认 dry_run=true 只返回预览（候选卡+证据跨度+token）；确认后用
+        forget_confirm 执行。request_type ∈ factual|temporal|replacement。
+        返回 status：dry_run/needs_confirmation（带 token，5 分钟内确认，最多 3 次）、
+        no_match、already_forgotten、broad_request（范围过宽，请改窄）。
+        """
+        import json as _json
+        try:
+            out = memory.forget(request, request_type, dry_run=dry_run)
+        except Exception as exc:  # noqa: BLE001
+            return _api_error_text(exc, "遗忘预览")
+        return _json.dumps(out, ensure_ascii=False, default=str)
+
+    @mcp.tool()
+    def forget_confirm(token: str, approved_ids: list[str] | None = None,
+                       approval_hash: str = "") -> str:
+        """确认执行遗忘计划。approved_ids 可取消子集（必须是预览 selected 的子集）；
+        approval_hash 传预览返回值以防漂移。过期/重用/越界均拒绝。"""
+        import json as _json
+        try:
+            out = memory.forget_confirm(token, approved_ids,
+                                        approval_hash or None)
+        except Exception as exc:  # noqa: BLE001
+            return _api_error_text(exc, "遗忘执行")
+        return _json.dumps(out, ensure_ascii=False, default=str)
+
+    @mcp.tool()
+    def restore_memory(request_id: str = "", card_id: str = "") -> str:
+        """恢复被遗忘的记忆：request_id 与 card_id 恰传一个（双空/双给均拒绝）。
+        只清除遗忘标记（可及性恢复），不改动事实时间轴。"""
+        try:
+            out = memory.restore_forget(request_id=request_id or None,
+                                        card_id=card_id or None)
+        except Exception as exc:  # noqa: BLE001
+            return _api_error_text(exc, "恢复")
+        if out["status"] == "restored":
+            return f"已恢复 {len(out['restored'])} 张卡（request {out['request_id']}）。"
+        return f"恢复未执行：{out['status']}（{out.get('reason_code', '')}）"
 
     @mcp.tool()
     def answer_question(question: str, as_of: str = "") -> str:
@@ -237,9 +522,10 @@ def main(argv: list[str] | None = None) -> None:
             ev = "；".join(f"[{e['cite']}] {e['content'][:60]}"
                           for e in out["evidence"][:3])
             head += f"\n依据：{ev}"
-        st = memory.stats()
-        if st.get("degraded_to"):
-            head += f"\n（⚠ 经备用供应商 {st['degraded_to']} 生成）"
+        # §3.9 第 5 条：只在本次确有生成（generated=True）且生成走了备用时
+        # 追加该行；拒答/早退一律省略，不回落 stats()（旧降级不得冒充本次生成）
+        if out.get("generated") and out.get("degraded_to"):
+            head += f"\n（经备用供应商 {out['degraded_to']} 生成）"
         return head
 
     @mcp.tool()
@@ -258,14 +544,30 @@ def main(argv: list[str] | None = None) -> None:
     def delete_memory(card_id: str) -> str:
         """删除指定 id 的记忆卡（id 可从 search_memory 返回或 memory_stats 查询获得）。
 
-        用于用户要求"忘掉某条记忆"或纠正错误记忆；删除不可恢复，请先向用户确认。
+        只删除派生卡及其证据链接，原始会话仍保留。纠错可用本工具；用户要求
+        忘记事实时使用 forget，删除原文及依赖记录时先预览 purge_session。
         """
         try:
             ok = memory.delete_card(card_id)
         except Exception as exc:  # noqa: BLE001
             return _api_error_text(exc, "删除")
-        return (f"已删除记忆卡 {card_id}。" if ok
+        return (f"已删除记忆卡 {card_id}；原始会话仍保留。" if ok
                 else f"未找到 id 为 {card_id} 的记忆卡。")
+
+    @mcp.tool()
+    def purge_session(session_id: str, execute: bool = False) -> str:
+        """Preview source-session deletion by default. After reviewing the preview,
+        execute=true permanently removes its original text and derived records.
+        This also removes cross-session cards that depend on the deleted source.
+        """
+        if not isinstance(execute, bool):
+            return "execute must be a boolean"
+        try:
+            out = memory.purge_session(session_id, preview=not execute)
+            import json
+            return json.dumps(out, ensure_ascii=False)
+        except Exception as exc:
+            return _api_error_text(exc, "purge")
 
     @mcp.tool()
     def set_memory_validity(card_id: str, active: bool) -> str:

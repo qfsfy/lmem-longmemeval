@@ -92,7 +92,6 @@ def check_llm(protocol: str, base_url: str | None, api_key: str | None,
     import urllib.request
     import urllib.error
 
-    key = api_key[4:] if api_key.startswith("ENV:") and False else api_key
     if api_key.startswith("ENV:"):
         import os
         key = os.environ.get(api_key[4:]) or ""

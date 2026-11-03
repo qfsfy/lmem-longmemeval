@@ -34,9 +34,9 @@ gate:
 
 retriever:
   bm25_top_k: 24
-  final_top_k: 8
   as_of_filter: true               # 按问题时间只召回“当时仍有效”的记忆
   profile_max: 5
 
 writer:
   supersede_on_conflict: true      # 同主体同谓词新值 → 旧卡失效（保留历史版本）
+  capacity: 400                    # 设为 null 可关闭历史卡容量淘汰

@@ -17,7 +17,13 @@ import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-_STATE = Path(__file__).resolve().parents[2] / "runs" / "api_profiles.json"
+from lmem.listener.paths import data_root
+
+_STATE: Path | None = None  # Optional explicit override used by isolated integrations.
+
+
+def _state_path() -> Path:
+    return _STATE if _STATE is not None else data_root() / "api_profiles.json"
 
 PROTOCOLS = {
     "openai": "OpenAI 兼容（智谱 / DeepSeek / vLLM / Ollama …）",
@@ -110,7 +116,7 @@ EMBED_TIERS = [
 # ---------------------------------------------------------------- 持久化
 def load_state() -> dict:
     try:
-        data = json.loads(_STATE.read_text(encoding="utf-8"))
+        data = json.loads(_state_path().read_text(encoding="utf-8"))
         if isinstance(data, dict) and isinstance(data.get("profiles"), list):
             return data
     except (json.JSONDecodeError, OSError):
@@ -120,11 +126,11 @@ def load_state() -> dict:
 
 def save_state(profiles: list[Profile], active: str | None,
                embed: str = "qwen4b") -> None:
-    _STATE.parent.mkdir(parents=True, exist_ok=True)
-    _STATE.write_text(json.dumps({
+    from lmem.listener.fileops import atomic_write_json
+    atomic_write_json(_state_path(), {
         "profiles": [asdict(p) for p in profiles],
         "active": active, "embed": embed,
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    }, indent=2)
 
 
 def load_profiles() -> tuple[list[Profile], str | None, str]:

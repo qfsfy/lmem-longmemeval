@@ -20,13 +20,37 @@ from __future__ import annotations
 from typing import Optional
 
 
-def create_app(memory) -> "FastAPI":  # noqa: F821
+def create_app(memory, *, owns_memory: bool = False) -> "FastAPI":  # noqa: F821
     from fastapi import FastAPI, Header, HTTPException
+    from lmem.mcp_server import SearchWhitelist
 
-    app = FastAPI(title="LMem Memory API",
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            yield
+        finally:
+            if owns_memory:
+                memory.close()
+
+    app = FastAPI(lifespan=lifespan, title="LMem Memory API",
                   description="长交互式AI记忆系统 —— AGENT 接入端点",
                   version="1.0.0")
     token = os.environ.get("LMEM_API_TOKEN", "")
+    _whitelist = SearchWhitelist()
+
+    @app.middleware("http")
+    async def _local_host_guard(request, call_next):
+        # 与 desktop._trusted 同规则：Host 非本机 → 拒绝（防 DNS rebinding/跨站）。
+        # testserver 是 FastAPI TestClient 的默认 Host，仅供测试放行。
+        from fastapi.responses import JSONResponse
+        port = os.environ.get("LMEM_API_PORT", "8000")
+        host = (request.headers.get("host") or "").lower()
+        if host not in (f"127.0.0.1:{port}", f"localhost:{port}",
+                        f"[::1]:{port}", "testserver"):
+            return JSONResponse(status_code=403, content={"detail": "forbidden host"})
+        return await call_next(request)
 
     def _auth(authorization: str) -> None:
         if token and authorization != f"Bearer {token}":
@@ -43,9 +67,9 @@ def create_app(memory) -> "FastAPI":  # noqa: F821
         return out
 
     @app.get("/api-status")
-    def api_status():
-        """API 可用性详报（限流/余额/密钥/网络分类 + 降级链）。"""
-        _auth(None) if False else None
+    def api_status(authorization: Optional[str] = Header(default=None)):
+        """API 可用性详报（限流/余额/密钥/网络分类 + 降级链）。与其余端点同口径鉴权。"""
+        _auth(authorization)
         return memory.api_health()
 
     @app.get("/stats")
@@ -56,10 +80,14 @@ def create_app(memory) -> "FastAPI":  # noqa: F821
     @app.post("/memory/add")
     def memory_add(payload: dict, authorization: Optional[str] = Header(default=None)):
         _auth(authorization)
-        text = (payload or {}).get("text", "").strip()
-        if not text:
+        text = (payload or {}).get("text", "")
+        if not isinstance(text, str) or not text.strip():
             raise HTTPException(status_code=400, detail="text is required")
-        return memory.ingest_text(text, payload.get("date"))
+        conversation_id = payload.get("conversation_id") or ""
+        if not isinstance(conversation_id, str):
+            raise HTTPException(status_code=422, detail="conversation_id must be a string")
+        return (memory.ingest_text(text, payload.get("date"), conversation_id=conversation_id)
+                if conversation_id else memory.ingest_text(text, payload.get("date")))
 
     @app.post("/memory/search")
     def memory_search(payload: dict, authorization: Optional[str] = Header(default=None)):
@@ -71,7 +99,50 @@ def create_app(memory) -> "FastAPI":  # noqa: F821
             k = int(payload.get("k", 8))
         except (TypeError, ValueError):
             raise HTTPException(status_code=422, detail="k must be an integer")
-        return {"query": q, "results": memory.search(q, k)}
+        rows = memory.search(q, k)
+        sid = _whitelist.put([r["id"] for r in rows])
+        return {"query": q, "search_id": sid, "results": rows}
+
+    @app.post("/memory/touch")
+    def memory_touch(payload: dict, authorization: Optional[str] = Header(default=None)):
+        """引用即强化（REST 同口径）：回告 search_id 结果中实际引用的卡。"""
+        _auth(authorization)
+        sid = (payload or {}).get("search_id", "").strip()
+        ids = payload.get("card_ids") or []
+        if not sid or not isinstance(ids, list):
+            raise HTTPException(status_code=400, detail="search_id 与 card_ids 列表必填")
+        return _whitelist.touch(memory, sid, ids)
+
+    @app.post("/memory/forget")
+    def memory_forget(payload: dict, authorization: Optional[str] = Header(default=None)):
+        """自然语言遗忘（默认 dry_run 预览优先）。"""
+        _auth(authorization)
+        req = (payload or {}).get("request", "").strip()
+        if not req:
+            raise HTTPException(status_code=400, detail="request is required")
+        return memory.forget(req, (payload or {}).get("request_type", "factual"),
+                             dry_run=bool(payload.get("dry_run", True)))
+
+    @app.post("/memory/forget/confirm")
+    def memory_forget_confirm(payload: dict,
+                              authorization: Optional[str] = Header(default=None)):
+        _auth(authorization)
+        token = (payload or {}).get("token", "").strip()
+        if not token:
+            raise HTTPException(status_code=400, detail="token is required")
+        return memory.forget_confirm(token, payload.get("approved_ids"),
+                                     payload.get("approval_hash") or None)
+
+    @app.post("/memory/restore")
+    def memory_restore(payload: dict, authorization: Optional[str] = Header(default=None)):
+        """恢复遗忘（request_id XOR card_id）。"""
+        _auth(authorization)
+        rid = (payload or {}).get("request_id") or None
+        cid = (payload or {}).get("card_id") or None
+        if (rid is None) == (cid is None):
+            raise HTTPException(status_code=400,
+                                detail="request_id 与 card_id 恰传一个")
+        return memory.restore_forget(request_id=rid, card_id=cid)
 
     @app.post("/chat")
     def chat(payload: dict, authorization: Optional[str] = Header(default=None)):
@@ -88,7 +159,20 @@ def create_app(memory) -> "FastAPI":  # noqa: F821
         cid = (payload or {}).get("id", "").strip()
         if not cid:
             raise HTTPException(status_code=400, detail="id is required")
-        return {"ok": memory.delete_card(cid)}
+        return {"ok": memory.delete_card(cid), "source_retained": True,
+                "note": "Only the derived card is removed; use /memory/purge-session for source deletion."}
+
+    @app.post("/memory/purge-session")
+    def memory_purge_session(payload: dict, authorization: Optional[str] = Header(default=None)):
+        """Preview a source purge; execute=true explicitly removes source and derived data."""
+        _auth(authorization)
+        sid = payload.get("session_id")
+        if not isinstance(sid, str) or not sid.strip():
+            raise HTTPException(status_code=400, detail="session_id is required")
+        execute = payload.get("execute", False)
+        if not isinstance(execute, bool):
+            raise HTTPException(status_code=422, detail="execute must be a boolean")
+        return memory.purge_session(sid.strip(), preview=not execute)
 
     @app.post("/memory/validity")
     def memory_validity(payload: dict, authorization: Optional[str] = Header(default=None)):
@@ -107,10 +191,16 @@ def create_app(memory) -> "FastAPI":  # noqa: F821
     return app
 
 
-def run_api(memory, host: str = "127.0.0.1", port: int = 8000) -> None:
+def create_server(memory, host: str = "127.0.0.1", port: int = 8000):
     import uvicorn
+    os.environ["LMEM_API_PORT"] = str(port)   # Host 防护中间件的比对口径
     app = create_app(memory)
-    uvicorn.run(app, host=host, port=port, log_level="warning")
+    return uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning"))
+
+
+def run_api(memory, host: str = "127.0.0.1", port: int = 8000) -> None:
+    """Run a server borrowing its memory; the calling owner controls cleanup."""
+    create_server(memory, host, port).run()
 
 
 import os  # noqa: E402  (供 create_app 内读取环境变量)

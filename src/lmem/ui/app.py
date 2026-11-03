@@ -10,8 +10,6 @@
 from __future__ import annotations
 
 import json
-import sys
-from pathlib import Path
 from typing import Optional
 
 DEMO_TEXT = """2024-01-10 | My name is Xiaoming. I live in Beijing and I work as a software engineer. I love hiking on weekends and my favorite color is blue.
@@ -39,16 +37,11 @@ def launch(memory, host: str = "127.0.0.1", port: int = 7860,
             f"curl -X POST {base}/chat -H \"Content-Type: application/json\" "
             f"-d '{{\"question\": \"What pets do I have?\"}}'"
         )
+        st = memory.stats()
+        # 展示与实际写入同构：复用 autoconfig.server_block（含监听 env 注入）
         mcp_cfg = json.dumps({
-            "mcpServers": {
-                "lmem-memory": {
-                    "command": sys.executable.replace("\\", "/"),
-                    "args": ["-m", "lmem.mcp_server"],
-                    "env": {"LMEM_LLM": memory.stats()["llm"],
-                            "LMEM_EMBED": memory.stats()["embed"]},
-                    "cwd": str(Path.cwd()).replace("\\", "/"),
-                }
-            }
+            "mcpServers": {"lmem-memory": autoconfig.server_block(
+                llm=st["llm"], embed=st["embed"])}
         }, ensure_ascii=False, indent=2)
         return curl, mcp_cfg
 
@@ -59,12 +52,15 @@ def launch(memory, host: str = "127.0.0.1", port: int = 7860,
                 f"**LLM** {st['llm']} ｜ **嵌入** {st['embed']} ｜ 运行 {st.get('uptime_s', 0)}s")
 
     def _memory_table(query: str = "") -> list:
+        """管理视图（design §8.3）：显式 include_invalid=True（可见失效/遗忘卡，
+        状态来自 card_status 统一派生，禁止 bool(valid_to) 推断 forgotten）。"""
         if query.strip():
-            rows = memory.search(query, 20)
-            return [[r["id"], r["kind"], r["date"], r["content"][:160], r["score"]]
+            rows = memory.search(query, 20, include_invalid=True)
+            return [[r["id"], r["kind"], r["date"], r["content"][:160],
+                     r.get("status", "active"), r["score"]]
                     for r in rows]
         cards = memory.store.all_cards()
-        return [[c.id, c.kind, c.valid_from, c.content[:160], ""]
+        return [[c.id, c.kind, c.valid_from, c.content[:160], c.card_status, ""]
                 for c in cards[-50:]][::-1]
 
     def refresh_table(query: str = ""):
@@ -108,8 +104,15 @@ def launch(memory, host: str = "127.0.0.1", port: int = 7860,
         if not text.strip():
             return "⚠️ 请先粘贴会话文本。", _memory_table(), _stats_md()
         out = memory.ingest_text(text, date.strip() or None)
-        return (f"✅ 已导入 {out['sessions']} 个会话，记忆库现有 {out['cards']} 张卡片。",
-                _memory_table(), _stats_md())
+        # P2-9：成功提示后展示 info/warning（落库口径 atoms_added）
+        msg = (f"✅ 已导入 {out['sessions']} 个会话，"
+               f"落库 {out.get('atoms_added', out.get('atoms', 0))} 条原子，"
+               f"记忆库现有 {out['cards']} 张卡片。")
+        if out.get("info"):
+            msg += f"\nℹ️ {out['info']}"
+        if out.get("warning"):
+            msg += f"\n⚠️ {out['warning']}"
+        return msg, _memory_table(), _stats_md()
 
     def do_reset():
         memory.reset()
@@ -158,7 +161,7 @@ def launch(memory, host: str = "127.0.0.1", port: int = 7860,
 
             with gr.Tab("🧠 记忆库"):
                 search = gr.Textbox(label="搜索记忆", placeholder="关键词/短语后回车")
-                table = gr.Dataframe(headers=["id", "kind", "日期", "内容", "分数"],
+                table = gr.Dataframe(headers=["id", "kind", "日期", "内容", "状态", "分数"],
                                      wrap=True, value=_memory_table())
                 with gr.Row():
                     search2_btn = gr.Button("🔍 搜索")
@@ -235,5 +238,8 @@ def launch(memory, host: str = "127.0.0.1", port: int = 7860,
         api_btn.click(_api_status_md, None, api_out)
         demo.load(_stats_md, None, stats_md)
 
-    demo.launch(server_name=host, server_port=port, inbrowser=True, share=share,
-                show_error=True, quiet=False)
+    try:
+        demo.launch(server_name=host, server_port=port, inbrowser=True, share=share,
+                    show_error=True, quiet=False)
+    finally:
+        demo.close()  # The CLI owns the borrowed memory, including its REST peer.

@@ -1,0 +1,646 @@
+"""Durable source text, episode provenance and unresolved input for the shared kernel.
+
+Raw sources are not a second retrieval index. Context reads respect forgetting and
+are restricted to the same conversation, or to evidence of visible memory cards.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import replace
+from functools import wraps
+from .schema import Session, Turn, fact_tokens, card_fact_key
+from .timebase import parse_day, today_iso
+from .input_pipeline import SourceSpan, source_span, slice_span
+
+SOURCE_TABLES = ("source_messages", "source_spans", "source_episodes",
+                 "memory_evidence", "pending_inputs", "source_revisions", "source_heads",
+                 "source_episode_attempts", "source_forget_barriers")
+FORGET_BARRIER_DDL = """CREATE TABLE IF NOT EXISTS source_forget_barriers(
+ request_id TEXT NOT NULL, card_id TEXT NOT NULL, fact_key TEXT NOT NULL,
+ message_id TEXT NOT NULL, PRIMARY KEY(request_id,card_id,message_id)
+)"""
+SOURCE_DDL = """
+CREATE TABLE IF NOT EXISTS source_messages(
+ message_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, conversation_id TEXT,
+ date TEXT NOT NULL, turn_index INTEGER NOT NULL, role TEXT NOT NULL,
+ content TEXT NOT NULL, captured_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_source_conversation ON source_messages(conversation_id, date);
+CREATE TABLE IF NOT EXISTS source_revisions(
+ revision_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, conversation_id TEXT,
+ date TEXT NOT NULL, message_ids TEXT NOT NULL,
+ captured_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS source_heads(
+ session_id TEXT PRIMARY KEY, revision_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS source_spans(
+ source_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, start INTEGER, end INTEGER
+);
+CREATE TABLE IF NOT EXISTS source_episodes(
+ episode_id TEXT PRIMARY KEY, session_id TEXT, boundary_reason TEXT,
+ span_ids TEXT, context_ids TEXT, status TEXT DEFAULT 'captured',
+ revision_id TEXT, current_attempt_id TEXT
+);
+CREATE TABLE IF NOT EXISTS source_episode_attempts(
+ attempt_id TEXT PRIMARY KEY, episode_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+ context_ids TEXT NOT NULL, status TEXT DEFAULT 'captured',
+ captured_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS memory_evidence(
+ card_id TEXT, source_id TEXT, quote_start INTEGER, quote_end INTEGER,
+ PRIMARY KEY(card_id, source_id, quote_start, quote_end)
+);
+CREATE TABLE IF NOT EXISTS pending_inputs(
+ pending_id TEXT PRIMARY KEY, session_id TEXT, conversation_id TEXT,
+ quote TEXT, reason TEXT, status TEXT DEFAULT 'pending'
+);
+"""
+
+
+def capture_forget_barrier(conn, card, request_id: str, fact_key: str) -> None:
+    """Called inside the store forget transaction; no nested transaction or commit.
+
+    Block each whole source message containing forgotten evidence. This prevents
+    a different slice of the same turn from disclosing the forgotten statement.
+    Card/message links survive later physical card removal; restores can remove
+    barriers using (request_id, card_id), without releasing sibling forgotten cards.
+    """
+    conn.execute(FORGET_BARRIER_DDL)
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "source_messages" not in tables:
+        return
+    mids = set()
+    if {"memory_evidence", "source_spans"} <= tables:
+        mids.update(r[0] for r in conn.execute(
+            "SELECT s.message_id FROM memory_evidence e JOIN source_spans s"
+            " ON s.source_id=e.source_id WHERE e.card_id=?", (card.id,)))
+    if not mids:
+        mids.update(r[0] for r in conn.execute(
+            "SELECT message_id FROM source_messages WHERE session_id=?"
+            " AND turn_index BETWEEN ? AND ?",
+            (card.session_id, card.turn_start, card.turn_end)))
+    for mid in mids:
+        conn.execute("INSERT OR IGNORE INTO source_forget_barriers VALUES(?,?,?,?)",
+                     (request_id, card.id, fact_key, mid))
+
+
+def _source_write(method):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        return self.store.run_write(lambda: method(self, *args, **kwargs))
+    return wrapped
+
+
+def message_id(session: Session, index: int) -> str:
+    turn = session.turns[index]
+    raw = json.dumps([session.session_id, session.date, index, turn.role, turn.content],
+                     ensure_ascii=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+class SourceRepository:
+    def __init__(self, store):
+        self.store = store
+        self._initialize()
+
+    @_source_write
+    def _initialize(self):
+        store = self.store
+        with store._lock:
+            store.conn.executescript(SOURCE_DDL)
+            store.conn.execute(FORGET_BARRIER_DDL)
+            columns = {r[1] for r in store.conn.execute("PRAGMA table_info(source_episodes)")}
+            for column in ("revision_id", "current_attempt_id"):
+                if column not in columns:
+                    store.conn.execute(f"ALTER TABLE source_episodes ADD COLUMN {column} TEXT")
+            self._migrate_unambiguous_sources()
+            with store.conn:
+                for card in store.all_cards():
+                    if card.forget_request_id:
+                        capture_forget_barrier(store.conn, card, card.forget_request_id, card_fact_key(card))
+
+    @staticmethod
+    def _revision_id(session: Session, ids: list[str]) -> str:
+        identity = json.dumps([session.session_id, session.conversation_id,
+                               session.date, ids], ensure_ascii=False)
+        return hashlib.sha256(identity.encode()).hexdigest()
+
+    def _set_revision(self, session: Session, ids: list[str], *, replace_head: bool) -> str:
+        revision = self._revision_id(session, ids)
+        self.store.conn.execute(
+            "INSERT OR IGNORE INTO source_revisions"
+            "(revision_id,session_id,conversation_id,date,message_ids) VALUES(?,?,?,?,?)",
+            (revision, session.session_id, session.conversation_id, session.date,
+             json.dumps(ids)))
+        action = "REPLACE" if replace_head else "IGNORE"
+        self.store.conn.execute(
+            f"INSERT OR {action} INTO source_heads(session_id,revision_id) VALUES(?,?)",
+            (session.session_id, revision))
+        return revision
+
+    def _migrate_unambiguous_sources(self) -> None:
+        """Old source tables lack session boundaries for amended revisions.
+
+        Migrate only a contiguous snapshot with one message per turn. Ambiguous
+        histories remain stored for evidence/audit but cannot become context until
+        their complete session is captured again; never synthesize a mixed revision.
+        """
+        with self.store.conn:
+            ids = self.store.conn.execute(
+                "SELECT DISTINCT m.session_id FROM source_messages m LEFT JOIN source_heads h"
+                " ON h.session_id=m.session_id WHERE h.session_id IS NULL").fetchall()
+            for (sid,) in ids:
+                rows = self.store.conn.execute(
+                    "SELECT message_id,date,conversation_id,turn_index FROM source_messages"
+                    " WHERE session_id=? ORDER BY turn_index", (sid,)).fetchall()
+                if ([row[3] for row in rows] != list(range(len(rows)))
+                        or len({(row[1], row[2]) for row in rows}) != 1):
+                    continue
+                self._set_revision(Session(sid, rows[0][1], conversation_id=rows[0][2] or ""),
+                                   [row[0] for row in rows], replace_head=False)
+
+    @_source_write
+    def capture(self, session: Session, episodes, *, record_attempts: bool = True) -> None:
+        """Save every original character before any model call; immutable by hash."""
+        sessions = {s.session_id: s for s in [*session.context, session]}
+        with self.store._lock, self.store.conn:
+            for s in sessions.values():
+                ids = [message_id(s, i) for i in range(len(s.turns))]
+                for i, turn in enumerate(s.turns):
+                    self.store.conn.execute(
+                        "INSERT OR IGNORE INTO source_messages"
+                        "(message_id,session_id,conversation_id,date,turn_index,role,content)"
+                         " VALUES(?,?,?,?,?,?,?)", (ids[i], s.session_id,
+                        s.conversation_id, s.date, i, turn.role, turn.content))
+                # Historical evidence may be an earlier revision. Capturing it
+                # must not roll back another session's current revision.
+                self._set_revision(s, ids, replace_head=s.session_id == session.session_id)
+                if s.session_id == session.session_id:
+                    stale = self.store.conn.execute(
+                        "SELECT pending_id,quote FROM pending_inputs WHERE session_id=?"
+                        " AND status='pending'", (s.session_id,)).fetchall()
+                    for pending_id, quote in stale:
+                        if not any(quote in turn.content for turn in s.turns):
+                            self.store.conn.execute(
+                                "UPDATE pending_inputs SET status='superseded' WHERE pending_id=?",
+                                (pending_id,))
+            for ep in episodes:
+                for span in [*ep.context_spans, *ep.spans]:
+                    if span.message_id:
+                        # A bounded historical fragment never becomes a whole
+                        # message or changes the head of a stored source revision.
+                        row = self.store.conn.execute(
+                            "SELECT session_id,turn_index,role,content FROM source_messages WHERE message_id=?",
+                            (span.message_id,)).fetchone()
+                        if (row is None or row[:3] != (span.session_id, span.turn_index, span.role)
+                                or row[3][span.start:span.end] != span.text):
+                            raise ValueError("historical source span does not match durable source")
+                        self.store.conn.execute("INSERT OR IGNORE INTO source_spans VALUES(?,?,?,?)",
+                            (span.source_id, span.message_id, span.start, span.end))
+                        continue
+                    s = sessions.get(span.session_id)
+                    if s is None:
+                        continue
+                    self.store.conn.execute(
+                        "INSERT OR IGNORE INTO source_spans VALUES(?,?,?,?)",
+                        (span.source_id, message_id(s, span.turn_index), span.start, span.end))
+                if not record_attempts:
+                    continue  # Provenance persistence is not evidence of a model call.
+                revision = self._revision_id(session,
+                    [message_id(session, i) for i in range(len(session.turns))])
+                context_ids = json.dumps([s.source_id for s in ep.context_spans])
+                identity = json.dumps([revision, ep.episode_id, context_ids])
+                attempt_id = hashlib.sha256(identity.encode()).hexdigest()
+                self.store.conn.execute(
+                    "INSERT OR IGNORE INTO source_episode_attempts"
+                    "(attempt_id,episode_id,revision_id,context_ids) VALUES(?,?,?,?)",
+                    (attempt_id, ep.episode_id, revision, context_ids))
+                self.store.conn.execute(
+                    "INSERT INTO source_episodes"
+                    "(episode_id,session_id,boundary_reason,span_ids,context_ids,revision_id,current_attempt_id)"
+                    " VALUES(?,?,?,?,?,?,?) ON CONFLICT(episode_id) DO UPDATE SET"
+                    " context_ids=excluded.context_ids,revision_id=excluded.revision_id,"
+                    " current_attempt_id=excluded.current_attempt_id,"
+                    " status=(SELECT status FROM source_episode_attempts WHERE attempt_id=excluded.current_attempt_id)",
+                    (ep.episode_id, session.session_id, ep.boundary_reason,
+                     json.dumps([s.source_id for s in ep.spans]), context_ids,
+                     revision, attempt_id))
+
+    def capture_episode(self, session: Session, episode) -> None:
+        """Record the exact context selected for a model call, including read retries."""
+        self.capture(session, [episode])
+
+    @_source_write
+    def record_evidence(self, card_id: str, refs: list[dict]) -> None:
+        with self.store._lock, self.store.conn:
+            for ref in refs:
+                if self.store.conn.execute("SELECT 1 FROM source_spans WHERE source_id=?",
+                                           (ref["source_id"],)).fetchone():
+                    self.store.conn.execute(
+                        "INSERT OR IGNORE INTO memory_evidence VALUES(?,?,?,?)",
+                        (card_id, ref["source_id"], ref["start"], ref["end"]))
+                    # Only a grounded record covering the pending quote resolves it.
+                    self.store.conn.execute(
+                        "UPDATE pending_inputs SET status='resolved' WHERE session_id=?"
+                        " AND quote=? AND status='pending'",
+                        (ref["session_id"], ref.get("quote", "")))
+
+    @_source_write
+    def defer(self, session: Session, items: list[dict]) -> None:
+        with self.store._lock, self.store.conn:
+            for item in items:
+                quote = item.get("quote", "")
+                if not quote:
+                    continue
+                sid = item.get("session_id", session.session_id)
+                key = hashlib.sha256((sid + "\0" + quote).encode()).hexdigest()
+                self.store.conn.execute(
+                    "INSERT INTO pending_inputs(pending_id,session_id,conversation_id,quote,reason)"
+                    " VALUES(?,?,?,?,?) ON CONFLICT(pending_id) DO UPDATE SET"
+                    " reason=excluded.reason,conversation_id=excluded.conversation_id,status='pending'",
+                    (key, sid, session.conversation_id, quote, item.get("reason", "unresolved")))
+
+    @_source_write
+    def finish(self, session: Session, status: str) -> None:
+        """Finish current context snapshots for this revision, never older revisions.
+
+        Attempts identify source/context variants, not individual HTTP retries.
+        Previous context variants retain their status and their exact context IDs.
+        """
+        revision = self._revision_id(session,
+            [message_id(session, i) for i in range(len(session.turns))])
+        with self.store._lock, self.store.conn:
+            self.store.conn.execute(
+                "UPDATE source_episode_attempts SET status=? WHERE attempt_id IN"
+                " (SELECT current_attempt_id FROM source_episodes WHERE session_id=? AND revision_id=?)",
+                (status, session.session_id, revision))
+            self.store.conn.execute(
+                "UPDATE source_episodes SET status=? WHERE session_id=? AND revision_id=?",
+                (status, session.session_id, revision))
+
+    def _allowed(self, session_id: str, date: str) -> bool:
+        # Kept for complete-snapshot callers: a snapshot is safe only when every
+        # message is readable. Bounded context readers filter individual messages.
+        rows = self.store.conn.execute(
+            "SELECT message_id,content,date,turn_index FROM source_messages WHERE session_id=?",
+            (session_id,)).fetchall()
+        return not any(self._message_blocked(mid, session_id, day, index, content)
+                       for mid, content, day, index in rows)
+
+    def _message_blocked(self, mid: str, sid: str, day: str, index: int, text: str) -> bool:
+        if self.store.conn.execute(
+            "SELECT 1 FROM source_forget_barriers WHERE message_id=? LIMIT 1", (mid,)).fetchone():
+            return True
+        if self.store.conn.execute(
+            "SELECT 1 FROM cards c WHERE session_id=? AND forget_request_id IS NOT NULL"
+            " AND turn_start<=? AND turn_end>=? AND NOT EXISTS"
+            " (SELECT 1 FROM source_forget_barriers b WHERE b.card_id=c.id) LIMIT 1",
+            (sid, index, index)).fetchone():
+            return True
+        if self.store.conn.execute(
+            "SELECT 1 FROM memory_evidence e JOIN source_spans s ON e.source_id=s.source_id"
+            " JOIN cards c ON c.id=e.card_id WHERE s.message_id=?"
+            " AND c.forget_request_id IS NOT NULL LIMIT 1", (mid,)).fetchone():
+            return True
+        # Old databases may retain a tombstone after deleting its card and lack a
+        # provenance barrier. Match only this message's actual text/value; one
+        # unrelated tombstone must not close all historic conversations.
+        normalized = " ".join(fact_tokens(text))
+        for value, forgotten in self.store.conn.execute(
+                "SELECT value,forgotten_date FROM forget_tombstones t WHERE value IS NOT NULL"
+                " AND NOT EXISTS (SELECT 1 FROM source_forget_barriers b WHERE b.fact_key=t.fact_key)"):
+            cutoff, observed = parse_day(forgotten), parse_day(day)
+            if cutoff is not None and observed is not None and observed > cutoff:
+                continue
+            needle = " ".join(fact_tokens(value or ""))
+            if needle and (" " + needle + " ") in (" " + normalized + " "):
+                return True
+        return False
+
+    def _revision_spans(self, sid: str, *, revision_id: str = "", as_of: str = "",
+                        max_chars: int = 12000,
+                        required: dict[str, list[tuple[int, int]]] | None = None) -> list[SourceSpan]:
+        """Select bounded original offsets from one immutable complete revision.
+
+        Recent-context calls select tails; evidence calls center on cited offsets.
+        Long messages remain reachable without treating fragments as new sessions.
+        """
+        if max_chars <= 0:
+            return []
+        if revision_id:
+            revision = self.store.conn.execute(
+                "SELECT revision_id,date,conversation_id,message_ids FROM source_revisions"
+                " WHERE session_id=? AND revision_id=?", (sid, revision_id)).fetchone()
+        else:
+            revision = self.store.conn.execute(
+                "SELECT r.revision_id,r.date,r.conversation_id,r.message_ids FROM source_heads h"
+                " JOIN source_revisions r ON r.revision_id=h.revision_id WHERE h.session_id=?", (sid,)).fetchone()
+        if revision is None:
+            return []
+        rid, day, conv, encoded = revision
+        cutoff, observed = parse_day(as_of), parse_day(day)
+        if as_of and (cutoff is None or observed is None or observed > cutoff):
+            return []
+        mids = json.loads(encoded)
+        rows = []
+        for index, mid in enumerate(mids):
+            row = self.store.conn.execute(
+                "SELECT turn_index,role,content FROM source_messages WHERE message_id=? AND session_id=?",
+                (mid, sid)).fetchone()
+            if row is None or row[0] != index:
+                return []
+            rows.append((mid, *row))
+        if required and not set(required) <= set(mids):
+            return []
+        selected, used = [], 0
+        ordered = sorted(rows, key=lambda r: r[1], reverse=True)
+        windows = []
+        for mid, index, role, content in ordered:
+            if required and mid not in required:
+                continue
+            if not content or self._message_blocked(mid, sid, day, index, content):
+                continue
+            ranges = sorted(set(required[mid])) if required else [(-1, -1)]
+            merged = []
+            for begin, finish in ranges:
+                if required and not 0 <= begin < finish <= len(content):
+                    continue
+                if merged and begin <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], finish))
+                else:
+                    merged.append((begin, finish))
+            windows.extend((mid, index, role, content, begin, finish) for begin, finish in merged)
+        hashes = {}
+        for wi, (mid, index, role, content, anchor_start, anchor_end) in enumerate(windows):
+            if used >= max_chars:
+                break
+            room = max_chars - used
+            if required:
+                width = anchor_end - anchor_start
+                if width > room:
+                    continue
+                # Distant evidence in the same message needs separate windows;
+                # an aggregate min/max range would silently lose later quotes.
+                reserve = sum(max(0, b - a) for *_, a, b in windows[wi + 1:])
+                share = min(room, max(width, room // (len(windows) - wi)))
+                share = min(share, max(width, room - reserve))
+                start = max(0, anchor_start - min(160, (share - width) // 2))
+                end = min(len(content), start + share)
+            else:
+                end, start = len(content), max(0, len(content) - room)
+            digest = hashes.get(mid)
+            if digest is None:
+                digest = hashes[mid] = hashlib.sha256(content.encode()).hexdigest()
+            identity = "\0".join((sid, day, str(index), role, digest, str(start), str(end)))
+            selected.append(SourceSpan("span-" + hashlib.sha256(identity.encode()).hexdigest()[:24],
+                sid, index, start, end, content[start:end], role, day,
+                message_id=mid, source_hash=digest, revision_id=rid,
+                focus_start=anchor_start, focus_end=anchor_end))
+            used += end - start
+        return sorted(selected, key=lambda span: (span.turn_index, span.start))
+
+    def _load(self, ids: list[str], max_chars: int = 12000, as_of: str = "",
+              revisions: dict[str, str] | None = None) -> list[Session]:
+        out, used = [], 0
+        for sid in ids:
+            if revisions and sid in revisions:
+                revision = self.store.conn.execute(
+                    "SELECT date,conversation_id,message_ids FROM source_revisions"
+                    " WHERE session_id=? AND revision_id=?", (sid, revisions[sid])).fetchone()
+            else:
+                revision = self.store.conn.execute(
+                    "SELECT r.date,r.conversation_id,r.message_ids FROM source_heads h"
+                    " JOIN source_revisions r ON r.revision_id=h.revision_id"
+                    " WHERE h.session_id=?", (sid,)).fetchone()
+            if revision is None:
+                continue
+            day, conv, encoded_ids = revision
+            observed, cutoff = parse_day(day), parse_day(as_of)
+            if ((as_of and (cutoff is None or observed is None or observed > cutoff))
+                    or not self._allowed(sid, day)):
+                continue
+            message_ids = json.loads(encoded_ids)
+            turns = []
+            for mid in message_ids:
+                row = self.store.conn.execute(
+                    "SELECT role,content FROM source_messages WHERE message_id=? AND session_id=?",
+                    (mid, sid)).fetchone()
+                if row is None:
+                    break
+                turns.append(Turn(*row))
+            if len(turns) != len(message_ids):
+                continue  # Incomplete/corrupt snapshots are never partial context.
+            size = sum(len(turn.content) for turn in turns)
+            if used + size > max_chars:
+                continue  # Never silently clip a prior utterance.
+            out.append(Session(sid, day, turns, conversation_id=conv or ""))
+            used += size
+        return out
+
+    def context_for(self, session: Session) -> list[SourceSpan]:
+        if not session.conversation_id:
+            return []
+        with self.store._lock:
+            rows = self.store.conn.execute(
+                "SELECT h.session_id FROM source_heads h JOIN source_revisions r"
+                " ON r.revision_id=h.revision_id"
+                " WHERE r.conversation_id=? AND h.session_id<>? AND r.date<=?"
+                " ORDER BY r.date DESC,r.rowid DESC",
+                (session.conversation_id, session.session_id, session.date)).fetchall()
+            pending = self.store.conn.execute(
+                "SELECT DISTINCT p.session_id FROM pending_inputs p JOIN source_heads h"
+                " ON h.session_id=p.session_id JOIN source_revisions r ON r.revision_id=h.revision_id"
+                " WHERE r.conversation_id=? AND p.status='pending' AND p.session_id<>? AND r.date<=?"
+                " ORDER BY r.date DESC,p.rowid DESC LIMIT 2",
+                (session.conversation_id, session.session_id, session.date)).fetchall()
+            ids = list(dict.fromkeys([r[0] for r in pending] + [r[0] for r in rows]))
+            spans, used, count = [], 0, 0
+            for sid in ids:
+                found = self._revision_spans(sid, as_of=session.date, max_chars=min(4000, 12000 - used))
+                if not found:
+                    continue  # Fill from older eligible sessions when newer ones are blocked.
+                spans.extend(found)
+                used += sum(len(s.text) for s in found)
+                count += 1
+                if count >= 3 or used >= 12000:
+                    break
+            return sorted(spans, key=lambda s: (s.date, s.session_id, s.turn_index, s.start))
+
+    def lookup(self, query: str, session: Session) -> list[SourceSpan]:
+        """Read bounded supporting spans of visible cards, never mixed revisions.
+
+        Evidence can refer to an earlier source revision retained after a failed
+        amendment. Legacy/rule cards without span references may use the current
+        revision only if their verbatim content still exists in that snapshot.
+        """
+        hits = self.store.search(query, k=4, as_of=session.date)
+        out, used, selected = [], 0, set()
+        with self.store._lock:
+            for hit in hits:
+                card = hit[0] if isinstance(hit, tuple) else hit
+                evidence = self.store.conn.execute(
+                    "SELECT m.session_id,s.message_id,e.quote_start,e.quote_end FROM memory_evidence e"
+                    " JOIN source_spans s ON s.source_id=e.source_id"
+                    " JOIN source_messages m ON m.message_id=s.message_id"
+                    " WHERE e.card_id=?", (card.id,)).fetchall()
+                candidates: list[SourceSpan] = []
+                if evidence:
+                    required: dict[str, dict[str, list[tuple[int, int]]]] = {}
+                    for sid, mid, start, end in evidence:
+                        if sid != session.session_id and sid not in selected:
+                            required.setdefault(sid, {}).setdefault(mid, []).append((start, end))
+                    for sid, message_ranges in required.items():
+                        revisions = self.store.conn.execute(
+                            "SELECT revision_id,message_ids FROM source_revisions"
+                            " WHERE session_id=? ORDER BY rowid DESC", (sid,)).fetchall()
+                        for revision_id, encoded_ids in revisions:
+                            if not set(message_ranges).issubset(set(json.loads(encoded_ids))):
+                                continue
+                            loaded = self._revision_spans(sid, revision_id=revision_id,
+                                as_of=session.date, max_chars=6000 - used, required=message_ranges)
+                            if loaded:
+                                candidates.extend(loaded)
+                                break
+                elif card.session_id != session.session_id and card.session_id not in selected:
+                    needle = card.content.strip()
+                    rows = self.store.conn.execute(
+                        "SELECT r.revision_id,r.message_ids FROM source_heads h JOIN source_revisions r"
+                        " ON r.revision_id=h.revision_id WHERE h.session_id=?", (card.session_id,)).fetchone()
+                    if rows and needle:
+                        ranges = {}
+                        for mid in json.loads(rows[1]):
+                            text = self.store.conn.execute("SELECT content FROM source_messages WHERE message_id=?", (mid,)).fetchone()
+                            if text and needle in text[0]:
+                                start = text[0].index(needle)
+                                ranges[mid] = [(start, start + len(needle))]
+                        if ranges:
+                            candidates = self._revision_spans(card.session_id, revision_id=rows[0],
+                                as_of=session.date, max_chars=6000 - used, required=ranges)
+                for candidate in candidates:
+                    size = len(candidate.text)
+                    if used + size > 6000:
+                        continue
+                    out.append(candidate)
+                    used += size
+                selected.update(candidate.session_id for candidate in candidates)
+        return out
+
+    def purge_session(self, session_id: str, *, preview: bool = True) -> dict:
+        """Remove persisted source text and derived cards in one transaction.
+
+        Cross-session cards citing this source are removed conservatively, along
+        with episode audit rows that contain its spans. Hash-only source barriers
+        and fact tombstones remain to prevent exact old replay. Tombstone text is
+        scrubbed, so fuzzy value matching no longer applies to purged facts.
+        This is database deletion, not a promise of
+        forensic erasure from storage devices, backups, or external model caches.
+        """
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError("session_id must be non-empty")
+
+        def operation(cur):
+            mids = {r[0] for r in cur.execute(
+                "SELECT message_id FROM source_messages WHERE session_id=?", (session_id,))}
+            span_ids = {r[0] for r in cur.execute(
+                "SELECT s.source_id FROM source_spans s JOIN source_messages m"
+                " ON m.message_id=s.message_id WHERE m.session_id=?", (session_id,))}
+            cards = {card.id: card for card in self.store.all_cards()
+                     if card.session_id == session_id}
+            evidence = cur.execute("SELECT card_id,source_id,quote_start,quote_end FROM memory_evidence").fetchall()
+            for cid, sid, *_ in evidence:
+                if sid in span_ids and cid not in cards:
+                    card = self.store.get(cid)
+                    if card is not None:
+                        cards[cid] = card
+            barriers = cur.execute(
+                "SELECT request_id,card_id,fact_key,message_id FROM source_forget_barriers").fetchall()
+            linked_barriers = [row for row in barriers if row[3] in mids]
+            audit_card_ids = set(cards) | {cid for _, cid, _, _ in linked_barriers if cid}
+            fact_keys = {card_fact_key(card) for card in cards.values()} | {
+                key for _, _, key, _ in linked_barriers if key}
+            linked_requests = {rid for rid, _, _, _ in linked_barriers}
+            episodes = cur.execute(
+                "SELECT episode_id,session_id,span_ids,context_ids FROM source_episodes").fetchall()
+            affected_episodes = {eid for eid, sid, spans, contexts in episodes
+                                 if sid == session_id or span_ids.intersection(
+                                     json.loads(spans or "[]") + json.loads(contexts or "[]"))}
+            attempts = cur.execute(
+                "SELECT attempt_id,episode_id,context_ids FROM source_episode_attempts").fetchall()
+            affected_episodes.update(eid for _, eid, contexts in attempts
+                                     if span_ids.intersection(json.loads(contexts or "[]")))
+            affected_attempts = {aid for aid, eid, _ in attempts if eid in affected_episodes}
+            tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            counts = dict(cards=len(cards), source_messages=len(mids), source_spans=len(span_ids),
+                source_episodes=len(affected_episodes), source_episode_attempts=len(affected_attempts),
+                memory_evidence=sum(cid in cards or sid in span_ids for cid, sid, *_ in evidence))
+            for table in ("source_heads", "source_revisions", "pending_inputs", "sessions"):
+                counts[table] = cur.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE session_id=?", (session_id,)).fetchone()[0]
+            counts["atom_meta"] = (sum(cid in cards for (cid,) in cur.execute("SELECT id FROM atom_meta"))
+                                   if "atom_meta" in tables else 0)
+            counts["forget_items"] = sum(cid in audit_card_ids for (cid,) in cur.execute("SELECT card_id FROM forget_items"))
+            requests = cur.execute("SELECT request_id,candidate_ids,selected_ids,request_text FROM forget_requests").fetchall()
+            affected_requests = {rid for rid, candidates, selected, text in requests
+                                 if text and (rid in linked_requests or audit_card_ids.intersection(
+                                     json.loads(candidates or "[]") + json.loads(selected or "[]")))}
+            counts["forget_request_texts"] = len(affected_requests)
+            counts["forget_tombstone_texts"] = sum(key in fact_keys and any(parts)
+                for key, *parts in cur.execute("SELECT fact_key,predicate,value,subject,scope,assertion_type,condition FROM forget_tombstones"))
+            result = {"session_id": session_id, "preview": preview, "count": len(cards),
+                      "counts": counts, "affected_card_ids": sorted(cards)}
+            if preview:
+                return result
+            request_id = "purge-" + hashlib.sha256(session_id.encode()).hexdigest()[:24]
+            day = today_iso()
+            for mid in mids:
+                cur.execute("INSERT OR IGNORE INTO source_forget_barriers VALUES(?,?,?,?)",
+                            (request_id, "", "", mid))
+            for card in cards.values():
+                # Keep the fingerprints needed by add_card's replay protection;
+                # a purge does not create a new copy of the sensitive text.
+                capture_forget_barrier(self.store.conn, card, request_id, card_fact_key(card))
+                cur.execute("INSERT OR IGNORE INTO forget_tombstones"
+                    "(fact_key,forgotten_date,request_id,created_at,revive_attempts)"
+                    " VALUES(?,?,?,CURRENT_TIMESTAMP,0)",
+                    (card_fact_key(card), max(day, card.observed_at or ""), request_id))
+                cur.execute("DELETE FROM memory_evidence WHERE card_id=?", (card.id,))
+                if "atom_meta" in tables:
+                    cur.execute("DELETE FROM atom_meta WHERE id=?", (card.id,))
+                cur.execute("UPDATE cards SET superseded_by=NULL WHERE superseded_by=?", (card.id,))
+                cur.execute("DELETE FROM cards WHERE id=?", (card.id,))
+            for key in fact_keys:
+                cur.execute("UPDATE forget_tombstones SET predicate=NULL,value=NULL,subject=NULL,"
+                            "scope=NULL,assertion_type=NULL,condition=NULL WHERE fact_key=?", (key,))
+            for cid in audit_card_ids:
+                cur.execute("DELETE FROM forget_items WHERE card_id=?", (cid,))
+            for sid in span_ids:
+                cur.execute("DELETE FROM memory_evidence WHERE source_id=?", (sid,))
+                cur.execute("DELETE FROM source_spans WHERE source_id=?", (sid,))
+            for eid in affected_episodes:
+                cur.execute("DELETE FROM source_episode_attempts WHERE episode_id=?", (eid,))
+                cur.execute("DELETE FROM source_episodes WHERE episode_id=?", (eid,))
+            for rid in affected_requests:
+                cur.execute("UPDATE forget_requests SET request_text=NULL WHERE request_id=?", (rid,))
+            for table in ("source_heads", "source_revisions", "source_messages", "pending_inputs", "sessions"):
+                cur.execute(f"DELETE FROM {table} WHERE session_id=?", (session_id,))
+            return result
+
+        if preview:
+            with self.store._lock:
+                return operation(self.store.conn.cursor())
+        result = self.store._txn_immediate(operation)
+        self.store._dirty = True
+        return result
+
+    def evidence_for(self, card_id: str) -> list[dict]:
+        with self.store._lock:
+            rows = self.store.conn.execute(
+                "SELECT e.source_id,m.session_id,m.turn_index,m.role,e.quote_start,"
+                "e.quote_end,m.content FROM memory_evidence e JOIN source_spans s"
+                " ON s.source_id=e.source_id JOIN source_messages m ON m.message_id=s.message_id"
+                " JOIN cards c ON c.id=e.card_id WHERE e.card_id=? AND c.forget_request_id IS NULL",
+                (card_id,)).fetchall()
+        return [dict(source_id=r[0], session_id=r[1], turn_index=r[2], role=r[3],
+                     start=r[4], end=r[5], quote=r[6][r[4]:r[5]]) for r in rows]

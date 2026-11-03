@@ -23,6 +23,12 @@ def env_or_none(name: str) -> Optional[str]:
     return v if v else None
 
 
+def _apply_fields(obj, d: dict):
+    """dataclass 配置节统一的 apply：只认已知字段（未知 YAML 键忽略）。"""
+    allowed = {k: d[k] for k in d if k in type(obj).__dataclass_fields__}
+    return replace(obj, **allowed)
+
+
 @dataclass
 class ModelConfig:
     name: str = "glm-5.3-flash"
@@ -41,8 +47,7 @@ class ModelConfig:
         return self.api_key() is not None
 
     def apply(self, d: dict) -> "ModelConfig":
-        allowed = {f for f in self.__dataclass_fields__ if f in d}
-        return replace(self, **{k: d[k] for k in allowed})
+        return _apply_fields(self, d)
 
 
 @dataclass
@@ -50,8 +55,7 @@ class RouterConfig:
     # flash_only | cascade | by_type | flagship_only
     strategy: str = "cascade"
     cascade_confidence: float = 0.55
-    # by_type 策略下，这些题型强制走旗舰
-    complex_types: tuple = ("multi_session", "temporal_reasoning", "knowledge_update")
+    # by_type 策略下按题型路由（pick_model 只读这张表）
     type_routes: dict = field(
         default_factory=lambda: {
             "single_session_user": "flash",
@@ -65,7 +69,7 @@ class RouterConfig:
     )
 
     def apply(self, d: dict) -> "RouterConfig":
-        return replace(self, **{k: v for k, v in d.items() if k in self.__dataclass_fields__})
+        return _apply_fields(self, d)
 
 
 @dataclass
@@ -74,27 +78,29 @@ class GateConfig:
     confidence_min: float = 0.30
 
     def apply(self, d: dict) -> "GateConfig":
-        return replace(self, **{k: v for k, v in d.items() if k in self.__dataclass_fields__})
+        return _apply_fields(self, d)
 
 
 @dataclass
 class RetrieverConfig:
     bm25_top_k: int = 24
-    final_top_k: int = 8
     as_of_filter: bool = True
     profile_max: int = 5
+    # 强度衰减（design §4.1）：YAML 层配置，经 load_decay_config 适配进 store
+    # （代码默认 < 此 dict < LMEM_DECAY_* 环境变量 < 显式 CLI）
+    decay: dict = field(default_factory=dict)
 
     def apply(self, d: dict) -> "RetrieverConfig":
-        return replace(self, **{k: v for k, v in d.items() if k in self.__dataclass_fields__})
+        return _apply_fields(self, d)
 
 
 @dataclass
 class WriterConfig:
     supersede_on_conflict: bool = True
-    fact_confidence_min: float = 0.5
+    capacity: int | None = 400
 
     def apply(self, d: dict) -> "WriterConfig":
-        return replace(self, **{k: v for k, v in d.items() if k in self.__dataclass_fields__})
+        return _apply_fields(self, d)
 
 
 @dataclass

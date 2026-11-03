@@ -1,3 +1,0 @@
-# 电脑 AGENT 接入（MCP stdio 服务，lmem mcp）
--r requirements.txt
-mcp>=1.2,<2  # mcp_server.py 用 v1 API (FastMCP)；v2 已改名 MCPServer，装 2.x 会启动失败

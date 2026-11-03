@@ -1,9 +1,19 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="light">
+<html lang="zh-CN" data-ef-accent="yellow" data-ef-paper="neutral"
+      data-ef-cut="standard" data-ef-ground="contours" data-ef-density="standard"
+      data-ef-motion="calm">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>LMem · 长交互式AI记忆系统</title>
+    <script>
+      // 主题预初始化：在样式表绘制前读取本地保存值，避免先白后黑闪烁；
+      // 无保存值时不设 data-theme，跟随系统。
+      try {
+        var __t = localStorage.getItem('theme');
+        if (__t === 'light' || __t === 'dark') document.documentElement.dataset.theme = __t;
+      } catch (e) {}
+    </script>
     <link rel="stylesheet" href="fonts.css" />
     <link rel="stylesheet" href="endfield.css" />
     <link rel="stylesheet" href="lmem.css" />
@@ -18,9 +28,11 @@
         <a href="#/records">记忆库<small>Records</small></a>
         <a href="#/link">连接<small>Connection</small></a>
         <a href="#/agents">接入<small>Agents</small><span class="count" id="nav-agents-count" hidden>0</span></a>
+        <a href="#/listen">监听<small>Listen</small></a>
       </nav>
       <div class="util">
         <span class="ef-field" id="cmdbar-status">未启动</span>
+        <a class="ef-field listen-field" id="cmdbar-listen" href="#/listen">监听 关闭</a>
         <button class="ef-btn small" type="button" data-theme-toggle>深浅</button>
       </div>
     </header>
@@ -58,6 +70,7 @@
                 <li><span>嵌入档位</span><span class="ef-field" id="fig-embed">—</span></li>
                 <li id="li-embedsrv" hidden><span>嵌入服务</span><span class="ef-field" id="fig-embedsrv">—</span></li>
                 <li><span>当前连接</span><span class="ef-field" id="fig-profile">—</span></li>
+                <li><a class="listen-ledger" href="#/listen"><span>主动监听</span><span class="ef-field" id="fig-listen">关闭</span></a></li>
               </ul>
             </section>
 
@@ -108,6 +121,26 @@
             </p>
           </form>
           <p class="ef-notice" id="records-notice" data-flag="注意" hidden></p>
+        </section>
+
+        <section class="ef-panel">
+          <h2><span class="ef-pair"><span class="ef-eyebrow">Forget</span><span>自然语言遗忘</span></span></h2>
+          <form class="ef-form" id="form-forget">
+            <label class="field wide"><span>遗忘请求（软失效可恢复；不物理删除卡）</span>
+              <textarea id="forget-request" rows="2"
+                placeholder="例如：忘掉我住在上海这件事 / 忘掉我的旧电话号码"></textarea>
+            </label>
+            <p class="ef-actions">
+              <select id="forget-type" class="ef-btn small" style="padding:.35rem .5rem">
+                <option value="factual">事实类</option>
+                <option value="temporal">时间范围类</option>
+                <option value="replacement">替换类</option>
+              </select>
+              <button class="ef-btn go" type="submit" id="btn-forget-preview">预览</button>
+            </p>
+          </form>
+          <div class="record-detail" id="forget-preview" hidden></div>
+          <div id="forget-audit"></div>
         </section>
       </section>
 
@@ -206,6 +239,64 @@
           <pre class="log" id="selfcheck-log" hidden></pre>
         </section>
       </section>
+
+      <!-- ============================================================ 监听 -->
+      <section id="page-listen" class="page" hidden>
+        <section class="ef-panel" id="listen-head">
+          <h2><span class="ef-pair"><span class="ef-eyebrow">// Listen</span><span>主动监听</span></span>
+            <span class="ef-field" id="listen-state">未开启</span></h2>
+          <p class="ef-facts privacy">
+            <span>原文仅暂存在本机 <code>runs/listener/</code>；达到入库条件时，对话内容会发送给当前连接的模型服务用于抽取记忆。</span>
+            <span>归档原文目前会保留，删除监听暂存不等于删除已生成的记忆卡。</span>
+            <span>REST 上报一律归入 custom，不采纳调用方填写的 Agent 名称。</span>
+            <span>来源开关只是记录偏好，不是调用方认证或安全边界；本机进程可请求本地接口，Host/Origin 校验不等于进程鉴权。</span>
+          </p>
+        </section>
+
+        <section class="ef-panel">
+          <h2><span class="ef-pair"><span class="ef-eyebrow">// Settings</span><span>监听设置</span></span></h2>
+          <form class="ef-form" id="form-listen">
+            <div class="ef-setting">
+              <label class="switch-row" for="listen-enabled">
+                <input type="checkbox" role="switch" class="ef-switch" id="listen-enabled" />
+                <span class="ef-setting-text"><b>允许所选 Agent 的对话进入本机监听暂存</b>
+                <small>总开关关闭时不新增任何原文落盘；已有缓冲保留，重新开启后继续。</small></span>
+              </label>
+            </div>
+            <label class="field rounds-field"><span>每 N 轮自动入库</span>
+              <input id="listen-rounds" type="number" min="1" max="50" value="5" />
+              <small>一轮 = 你的一次提问 + Agent 的一次回复。范围 1–50，默认 5。</small>
+            </label>
+            <p class="ef-actions">
+              <button class="ef-btn go" id="btn-listen-save" data-act="listen-save" type="button">保存设置</button>
+              <button class="ef-btn small" id="btn-listen-refresh" data-act="listen-refresh" type="button">刷新状态</button>
+            </p>
+          </form>
+          <p class="ef-facts" id="listen-facts"><span>已选来源 0 / 8</span></p>
+          <ul class="listen-attention" id="listen-attention" aria-label="监听状态提醒"></ul>
+          <p class="ef-notice" id="listen-notice" data-flag="注意" role="status" aria-live="polite" hidden></p>
+        </section>
+
+        <section class="ef-panel">
+          <h2><span class="ef-pair"><span class="ef-eyebrow">// Channels</span><span>监听渠道</span></span></h2>
+          <ul class="ef-rows listen-channels" id="listen-agents"></ul>
+        </section>
+
+        <div class="listen-activity">
+          <section class="ef-panel">
+            <h2><span class="ef-pair"><span class="ef-eyebrow">// Activity</span><span>当前会话</span></span>
+              <span class="ef-field" id="listen-buffered">缓冲 0 轮</span></h2>
+            <p class="ef-field ingest-banner" id="listen-ingest-banner" hidden></p>
+            <ul class="ef-rows" id="listen-sessions"></ul>
+            <p class="ef-empty" id="listen-sessions-empty">正在监听的会话会显示在这里。</p>
+          </section>
+          <section class="ef-panel">
+            <h2><span class="ef-pair"><span class="ef-eyebrow">// History</span><span>入库历史</span></span></h2>
+            <ul class="ef-rows" id="listen-history"></ul>
+            <p class="ef-empty" id="listen-history-empty">自动入库记录会显示在这里。</p>
+          </section>
+        </div>
+      </section>
     </main>
 
     <footer class="statusline">
@@ -213,16 +304,25 @@
       <span class="ef-field" id="status-date"></span>
     </footer>
 
-    <!-- 原生确认对话框（pywebview/WebView2 下 window.confirm 不可靠，全部确认走这里） -->
-    <div class="dlg-scrim" id="dlg-scrim" hidden>
-      <div class="ef-panel dlg" role="dialog" aria-modal="true" aria-labelledby="dlg-title">
+    <!-- 原生确认对话框（pywebview/WebView2 下 window.confirm 不可靠） -->
+    <dialog class="ef-dialog" id="dlg" aria-labelledby="dlg-title">
+      <div class="ef-panel">
         <h2 id="dlg-title">确认</h2>
         <p class="dlg-text" id="dlg-text"></p>
         <p class="ef-actions">
           <button class="ef-btn go" id="dlg-ok" type="button">确认</button>
-          <button class="ef-btn" id="dlg-cancel" type="button">取消</button>
+          <button class="ef-btn" id="dlg-cancel" type="button" data-close>取消</button>
         </p>
       </div>
+    </dialog>
+
+    <!-- 新批次完成 toast（P3）：body 级瞬态通知，role=status 不抢焦点 -->
+    <div class="ingest-toast" id="ingest-toast" role="status" aria-live="polite" hidden>
+      <span class="ingest-toast-flag" id="ingest-toast-flag">入库</span>
+      <span class="ingest-toast-body" id="ingest-toast-body"></span>
+      <span class="ingest-toast-tag" id="ingest-toast-tag" hidden>MOCK</span>
+      <button class="ingest-toast-close" id="ingest-toast-close" type="button"
+              aria-label="关闭通知">×</button>
     </div>
 
     <script type="module" src="app.js"></script>

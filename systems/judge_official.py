@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -18,6 +19,9 @@ from pathlib import Path
 from openai import OpenAI
 
 from systems.config import load_env  # 复用端点配置加载
+
+OFFICIAL_MODEL = "gpt-4o-2024-08-06"
+OFFICIAL_BASE_URL = "https://api.openai.com/v1"
 
 ANSCHECK_TEMPLATES: dict[str, str] = {
     "default": (
@@ -83,95 +87,123 @@ def judge_file(hyp_path: str | Path, ref_path: str | Path, out_path: str | Path 
                base_url: str | None = None, api_key: str | None = None,
                model: str | None = None) -> dict:
     import os
-    # 默认判分端点优先级：显式 JUDGE_* > 智谱 coding plan > DeepSeek
-    if os.environ.get("JUDGE_BASE_URL"):
-        base_url = os.environ["JUDGE_BASE_URL"]
-    elif os.environ.get("ZAI_CODING_KEY"):
-        base_url = os.environ.get("ZHIPU_BASE_URL", "https://open.bigmodel.cn/api/coding/paas/v4")
-    else:
-        base_url = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
-    if os.environ.get("JUDGE_API_KEY"):
-        api_key = os.environ["JUDGE_API_KEY"]
-    elif os.environ.get("ZAI_CODING_KEY"):
-        api_key = os.environ["ZAI_CODING_KEY"]
-    else:
-        api_key = os.environ.get("DEEPSEEK_API_KEY", "")
-    if os.environ.get("JUDGE_MODEL"):
-        model = os.environ["JUDGE_MODEL"]
-    elif os.environ.get("ZAI_CODING_KEY"):
-        model = os.environ.get("ZHIPU_MODEL", "glm-5.3-flash")
-    else:
-        model = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
-    client = OpenAI(base_url=base_url, api_key=api_key, timeout=120)
-
-    hyps = [json.loads(l) for l in Path(hyp_path).read_text(encoding="utf-8").splitlines() if l.strip()]
-    refs = json.loads(Path(ref_path).read_text(encoding="utf-8"))
+    # Explicit arguments > JUDGE_* > official GPT-4o. Never switch judges
+    # because an unrelated provider key happens to be configured.
+    base_url = base_url if base_url is not None else os.getenv("JUDGE_BASE_URL", OFFICIAL_BASE_URL)
+    model = model if model is not None else os.getenv("JUDGE_MODEL", OFFICIAL_MODEL)
+    official_endpoint = base_url.rstrip("/") == OFFICIAL_BASE_URL
+    if api_key is None:
+        api_key = os.getenv("JUDGE_API_KEY")
+        if not api_key and official_endpoint:
+            api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise ValueError("Judge API key is missing: provide api_key/JUDGE_API_KEY"
+                         " (or OPENAI_API_KEY for the official OpenAI endpoint).")
+    official = official_endpoint and model == OFFICIAL_MODEL
+    hyps = [json.loads(line) for line in Path(hyp_path).read_text(encoding="utf-8-sig").splitlines()
+            if line.strip()]
+    refs = json.loads(Path(ref_path).read_text(encoding="utf-8-sig"))
+    def ids(rows, name):
+        values = [row.get("question_id") for row in rows]
+        if any(not isinstance(qid, str) or not qid for qid in values):
+            raise ValueError(f"{name}: missing or invalid question_id")
+        if len(set(values)) != len(values):
+            raise ValueError(f"{name}: duplicate question_id")
+        return set(values)
+    hyp_ids, ref_ids = ids(hyps, "hypotheses"), ids(refs, "references")
+    if hyp_ids - ref_ids:
+        raise ValueError(f"Unknown question_id: {sorted(hyp_ids - ref_ids)}")
+    missing_ids = sorted(ref_ids - hyp_ids)
     qid2ref = {r["question_id"]: r for r in refs}
+    client = OpenAI(base_url=base_url, api_key=api_key, timeout=120)
+    try:
+        out_path = Path(out_path or str(hyp_path) + f".judged-{model}")
+        acc_by_type: dict[str, list[int]] = defaultdict(list)
+        n_ok = n_all = 0
+        failures = []
+        t0 = time.time()
+        with out_path.open("w", encoding="utf-8") as f:
+            for i, h in enumerate(hyps, 1):
+                ref = qid2ref[h["question_id"]]
+                is_abs = h["question_id"].endswith("_abs")
+                prompt = grader_prompt(ref["question_type"], ref["question"], ref["answer"],
+                                       h["hypothesis"], is_abs)
+                label = None
+                text = ""
+                status = "api_error"
+                error_type = ""
+                for attempt in range(5):
+                    try:
+                        r = client.chat.completions.create(
+                            model=model, temperature=0, max_tokens=10, n=1,
+                            messages=[{"role": "user", "content": prompt}])
+                        msg = r.choices[0].message
+                        text = (getattr(msg, "content", None) or "")
+                        # Upstream uses a 'yes' substring check. For canonical
+                        # yes/no outputs labels agree; malformed/ambiguous text
+                        # is explicitly invalid instead of becoming a wrong answer.
+                        verdict = re.fullmatch(r"\s*(yes|no)[.!]?\s*", text, re.IGNORECASE)
+                        if verdict:
+                            label = verdict.group(1).lower() == "yes"
+                            status = "judged"
+                        else:
+                            status = "invalid_response"
+                        break
+                    except Exception as e:
+                        error_type = type(e).__name__
+                        if attempt < 4:
+                            time.sleep(2 ** attempt)
+                qtype = ref["question_type"] + ("-abs" if is_abs else "")
+                if label is not None:
+                    acc_by_type[qtype].append(int(label))
+                    n_ok += int(label)
+                    n_all += 1
+                else:
+                    failures.append({"question_id": h["question_id"], "status": status,
+                                     "error_type": error_type})
+                f.write(json.dumps({**h, "autoeval_label": {"model": model, "label": label,
+                                   "status": status, "response": text, "error_type": error_type}},
+                                   ensure_ascii=False) + "\n")
+                if i % 50 == 0:
+                    print(f"judged {i}/{len(hyps)} acc={n_ok / max(n_all, 1):.3f} "
+                          f"({time.time() - t0:.0f}s)", flush=True)
 
-    out_path = Path(out_path or str(hyp_path) + f".judged-{model}")
-    acc_by_type: dict[str, list[int]] = defaultdict(list)
-    n_ok = n_all = 0
-    t0 = time.time()
-    with out_path.open("w", encoding="utf-8") as f:
-        for i, h in enumerate(hyps, 1):
-            ref = qid2ref.get(h["question_id"])
-            if ref is None:
-                continue
-            is_abs = h["question_id"].endswith("_abs")
-            prompt = grader_prompt(ref["question_type"], ref["question"], ref["answer"],
-                                   h["hypothesis"], is_abs)
-            label = None
-            for attempt in range(5):
-                try:
-                    r = client.chat.completions.create(
-                        model=model, temperature=0, max_tokens=512,
-                        # GLM 系默认带思考：官方协议只收 yes/no，必须关掉思考
-                        extra_body={"thinking": {"type": "disabled"}},
-                        messages=[{"role": "user", "content": prompt}])
-                    msg = r.choices[0].message
-                    text = (getattr(msg, "content", None) or "")
-                    if not text:
-                        text = getattr(msg, "reasoning_content", "") or ""
-                    label = "yes" in text.strip().lower()
-                    break
-                except Exception as e:
-                    wait = 2 ** attempt
-                    print(f"retry {attempt + 1} ({e}); sleep {wait}s", flush=True)
-                    time.sleep(wait)
-            if label is None:
-                label = False
-            qtype = ref["question_type"] + ("-abs" if is_abs else "")
-            acc_by_type[qtype].append(1 if label else 0)
-            n_ok += 1 if label else 0
-            n_all += 1
-            f.write(json.dumps({**h, "autoeval_label": {"model": model, "label": label}},
-                               ensure_ascii=False) + "\n")
-            if i % 50 == 0:
-                print(f"judged {i}/{len(hyps)} acc={n_ok / max(n_all, 1):.3f} "
-                      f"({time.time() - t0:.0f}s)", flush=True)
-
-    overall = n_ok / max(n_all, 1)
-    print(f"\n== Overall Accuracy: {overall:.4f}  (n={n_all}, judge={model}) ==")
-    for t in sorted(acc_by_type):
-        v = acc_by_type[t]
-        print(f"  {t:38s} {sum(v) / len(v):.4f} ({len(v)})")
-    result = {
-        "judge_model": model, "n": n_all, "overall_accuracy": round(overall, 4),
-        "by_type": {t: {"acc": round(sum(v) / len(v), 4), "n": len(v)}
-                    for t, v in sorted(acc_by_type.items())},
-    }
-    Path(str(out_path) + ".summary.json").write_text(
-        json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
-    return result
+        complete = bool(refs) and not failures and not missing_ids
+        overall = round(n_ok / n_all, 4) if n_all else None
+        print(f"\n== Judge {'complete' if complete else 'incomplete'}: "
+              f"{'official' if official else 'unofficial'}, judged={n_all}/{len(refs)} ==")
+        for t in sorted(acc_by_type):
+            v = acc_by_type[t]
+            print(f"  {t:38s} {sum(v) / len(v):.4f} ({len(v)})")
+        result = {
+            "judge_model": model, "judge_base_url": base_url,
+            "judge_protocol": "official" if official else "unofficial",
+            "parser": "strict_yes_no; canonical outputs agree with upstream substring parser",
+            "status": "complete" if complete else "incomplete",
+            "n": n_all, "n_expected": len(refs), "n_submitted": len(hyps),
+            "overall_accuracy": overall if complete else None,
+            "official_accuracy": overall if complete and official else None,
+            "judged_subset_accuracy": overall, "failures": failures,
+            "missing_question_ids": missing_ids,
+            "by_type": {t: {"acc": round(sum(v) / len(v), 4), "n": len(v)}
+                        for t, v in sorted(acc_by_type.items())},
+        }
+        Path(str(out_path) + ".summary.json").write_text(
+            json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
+        return result
+    finally:
+        client.close()
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("hyp_file")
     ap.add_argument("--ref", default="data/longmemeval/longmemeval_oracle.json")
+    ap.add_argument("--base-url")
+    ap.add_argument("--model")
     args = ap.parse_args()
     load_env()
-    judge_file(args.hyp_file, args.ref)
+    judge_file(args.hyp_file, args.ref, base_url=args.base_url, model=args.model)
 
 
 if __name__ == "__main__":

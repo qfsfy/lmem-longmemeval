@@ -31,6 +31,10 @@ class Completion:
     usage: dict = field(default_factory=dict)
     model: str = ""
     latency_ms: int = 0
+    # 归一化结束原因（design §3.2）：OpenAI 原样；Anthropic stop_reason 按
+    # max_tokens→length / end_turn→stop 映射；Mock 恒空串。
+    # 旧测试 FakeComp 无此字段——消费方一律 getattr(comp, "finish_reason", "")。
+    finish_reason: str = ""
 
 
 class BaseBackend:
@@ -52,6 +56,16 @@ class BaseBackend:
         评测路径保持默认（12 次长退避等限流恢复）。
         """
         raise NotImplementedError
+
+
+    def close(self) -> None:
+        """Release owned resources; stateless backends need no cleanup."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
 
 
 class _RateLimiter:
@@ -92,21 +106,38 @@ class OpenAICompatBackend(BaseBackend):
     """OpenAI 兼容 Chat Completions 客户端（含 JSON 模式 + 一次解析重试）。"""
 
     def __init__(self) -> None:
-        self._clients: dict[str, Any] = {}
+        self._clients: dict[tuple[str, str], Any] = {}
+        self._client_lock = threading.RLock()
+        self._closed = False
 
     def _client(self, model_cfg: ModelConfig):
         key = (model_cfg.base_url, model_cfg.api_key_env)
-        if key not in self._clients:
-            from openai import OpenAI  # 延迟导入：Mock 模式无需安装
+        with self._client_lock:
+            if self._closed:
+                raise RuntimeError("LLM backend is closed")
+            if key not in self._clients:
+                from openai import OpenAI
+                self._clients[key] = OpenAI(
+                    base_url=model_cfg.base_url, api_key=model_cfg.api_key() or "EMPTY",
+                    max_retries=0,
+                )
+            return self._clients[key]
 
-            # D17：SDK 内置重试关闭——重试/退避/降级职责完全由自研链承担
-            # （_create_with_retry + InteractiveMemory 降级链），否则两层重试
-            # 叠加会把单次故障拖到 10 分钟以上
-            self._clients[key] = OpenAI(
-                base_url=model_cfg.base_url, api_key=model_cfg.api_key() or "EMPTY",
-                max_retries=0,
-            )
-        return self._clients[key]
+    def close(self) -> None:
+        """Close every cached HTTP client once, including after partial failure."""
+        with self._client_lock:
+            if self._closed:
+                return
+            self._closed = True
+            clients, self._clients = list(self._clients.values()), {}
+        failures = []
+        for client in clients:
+            try:
+                client.close()
+            except Exception as exc:
+                failures.append(exc)
+        if failures:
+            raise RuntimeError("Could not close all LLM clients") from failures[0]
 
     @staticmethod
     def _create_with_retry(client: Any, kwargs: dict,
@@ -206,6 +237,8 @@ class OpenAICompatBackend(BaseBackend):
             usage=usage,
             model=model_cfg.name,
             latency_ms=int((time.time() - t0) * 1000),
+            finish_reason=(getattr(resp.choices[0], "finish_reason", "")
+                           or "" if resp.choices else ""),
         )
 
 
@@ -226,13 +259,18 @@ class AnthropicMessagesBackend(BaseBackend):
         self.model = model or os.environ.get("ANTHROPIC_MODEL",
                                              "claude-sonnet-4-20250514")
 
-    def _post(self, payload: dict) -> dict:
+    def _post(self, payload: dict, max_attempts: int = 8,
+              total_budget_s: float = 0.0) -> dict:
+        """POST /v1/messages：HTTP 状态类长退避；fast_fail 时 2 次 + 45s 预算
+        （design §3.2，与 OpenAICompatBackend 的 fast_fail 语义对齐——交互
+        路径总是传 fast_fail=True，不支持该形参会直接 TypeError）。"""
         import httpx
         url = f"{self.base_url}/v1/messages"
         headers = {"x-api-key": self.api_key, "anthropic-version": "2023-06-01",
                    "content-type": "application/json"}
         last = None
-        for attempt in range(8):
+        deadline = (time.monotonic() + total_budget_s) if total_budget_s > 0 else None
+        for attempt in range(max_attempts):
             _rate_limiter.wait_turn()
             try:
                 with httpx.Client(timeout=300) as cli:
@@ -243,18 +281,25 @@ class AnthropicMessagesBackend(BaseBackend):
                     r.raise_for_status()
                     return r.json()
             except Exception as e:  # noqa: BLE001
+                resp = getattr(e, "response", None)
+                if resp is not None and getattr(resp, "status_code", 0) \
+                        not in (408, 429, 500, 502, 503, 529):
+                    raise  # 永久性 4xx（密钥/参数错误）不重试，快速暴露
                 name = type(e).__name__
                 if not any(x in name for x in RETRYABLE_EXC_FRAGMENTS + ("Status", "HTTP")):
                     raise
                 last = e
             wait = min(60.0, (2 ** attempt) * 2.5)
+            if deadline is not None and time.monotonic() + wait > deadline:
+                raise last  # type: ignore[misc]
             print(f"[anthropic] backoff {wait:.0f}s (attempt {attempt + 1})",
                   file=sys.stderr, flush=True)
             time.sleep(wait)
         raise last  # type: ignore[misc]
 
     def complete(self, *, task, model_cfg, system="", user="", schema=None,
-                 extra=None, temperature=None, max_tokens=None) -> Completion:
+                 extra=None, temperature=None, max_tokens=None,
+                 fast_fail: bool = False) -> Completion:
         t0 = time.time()
         sys_text = system
         if schema is not None:
@@ -268,7 +313,8 @@ class AnthropicMessagesBackend(BaseBackend):
             "system": sys_text,
             "messages": [{"role": "user", "content": user}],
         }
-        data = self._post(payload)
+        retry_kw = dict(max_attempts=2, total_budget_s=45.0) if fast_fail else {}
+        data = self._post(payload, **retry_kw)
         blocks = data.get("content", [])
         text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
         usage_raw = data.get("usage", {}) or {}
@@ -277,14 +323,42 @@ class AnthropicMessagesBackend(BaseBackend):
         parsed = None
         if schema is not None and text:
             parsed = _try_parse(schema, text)
+            if parsed is None:  # design §3.2：补一次与 OpenAI 对齐的 schema 纠正重试
+                retry_user = (
+                    f"{user}\n\n你上一次的输出无法按 Schema 解析，请严格重新输出 JSON：\n{text[:2000]}"
+                )
+                payload["messages"] = payload["messages"] + [
+                    {"role": "user", "content": retry_user}]
+                data = self._post(payload, **retry_kw)
+                blocks = data.get("content", [])
+                text = "".join(b.get("text", "") for b in blocks
+                               if b.get("type") == "text")
+                parsed = _try_parse(schema, text)
         return Completion(text=text, data=parsed, usage=usage,
                           model=data.get("model", model_cfg.name),
-                          latency_ms=int((time.time() - t0) * 1000))
+                          latency_ms=int((time.time() - t0) * 1000),
+                          finish_reason=_normalize_stop_reason(
+                              data.get("stop_reason", "")))
 
 
 def make_backend(cfg) -> BaseBackend:
     mode = cfg.effective_backend() if hasattr(cfg, "effective_backend") else str(cfg)
     return MockBackend() if mode == "mock" else OpenAICompatBackend()
+
+
+# Anthropic stop_reason → 统一 finish_reason（design §3.2 评审第 2 条）：
+# 截断判定只看归一化后的 == "length"，原样透传会让 anthropic 永不命中。
+_ANTHROPIC_STOP_MAP = {
+    "max_tokens": "length",
+    "end_turn": "stop",
+    "stop_sequence": "stop_sequence",
+    "tool_use": "tool_use",
+}
+
+
+def _normalize_stop_reason(v) -> str:
+    v = str(v or "")
+    return _ANTHROPIC_STOP_MAP.get(v, v)
 
 
 class MockBackend(BaseBackend):
@@ -312,10 +386,36 @@ class MockBackend(BaseBackend):
                                   latency_ms=0)
         elif task == "judge":
             data = _mock_judge(schema, extra)
+        elif extra.get("purpose") == "forget_scope":
+            data = _mock_forget_scope(schema, extra)
+        elif extra.get("purpose") == "forget_rewrite":
+            data = _mock_forget_rewrite(schema, extra)
         else:
             data = None
         text = data.model_dump_json() if data is not None else ""
         return Completion(text=text, data=data, model="mock", usage={}, latency_ms=0)
+
+
+def _mock_forget_scope(schema, extra: dict):
+    """forget_scope 的离线规则实现：复用 ForgetService 的保守规则选择。"""
+    from lmem.memory.forget import rule_scope_selection
+    from lmem.memory.schema import MemoryCard
+    request = str(extra.get("request", ""))
+    cards = []
+    for c in (extra.get("candidates") or []):
+        if isinstance(c, MemoryCard):
+            cards.append(c)
+    selected = rule_scope_selection(request, cards)
+    return schema.model_validate({
+        "selected": [{"id": s.id, "evidence_span": s.evidence_span} for s in selected],
+        "confidence": 0.9 if selected else 0.3,
+        "reason_code": "mock_rule_scope" if selected else "mock_no_match"})
+
+
+def _mock_forget_rewrite(schema, extra: dict):
+    from lmem.textutils import tokenize
+    kws = list(dict.fromkeys(tokenize(str(extra.get("request", "")))))[:12]
+    return schema.model_validate({"keywords": kws})
 
 
 # ---------------------------------------------------------------- 工具函数
@@ -339,7 +439,12 @@ def _try_parse(schema: Type[BaseModel], text: str) -> Optional[BaseModel]:
 
 
 def _mock_extract_rules(extra: dict) -> list[dict]:
-    """规则化抽取（返回原子 dict 列表）：schema 版与非 schema 版共用。"""
+    """规则化抽取（返回原子 dict 列表）：schema 版与非 schema 版共用。
+
+    P2 契约（design §3.3）：只扫描 role=="user"——Mock 不把助手建议伪装成
+    用户事实；助手侧只经 _assistant_notes 成为笔记卡。每条 fact 附 quote
+    （用户原文匹配片段 m.group(0)，非生成的陈述句）。
+    """
     turns = extra.get("turns", [])
     date = extra.get("date", "")
     facts: list[dict] = []
@@ -374,16 +479,39 @@ def _mock_extract_rules(extra: dict) -> list[dict]:
                     facts.append({
                         "subject": "user", "predicate": pred, "value": value,
                         "content": f"用户{label}：{value}", "confidence": 0.9,
+                        "quote": m.group(0), "date": date,
                     })
     facts = [f for f in facts if f["confidence"] >= 0.5]
     return facts
 
 
+# Mock 原子 kind 映射（design §3.3 第 2 条）
+_MOCK_KIND = {"name": "profile", "lives_in": "profile", "job": "profile",
+              "birthday": "profile", "likes": "preference", "dislikes": "preference"}
+
+
 def _mock_extract(schema, extra: dict) -> BaseModel:
+    """按 schema 分派（design §3.3）：
+    - AtomOut（含 atoms）：每项 predicate/object/kind/date/quote/importance，
+      object 取规则 value、importance 取 confidence、quote 是用户原文片段；
+    - ExtractOut（含 cards）：保持旧字典字段（subject/predicate/value/
+      content/confidence），保护 MemoryHarness 离线演示。"""
     facts = _mock_extract_rules(extra)
-    # 自适应两代抽取 Schema：旧 harness ExtractOut 用 cards，V3 AtomOut 用 atoms
-    key = "atoms" if "atoms" in getattr(schema, "model_fields", {}) else "cards"
-    return schema.model_validate({key: facts, "date": extra.get("date", "")})
+    fields = getattr(schema, "model_fields", {})
+    if "atoms" in fields:
+        atoms = [{
+            "predicate": f["predicate"],
+            "object": f["value"],
+            "kind": _MOCK_KIND.get(f["predicate"], "other"),
+            "date": f.get("date", ""),
+            "quote": f.get("quote", ""),
+            "importance": float(f["confidence"]),
+        } for f in facts]
+        return schema.model_validate({"atoms": atoms})
+    cards = [{k: v for k, v in f.items() if k in
+              ("subject", "predicate", "value", "content", "confidence")}
+             for f in facts]
+    return schema.model_validate({"cards": cards, "date": extra.get("date", "")})
 
 
 def _mock_generate_text(extra: dict) -> str:

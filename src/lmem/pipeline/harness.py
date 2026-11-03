@@ -1,26 +1,11 @@
-"""MemoryHarness —— 对外统一门面。
-
-用法：
-    harness = MemoryHarness()                 # auto：有 Key 走 GLM，无 Key 走 Mock
-    harness.add_session(Session(...))         # 写入
-    ans = harness.answer("我喜欢什么？")        # 读取+生成
-"""
-
+"""Backward compatible Python API backed by the shared memory kernel."""
 from __future__ import annotations
-
 import time
 from dataclasses import dataclass, field
 from typing import Optional
-
 from ..config import HarnessConfig, load_config
-from ..llm.client import BaseBackend, MockBackend, OpenAICompatBackend, make_backend
-from ..memory.retriever import Retriever
+from ..llm.client import make_backend
 from ..memory.schema import Session
-from ..memory.store import MemoryStore
-from ..memory.writer import ingest_session
-from .gate import apply_gate
-from .generator import AnswerObj, generate_answer
-from .router import pick_model, should_upgrade
 
 
 @dataclass
@@ -48,79 +33,87 @@ class HarnessAnswer:
 
 
 class MemoryHarness:
+    """Preserve result shapes while delegating behavior to one shared core."""
+
     def __init__(self, config: Optional[HarnessConfig] = None) -> None:
+        from systems.interactive import EmbedChoice, InteractiveMemory, LLMChoice
+        from ..memory.strength import load_decay_config
+
         self.cfg = config or load_config()
-        self.backend: BaseBackend = make_backend(self.cfg)
-        self.store = MemoryStore(self.cfg.store_path if self.cfg.store_path else ":memory:")
+        backend = make_backend(self.cfg)
+        try:
+            self.core = InteractiveMemory(
+                llm=LLMChoice(protocol=self.cfg.effective_backend()),
+                embed=EmbedChoice(tier="none"),
+                backend=backend, owns_backend=True,
+                store_path=self.cfg.store_path or ":memory:",
+                model_config=self.cfg.flash, harness_config=self.cfg,
+                decay_cfg=load_decay_config(base=self.cfg.retriever.decay),
+            )
+        except BaseException:
+            backend.close()
+            raise
+        self.backend = self.core.backend
+        self.store = self.core.store
+        from ..memory.retriever import Retriever
         self.retriever = Retriever(self.store, self.backend, self.cfg.flash, self.cfg.retriever)
 
-    # ------------------------------------------------------------- 写入
+    def _sync_config(self) -> None:
+        # The original facade permits modifying cfg between calls. Keep those
+        # edits live without creating a second extraction/retrieval policy.
+        self.core.harness_config = self.cfg
+        self.core._injected_model_config = self.cfg.flash
+        self.core.atoms.supersede_on_conflict = self.cfg.writer.supersede_on_conflict
+        self.core.atoms._capacity_override = self.cfg.writer.capacity
+        self.retriever.cfg = self.cfg.retriever
+        self.retriever.flash_cfg = self.cfg.flash
 
     def add_session(self, session: Session) -> dict:
-        t0 = time.time()
-        out = ingest_session(
-            self.store, self.backend, self.cfg.flash, session,
-            supersede_on_conflict=self.cfg.writer.supersede_on_conflict,
-        )
-        out["latency_ms"] = int((time.time() - t0) * 1000)
+        self._sync_config()
+        started = time.perf_counter()
+        out = self.core.ingest_session(session)
+        out["latency_ms"] = int((time.perf_counter() - started) * 1000)
         return out
 
     def add_text(self, text: str, session_id: Optional[str] = None,
                  date: Optional[str] = None) -> dict:
-        """便捷入口：把一段用户话术直接写入记忆（UI/CLI 演示用）。"""
         from ..memory.schema import Turn
-        from ..textutils import today_str
-
-        sid = session_id or f"adhoc-{int(time.time() * 1000)}"
-        session = Session(
-            session_id=sid, date=date or today_str(), turns=[Turn(role="user", content=text)]
-        )
-        return self.add_session(session)
-
-    # ------------------------------------------------------------- 读取
+        from ..memory.timebase import today_iso
+        from uuid import uuid4
+        return self.add_session(Session(
+            session_id=session_id or f"adhoc-{uuid4().hex}",
+            date=date or today_iso(), turns=[Turn(role="user", content=text)],
+        ))
 
     def answer(self, question: str, as_of: Optional[str] = None) -> HarnessAnswer:
-        timings: dict = {}
-
-        t0 = time.time()
-        ev = self.retriever.retrieve(question, as_of=as_of)
-        timings["retrieve_ms"] = int((time.time() - t0) * 1000)
-        qtype = ev.analysis.qtype if ev.analysis else ""
-
-        t0 = time.time()
-        first_model = pick_model(self.cfg.router, qtype, self.cfg.flash, self.cfg.flagship)
-        ans = self._gen(question, ev, as_of, qtype, first_model)
-        route = "flagship" if first_model is self.cfg.flagship else "flash"
-
-        if should_upgrade(self.cfg.router, ans, qtype):
-            ans = self._gen(question, ev, as_of, qtype, self.cfg.flagship)
-            route = "flash->flagship"
-        timings["generate_ms"] = int((time.time() - t0) * 1000)
-
-        final, action = apply_gate(ans, ev.coverage, self.cfg.gate)
-
+        self._sync_config()
+        result = self.core.answer(question, as_of=as_of)
+        meta = result["meta"]
         return HarnessAnswer(
-            question=question, answer=final.answer, citations=final.citations,
-            confidence=final.confidence, abstained=final.abstained, qtype=qtype,
-            route=route, model_used=first_model.name if route != "flash->flagship"
-            else self.cfg.flagship.name, gate_action=action, coverage=ev.coverage,
-            evidence=ev.briefs(), timings_ms=timings,
+            question=question, answer=result["answer"],
+            citations=result.get("citations", []),
+            confidence=meta.get("confidence", 0.0),
+            abstained=meta.get("abstained", False), qtype=meta.get("qtype", ""),
+            route=meta.get("route", ""), model_used=meta.get("model_used", ""),
+            gate_action=meta.get("gate_action", "pass"),
+            coverage=meta.get("coverage", 0.0), evidence=result.get("evidence", []),
+            timings_ms=meta.get("timings_ms", {}),
         )
 
-    def _gen(self, question, ev, as_of, qtype, model_cfg) -> AnswerObj:
-        return generate_answer(self.backend, model_cfg, question, ev.cards, as_of, qtype)
-
-    # ------------------------------------------------------------- 其他
-
     def stats(self) -> dict:
-        s = self.store.stats()
-        s["backend"] = self.cfg.effective_backend()
-        s["models"] = {"flash": self.cfg.flash.name, "flagship": self.cfg.flagship.name}
-        s["router"] = self.cfg.router.strategy
-        return s
+        return {**self.core.stats(), "backend": self.cfg.effective_backend(),
+                "models": {"flash": self.cfg.flash.name,
+                           "flagship": self.cfg.flagship.name},
+                "router": self.cfg.router.strategy}
 
     def reset(self) -> None:
-        for t in ("cards", "sessions", "meta"):
-            self.store.conn.execute(f"DELETE FROM {t}")
-        self.store.conn.commit()
-        self.store._dirty = True
+        self.core.reset()
+
+    def close(self) -> None:
+        self.core.close()
+
+    def __enter__(self) -> "MemoryHarness":
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()

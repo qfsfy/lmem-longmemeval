@@ -1,7 +1,10 @@
 // LMem 桌面版前端逻辑：与本地 desktop.py JSON API 对接。
 // 视觉规则（颜色/切角/字距/动效）全部由 endfield.css 承担，这里只做数据与交互。
+//
+// 监听页 v2：总开关/来源开关/每 N 轮来自 /api/listen；渠道行只表达可证实的
+// 事实（§5.5 状态映射）；agents/sessions/history 均有稳定数据键，未变化不重建。
 
-import { wireReadouts, wireTheme, scramble } from './fx.js';
+import { wireReadouts, wireTheme, wireDialogs, closeDialog, flashDone, scramble } from './fx.js';
 import { drawDial } from './dial.js';
 
 const $ = (s) => document.querySelector(s);
@@ -13,15 +16,28 @@ const el = (tag, cls, text) => {
 };
 
 const KIND_CN = { profile: '画像', atom: '原子', fact: '事实', note: '笔记' };
-const PAGE_KEYS = ['overview', 'records', 'link', 'agents'];
+const PAGE_KEYS = ['overview', 'records', 'link', 'agents', 'listen'];
+const SOURCE_CN = {
+  'zcode': 'ZCode（智谱）', 'claude-code': 'Claude Code',
+  'claude-desktop': 'Claude 桌面版', 'cursor': 'Cursor', 'codex': 'Codex CLI',
+  'opencode': 'OpenCode', 'trae': 'Trae', 'custom': '自定义 MCP / REST',
+};
 
 let state = null;          // /api/state 的最新快照
+let listenData = null;     // /api/listen 的最新快照
 let editingProfile = null; // 正在编辑的配置档原名（null=新建）
 let startingInFlight = false;
 let lastDialKey = '';
 let lastProfilesKey = '';
 let lastRecordsKey = '';
 let lastAgentsKey = '';
+let lastListenAgentsKey = '';
+let lastListenSessionsKey = '';
+let lastListenHistoryKey = '';
+let lastListenOkAt = 0;    // 最近一次成功刷新（状态行"可能不是最新"提示）
+// P3 批次 toast：null=尚未建基线（首次加载只建基线不补播旧历史）
+let lastSeenBatchId = null;
+let toastHideTimer = null;
 
 // ---------------------------------------------------------------- 请求
 async function api(path, body) {
@@ -55,27 +71,31 @@ function todayField() {
   return `${d.getFullYear()}.${p(d.getMonth() + 1)}.${p(d.getDate())}`;
 }
 
-// 原生确认对话框（pywebview/WebView2 下 window.confirm 不可靠）
+// 原生 <dialog> 确认框：打开后聚焦安全操作，Esc/遮罩取消，焦点归还触发者。
 function uiConfirm(text, { danger = false, title = '确认' } = {}) {
   return new Promise((resolve) => {
-    const scrim = $('#dlg-scrim');
+    const dlg = $('#dlg');
     const okBtn = $('#dlg-ok');
+    const cancelBtn = $('#dlg-cancel');
+    const opener = document.activeElement;
     $('#dlg-title').textContent = title;
     $('#dlg-text').textContent = text;
     okBtn.className = `ef-btn ${danger ? 'danger' : 'go'}`;
-    scrim.hidden = false;
-    okBtn.focus();
+    let value = false;
+    let settled = false;
     const done = (v) => {
-      scrim.hidden = true;
-      okBtn.onclick = $('#dlg-cancel').onclick = null;
-      document.removeEventListener('keydown', onKey);
+      if (settled) return;
+      settled = true;
+      okBtn.onclick = cancelBtn.onclick = dlg.onclose = null;
       resolve(v);
+      if (opener && typeof opener.focus === 'function') opener.focus();
     };
-    const onKey = (e) => { if (e.key === 'Escape') done(false); };
-    okBtn.onclick = () => done(true);
-    $('#dlg-cancel').onclick = () => done(false);
-    scrim.onclick = (e) => { if (e.target === scrim) done(false); };
-    document.addEventListener('keydown', onKey);
+    okBtn.onclick = () => { value = true; closeDialog(dlg); };
+    cancelBtn.onclick = () => { value = false; closeDialog(dlg); };
+    // Esc（cancel 事件由 fx.js 拦截转 closeDialog）/ 遮罩点击都会走到这里
+    dlg.onclose = () => done(value);
+    dlg.showModal();
+    okBtn.focus();
   });
 }
 
@@ -89,6 +109,7 @@ function route() {
   });
   if (page === 'agents') refreshAgents();
   if (page === 'records') loadRecords();
+  if (page === 'listen') refreshListen();
 }
 window.addEventListener('hashchange', route);
 
@@ -99,6 +120,76 @@ function fig(id, value) {
     n.textContent = value;
     scramble(n);
   }
+}
+
+function renderListenBrief(listen) {
+  // 命令栏「监听」字段与总览 ledger 行：只反映 /api/state.listen 的真实事实
+  const field = $('#cmdbar-listen');
+  const overview = $('#fig-listen');
+  if (!listen) {
+    field.textContent = '监听 关闭';
+    field.classList.remove('is-alert');
+    overview.textContent = '关闭';
+    return;
+  }
+  const sel = listen.selected_sources || [];
+  const attention = listen.attention || [];
+  let text;
+  if (attention.length) {
+    text = '注意';
+  } else if (!listen.enabled) {
+    text = '关闭';
+  } else if (!sel.length) {
+    text = '待选择';
+  } else {
+    text = `已选 ${sel.length} 个 │ 缓冲 ${listen.buffered ?? 0} 轮`;
+  }
+  field.textContent = `监听 ${text}`;
+  field.classList.toggle('is-alert', attention.length > 0);
+  field.title = attention.length ? (attention[0].message || '') : '';
+  overview.textContent = attention.length
+    ? `注意 · ${attention[0].kind}`
+    : listen.enabled
+      ? (sel.length ? `已选 ${sel.length} 个 │ 缓冲 ${listen.buffered ?? 0} 轮` : '待选择 Agent')
+      : '关闭';
+}
+
+// ---------------------------------------------------------------- P3 批次 toast
+function noticeIngestBatch(latest) {
+  // 权威源 state.history；id 变化才提示一次，同 id 不重复；首次加载只建基线
+  if (!latest || !latest.batch_id) return;
+  if (lastSeenBatchId === null) { lastSeenBatchId = latest.batch_id; return; }
+  if (latest.batch_id === lastSeenBatchId) return;
+  lastSeenBatchId = latest.batch_id;
+  if (document.hidden) return;   // 后台页不堆叠 toast；history 仍是权威记录
+  const toast = $('#ingest-toast');
+  if (!toast) return;
+  const flag = $('#ingest-toast-flag');
+  const body = $('#ingest-toast-body');
+  const tag = $('#ingest-toast-tag');
+  flag.textContent = latest.level === 'warning' ? '有提醒' : '入库';
+  body.textContent = latest.summary || latest.batch_id;
+  tag.hidden = latest.llm !== 'mock';
+  toast.hidden = false;
+  toast.onclick = (e) => {
+    if (e.target.closest('#ingest-toast-close')) return;
+    location.hash = '#/listen';
+    hideIngestToast();
+  };
+  clearTimeout(toastHideTimer);
+  toastHideTimer = setTimeout(hideIngestToast, 8000);
+}
+
+function hideIngestToast() {
+  clearTimeout(toastHideTimer);
+  const toast = $('#ingest-toast');
+  if (toast) toast.hidden = true;
+}
+
+// 旧 history 的 ⚠ 前缀归一（P4-4）：后端新文本不带前导 ⚠，前端统一加一次
+function warnText(w) {
+  const s = String(w || '').replace(/^⚠\s*/, '');
+  return s ? `⚠ ${s}` : '';
 }
 
 function renderState(st) {
@@ -123,18 +214,17 @@ function renderState(st) {
   $('#active-profile').textContent = `当前连接 │ ${st.active_profile}`;
   $('#embed-tier').value = st.embed_tier;
   $('#btn-start').textContent = st.running ? '重启系统' : '启动系统';
-  // 底层数据变了（含服务重启/agent 写入导致的增减）→ 当前在看的列表自动刷新，
-  // 防止总览计数与记忆库列表新旧不一致
   const dataKey = JSON.stringify([st.running, st.cards, st.active, st.sessions]);
   if (dataKey !== lastRecordsKey) {
     lastRecordsKey = dataKey;
     if (location.hash === '#/records') loadRecords($('#search-q').value.trim());
   }
   $('#cmdbar-status').textContent = st.running ? '运行中' : '未启动';
-  // D9：页脚计数接入轮询（busy 操作中不覆盖瞬时提示）
   if (st.running && document.body.dataset.busy !== '1')
     $('#status-text').textContent = `记忆卡 ${st.cards} 张 · ${st.active} 活跃 · 就绪`;
   notice('#overview-notice', st.notice_overview || '');
+  renderListenBrief(st.listen);
+  if (st.listen && st.listen.latest_batch) noticeIngestBatch(st.listen.latest_batch);
   drawDialIfNeeded(st);
   renderProfiles(st);
 }
@@ -143,7 +233,6 @@ function drawDialIfNeeded(st) {
   const byKind = st.by_kind || {};
   const entries = Object.entries(byKind).filter(([, v]) => v > 0);
   const total = entries.reduce((s, [, v]) => s + v, 0);
-  // 内容未变就不重绘：保住 hover 态、避免每 5s 闪烁
   const key = JSON.stringify([st.running, total, st.active, entries]);
   if (key === lastDialKey) return;
   lastDialKey = key;
@@ -171,7 +260,6 @@ function drawDialIfNeeded(st) {
 }
 
 function renderProfiles(st) {
-  // 内容未变就跳过重建：避免轮询期间吞掉用户点击
   const key = JSON.stringify(st.profiles);
   if (key === lastProfilesKey) return;
   lastProfilesKey = key;
@@ -207,8 +295,6 @@ function renderProfiles(st) {
 }
 
 function openEditor(p, originalName) {
-  // originalName：显式传 null = 用模板新建（预设）；不传 = 编辑 p 这条；
-  // 注意不能用 ??（null 会被吞掉落回 p.name，预设就变成"编辑不存在的配置"）
   editingProfile = p ? (originalName !== undefined ? originalName : p.name) : null;
   $('#panel-editor').hidden = false;
   $('#editor-title').textContent = editingProfile ? '编辑连接' : '新建连接';
@@ -228,6 +314,7 @@ function openEditor(p, originalName) {
 async function refresh() {
   try {
     renderState(await api('/api/state'));
+    lastListenOkAt = Date.now();
   } catch (e) { /* 轮询失败静默，下一轮重试 */ }
 }
 
@@ -263,55 +350,169 @@ async function loadRecords(query, force) {
     if (query) params.set('q', query);
     if (kind) params.set('kind', kind);
     const out = await api(`/api/records${params.toString() ? '?' + params : ''}`);
-    // D8 缓解：结果未变不重建列表（防轮询期重建吞点击/冲输入焦点）
     const rk = JSON.stringify([query, out.total, out.rows.length,
       out.rows[0] && out.rows[0].id,
       out.rows[out.rows.length - 1] && out.rows[out.rows.length - 1].id]);
     if (!force && rk === lastRecordsRender) return;
     lastRecordsRender = rk;
+    lastRecordsCache.rows = out.rows;
     $('#records-count').textContent = `显示 ${out.rows.length} │ 共 ${out.total} 张`;
     $('#records-empty').hidden = out.rows.length > 0;
     const ul = $('#records');
     ul.replaceChildren();
     out.rows.forEach((r, i) => {
       const li = el('li');
-      const main = el('div');
+      // 可点区域用原生 button（Enter/Space 与可见焦点），不用 onclick div
+      const btn = el('button', 'row-open');
       const title = el('div');
+      const st = r.status || (r.expired ? 'superseded' : 'active');
       title.append(
         el('span', 'ef-tag', `No.${String(i + 1).padStart(3, '0')}`),
         el('span', 'ef-state', KIND_CN[r.kind] || r.kind));
-      main.append(title);
+      if (st !== 'active') title.append(el('span', 'ef-tag', STATUS_CN[st] || st));
+      btn.append(title);
       const meta = el('div', 'meta');
       meta.append(el('span', 'ef-field', (r.date || '无日期').replaceAll('-', '.')));
-      main.append(meta);
-      main.append(el('div', '', String(r.content).slice(0, 120)));
-      main.style.cursor = 'pointer';
-      main.onclick = () => showRecordDetail(r);
-      li.append(main);
+      btn.append(meta);
+      btn.append(el('div', '', String(r.content).slice(0, 120)));
+      btn.dataset.act = 'record-open';
+      btn.dataset.id = r.id;
+      li.append(btn);
       ul.append(li);
     });
   } catch (e) { notice('#records-notice', `读取失败：${e.message}`); }
 }
 
+const STATUS_CN = { active: '有效', superseded: '已超替', manual_invalid: '手动失效', forgotten: '已遗忘' };
+
 function showRecordDetail(r) {
   const d = $('#record-detail');
   d.hidden = false;
+  const status = r.status || (r.expired ? 'superseded' : 'active');
   const f = el('span', 'ef-field',
-    `编号 ${r.id} │ 类型 ${KIND_CN[r.kind] || r.kind} │ 日期 ${(r.date || '').replaceAll('-', '.') || '—'} │ ${r.expired ? '已失效' : '有效'}`);
+    `编号 ${r.id} │ 类型 ${KIND_CN[r.kind] || r.kind} │ 日期 ${(r.date || '').replaceAll('-', '.') || '—'} │ 状态 ${STATUS_CN[status] || status}` +
+    (typeof r.access_count === 'number' ? ` │ 引用 ${r.access_count} 次` : ''));
   const body = el('div', '', r.content);
-  // P1-3：单卡管理——失效/恢复 + 删除（双时间轴入口）
   const acts = el('p', 'ef-actions');
-  const btnV = el('button', 'ef-btn small',
-                  r.expired ? '恢复生效' : '标记失效（保留历史）');
-  btnV.dataset.act = 'record-validity';
-  btnV.dataset.id = r.id;
-  btnV.dataset.active = r.expired ? '1' : '';
+  if (status === 'forgotten') {
+    const btnR = el('button', 'ef-btn small', '恢复（清除遗忘标记）');
+    btnR.dataset.act = 'record-restore';
+    btnR.dataset.id = r.id;
+    acts.append(btnR);
+  } else {
+    const btnV = el('button', 'ef-btn small',
+                    (status !== 'active') ? '恢复生效' : '标记失效（保留历史）');
+    btnV.dataset.act = 'record-validity';
+    btnV.dataset.id = r.id;
+    btnV.dataset.active = (status !== 'active') ? '1' : '';
+    if (status === 'superseded') {
+      btnV.disabled = true;   // 超替卡保留历史，禁止复活为并存 current
+      btnV.title = '超替卡保留历史版本；恢复生效请先处理新卡';
+    }
+    acts.append(btnV);
+  }
   const btnD = el('button', 'ef-btn small danger', '删除');
   btnD.dataset.act = 'record-delete';
   btnD.dataset.id = r.id;
-  acts.append(btnV, btnD);
+  acts.append(btnD);
+  if (r.session_id) {
+    const btnP = el('button', 'ef-btn small danger', '清除来源会话…');
+    btnP.dataset.act = 'session-purge';
+    btnP.dataset.sessionId = r.session_id;
+    acts.append(btnP);
+  }
   d.replaceChildren(f, body, acts);
   d.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+// ------------------------------------------------------------ 自然语言遗忘
+let forgetPlan = null;
+
+async function submitForgetPreview(e) {
+  e.preventDefault();
+  const req = $('#forget-request').value.trim();
+  if (!req) { notice('#records-notice', '遗忘请求不能为空。'); return; }
+  const box = $('#forget-preview');
+  box.hidden = false;
+  box.replaceChildren(el('div', '', '正在定位候选记忆并圈定范围…'));
+  try {
+    const out = await api('/api/forget/preview',
+      { request: req, request_type: $('#forget-type').value });
+    renderForgetPreview(out);
+  } catch (err) {
+    box.replaceChildren(el('div', '', `预览失败：${err.message || err}`));
+  }
+}
+
+function renderForgetPreview(out) {
+  const box = $('#forget-preview');
+  box.hidden = false;
+  if (out.status === 'dry_run' || out.status === 'needs_confirmation') {
+    forgetPlan = out;
+    const head = el('div', 'ef-field',
+      `匹配 ${out.selected.length} 张卡（候选 ${out.n_candidates || '—'}，置信度 ${out.confidence ?? '—'}）。确认后软失效，可随时恢复：`);
+    const list = el('div');
+    (out.selected || []).forEach(s => {
+      const row = el('div');
+      const cb = el('input');
+      cb.type = 'checkbox'; cb.checked = true; cb.dataset.fid = s.id;
+      row.append(cb, el('span', 'ef-tag', s.id),
+        el('span', 'ef-state', STATUS_CN[s.status] || s.status),
+        el('span', '', ` 证据「${(s.evidence_span || '').slice(0, 40)}」`));
+      list.append(row);
+    });
+    const acts = el('p', 'ef-actions');
+    const btnC = el('button', 'ef-btn go', `确认遗忘（token 5 分钟内有效）`);
+    btnC.dataset.act = 'forget-confirm';
+    acts.append(btnC);
+    box.replaceChildren(head, list, acts);
+  } else {
+    forgetPlan = null;
+    const msg = {
+      no_match: '没有找到与请求匹配的记忆（宁可不执行，不扩大范围）。',
+      already_forgotten: '目标记忆此前已被遗忘（幂等，本次未改动）。',
+      broad_request: '请求范围过宽（如「忘掉所有记忆」）：请改窄，例如「忘掉我的住址」。',
+      failed: `执行失败：${out.error_class || '未知'}（未做任何改动）`,
+    }[out.status] || `状态：${out.status}`;
+    box.replaceChildren(el('div', '', msg));
+  }
+  loadForgetAudit();
+}
+
+async function confirmForget() {
+  if (!forgetPlan) return;
+  const ids = [...document.querySelectorAll('#forget-preview input[data-fid]')]
+    .filter(cb => cb.checked).map(cb => cb.dataset.fid);
+  if (!ids.length) { notice('#records-notice', '请至少勾选一张卡。'); return; }
+  if (!(await uiConfirm(`软失效 ${ids.length} 张记忆卡？（可从记忆库列表恢复）`, { danger: true }))) return;
+  try {
+    const out = await api('/api/forget/confirm',
+      { token: forgetPlan.token, approved_ids: ids, approval_hash: forgetPlan.approval_hash });
+    const box = $('#forget-preview');
+    box.hidden = false;
+    box.replaceChildren(el('div', '',
+      out.status === 'executed' ? `已遗忘 ${out.count ?? (out.forgotten || []).length} 张卡（request ${out.request_id}）。` :
+      `未执行：${out.status}${out.reason_code ? '（' + out.reason_code + '）' : ''}`));
+    forgetPlan = null;
+    loadRecords($('#search-q').value.trim(), true); refresh(); loadForgetAudit();
+  } catch (e) { notice('#records-notice', e.message); }
+}
+
+async function loadForgetAudit() {
+  const box = $('#forget-audit');
+  if (!box) return;
+  try {
+    const out = await api('/api/forget/audit');
+    const rows = out.rows || [];
+    if (!rows.length) { box.replaceChildren(); return; }
+    const head = el('p', 'ef-field', '最近遗忘审计（#hash8 · 类型 · 状态 · N）：');
+    const list = el('div');
+    rows.slice(0, 8).forEach(r => {
+      list.append(el('div', '',
+        `#${r.request_sha8} · ${r.request_type} · ${r.status} · ${r.n_selected}`));
+    });
+    box.replaceChildren(head, list);
+  } catch (e) { /* 审计失败不打扰主流程 */ }
 }
 
 async function activateProfile(name) {
@@ -326,7 +527,7 @@ async function deleteProfile(p) {
   if (!(await uiConfirm(`删除连接「${p.name}」？`, { danger: true }))) return;
   try {
     await api('/api/profiles/delete', { name: p.name });
-    if (editingProfile === p.name) {   // 正在编辑的档被删 → 关编辑器
+    if (editingProfile === p.name) {
       editingProfile = null;
       $('#panel-editor').hidden = true;
     }
@@ -343,7 +544,7 @@ async function refreshAgents() {
     badge.hidden = !out.configured;
     badge.textContent = out.configured;
     const key = JSON.stringify(out.agents);
-    if (key === lastAgentsKey) return;   // 未变化不重建（保住点击）
+    if (key === lastAgentsKey) return;
     lastAgentsKey = key;
     const ul = $('#agents');
     ul.replaceChildren();
@@ -355,7 +556,6 @@ async function refreshAgents() {
         el('b', 'ef-field', `No.${String(i + 1).padStart(2, '0')}`),
         el('strong', '', a.name.toUpperCase()),
         el('span', 'ef-field', a.cn));
-      // 状态以配置文件为中心如实描述（是否装了应用不做臆断）
       let stateCls = 'is-hidden';
       let stateText = '未检测到';
       if (a.configured) {
@@ -407,13 +607,414 @@ function logSelfcheck(text) {
   pre.scrollTop = pre.scrollHeight;
 }
 
+// ---------------------------------------------------------------- 主动监听
+function tsShort(ts) {
+  return String(ts || '').replace('T', ' ').slice(5, 16);
+}
+
+async function refreshListen() {
+  try {
+    renderListen(await api('/api/listen'));
+    lastListenOkAt = Date.now();
+    return true;
+  } catch (e) {
+    // P3（§4.1）：刷新失败写常驻提醒区，不占用一次性操作反馈节点
+    renderListenAttention([{ kind: 'refresh_failed', message: `监听状态刷新失败：${e.message}` }]);
+    return false;
+  }
+}
+
+// 常驻提醒区（§4.1）：仅 /api/listen 渲染周期可写；后端已排序，前端不猜；
+// 不被操作动作清空
+const ATTENTION_CN = {
+  ingest_error: '入库失败', state_write_error: '状态写入异常',
+  consumer_stalled: '消费者停滞', memory_not_ready: '记忆系统未启动',
+  hook_reinstall: 'Hook 需重装', mcp_reconnect: 'MCP 需重接',
+  migration_required: '配置需迁移', config_unsupported: '配置版本未知',
+  mock_backend: 'Mock 演示', refresh_failed: '刷新失败',
+};
+
+function renderListenAttention(items) {
+  const ul = $('#listen-attention');
+  if (!ul) return;
+  if (!items || !items.length) { ul.replaceChildren(); return; }
+  ul.replaceChildren(...items.map((it) => {
+    const li = el('li', `listen-attention-item ${it.kind === 'mock_backend' ? 'is-config' : ''}`.trim());
+    li.append(el('span', 'ef-tag', ATTENTION_CN[it.kind] || it.kind));
+    li.append(el('span', 'ef-field', it.message || ''));
+    return li;
+  }));
+}
+
+const PRIVACY_CONFIRM = [
+  '开启后，被允许来源的 Agent 对话原文会暂存到本机 runs/listener/；',
+  '达到入库条件时，对话内容会发送给当前连接的模型服务用于抽取记忆。',
+  '默认所有来源关闭；关闭总开关立即停止新增原文（已有缓冲保留）。',
+  '来源开关只是记录偏好，不是调用方认证。确定开启？',
+].join('\n');
+
+// 渠道主状态推导（§5.5 状态映射表）——只表达可证实的事实
+function channelStatus(a, cfg) {
+  const enabled = !!cfg.sources?.[a.agent];
+  const allowed = !!cfg.enabled && enabled;
+  const hasEvent = !!a.last_event;
+  if (a.needs_reinstall) {
+    return { cls: 'is-alert', text: '需要重装 Hook',
+             sub: diagText(a, 'hook') || 'hook 路径/结构异常' };
+  }
+  if (a.mcp_needs_reconnect) {
+    return { cls: 'is-alert', text: '需要重新接入 MCP',
+             sub: diagText(a, 'mcp') || 'MCP env/root 漂移' };
+  }
+  if (a.update_available) {
+    return { cls: 'is-draft', text: '可更新 Hook', sub: '现有 hook 仍健康，可继续使用' };
+  }
+  if (!enabled) return { cls: 'is-hidden', text: '未启用', sub: '' };
+  if (!cfg.enabled) return { cls: 'is-hidden', text: '已选择', sub: '总开关关闭，不会记录' };
+  if (a.supported && !a.present && !hasEvent) {
+    return { cls: 'is-alert', text: '待安装 Hook', sub: '安装后完全重启 Agent 生效' };
+  }
+  if (a.supported && a.installed && !hasEvent) {
+    return { cls: 'is-hidden', text: '已配置 / 待验证', sub: '完全重启 Agent 后发起一轮对话' };
+  }
+  if (!a.supported && !hasEvent) {
+    return { cls: 'is-hidden', text: '等待主动上报',
+             sub: 'MCP 工具 listen_turn 或 REST /api/listen/turn' };
+  }
+  return { cls: '', text: '已收到事件', sub: '' };
+}
+
+function diagText(a, channel) {
+  const d = (a.diagnostics || []).find((x) => x.channel === channel);
+  if (!d) return '';
+  const kindCN = {
+    missing_python: 'python 路径不存在', missing_script: 'hook 脚本不存在',
+    root_mismatch: '监听目录不一致', incomplete: '事件不齐全',
+    malformed: '配置结构不可解析', agent_mismatch: 'LMEM_AGENT 不一致',
+  };
+  let t = kindCN[d.kind] || d.kind;
+  if (d.kind === 'root_mismatch' && d.actual_root) t += `（旧 ${d.actual_root}）`;
+  return t;
+}
+
+function renderListen(out) {
+  listenData = out;
+  const cfg = out.config || {};
+  const rt = out.runtime || {};
+
+  // 页头状态
+  const sel = Object.entries(cfg.sources || {}).filter(([, v]) => v).map(([k]) => k);
+  $('#listen-state').textContent = !cfg.enabled ? '未开启'
+    : (sel.length ? `已选 ${sel.length} 个 │ 每 ${cfg.rounds_per_store} 轮入库` : '待选择 Agent');
+
+  // 设置区：开关与轮数输入不被轮询覆盖（输入焦点时不回写）
+  const sw = $('#listen-enabled');
+  if (document.activeElement !== sw) sw.checked = !!cfg.enabled;
+  const roundsInput = $('#listen-rounds');
+  if (document.activeElement !== roundsInput &&
+      String(cfg.rounds_per_store || 5) !== roundsInput.value)
+    roundsInput.value = cfg.rounds_per_store || 5;
+
+  const facts = [
+    `已选来源 ${sel.length} / 8`,
+    `缓冲 ${out.total_buffered ?? 0} 轮`,
+    `活动会话 ${(out.sessions || []).length}`,
+    rt.consumer_alive ? '消费者 运行中' : '消费者 未运行',
+  ];
+  if (rt.pending_batches > 1) facts.push(`待回填 ${rt.pending_batches} 批`);
+  $('#listen-facts').replaceChildren(...facts.map((t) => el('span', null, t)));
+  $('#listen-buffered').textContent = `缓冲 ${out.total_buffered ?? 0} 轮（可入库 ${rt.actionable_buffered ?? 0}）`;
+
+  // 常驻提醒（P3 §4.1）：attention（后端排序）+ 迁移/schema 通知都写
+  // #listen-attention；#listen-notice 只留给一次性操作反馈，poll 不写
+  renderListenAttention([
+    ...(out.attention || []),
+    ...(out.migration_notices || []).map((n) =>
+      ({ kind: 'migration_required', message: n })),
+    rt.schema_status === 'unsupported'
+      ? { kind: 'config_unsupported',
+          message: '监听配置为未知新版本：捕获保持关闭，请升级 LMem。' } : null,
+  ].filter(Boolean));
+
+  // 入库中横幅（心跳新鲜是正常工作状态，不报警）
+  const banner = $('#listen-ingest-banner');
+  const prog = rt.ingest_in_progress;
+  if (prog && prog.batch_id) {
+    banner.hidden = false;
+    banner.textContent = `正在入库 │ ${prog.batch_id} │ attempt ${String(prog.attempt_id || '').slice(-6)} │ 开始 ${tsShort(new Date((prog.started_at || 0) * 1000).toISOString())}`;
+  } else {
+    banner.hidden = true;
+  }
+
+  // 渠道列表（稳定键）
+  const akey = JSON.stringify(out.agents);
+  if (akey !== lastListenAgentsKey) {
+    lastListenAgentsKey = akey;
+    const ul = $('#listen-agents');
+    ul.replaceChildren();
+    (out.agents || []).forEach((a) => {
+      const st = channelStatus(a, cfg);
+      const li = el('li');
+      const main = el('div');
+      const title = el('div');
+      title.append(el('strong', '', SOURCE_CN[a.agent] || a.agent));
+      title.append(el('span', `ef-state ${st.cls}`.trim(), st.text));
+      // 次级状态：入库待重试（可与捕获主状态并列）
+      if (a.error_sessions > 0 && cfg.sources?.[a.agent]) {
+        title.append(el('span', 'ef-state is-draft', '入库待重试'));
+      }
+      main.append(title);
+      const meta = el('div', 'meta');
+      const way = a.supported ? 'hook（UserPromptSubmit + Stop）'
+        : a.agent === 'custom' ? 'MCP listen_turn / REST /api/listen/turn'
+        : 'MCP listen_turn（主动上报）';
+      meta.append(el('span', 'ef-field', way));
+      if (a.supported) {
+        const ev = a.events || {};
+        meta.append(el('span', 'ef-field',
+          `hook: ${ev.UserPromptSubmit ? '✓' : '—'} UserPromptSubmit │ ${ev.Stop ? '✓' : '—'} Stop` +
+          (a.config_path ? ` │ ${a.config_path}` : '')));
+      }
+      if (a.hook_installed_at) {
+        meta.append(el('span', 'ef-field',
+          `hook 安装于 ${tsShort(new Date(a.hook_installed_at * 1000).toISOString())}`));
+      }
+      if (a.last_event) {
+        meta.append(el('span', 'ef-field', `最近事件 ${tsShort(a.last_event)}（${a.last_channel || '—'}）`));
+      }
+      if (st.sub) meta.append(el('span', 'ef-field', st.sub));
+      if (a.error_sessions > 0 && cfg.sources?.[a.agent] && a.last_error) {
+        meta.append(el('span', 'ef-field', `入库错误：${a.last_error}`));
+      }
+      if (a.agent === 'custom') {
+        meta.append(el('span', 'ef-field',
+          'REST 上报服务端强制归入 custom；未知 MCP 来源同样归入 custom'));
+      }
+      main.append(meta);
+      li.append(main);
+      const acts = el('div', 'acts');
+      // 来源开关（与 hook 操作相互独立）
+      const src = el('button', `ef-btn small${cfg.sources?.[a.agent] ? '' : ' ghost'}`,
+                     cfg.sources?.[a.agent] ? '暂停来源' : '允许来源');
+      src.dataset.act = 'listen-source';
+      src.dataset.agent = a.agent;
+      src.dataset.enable = cfg.sources?.[a.agent] ? '' : '1';
+      acts.append(src);
+      if (a.supported) {
+        if (a.needs_reinstall || !a.present) {
+          const inst = el('button', 'ef-btn small',
+                          a.needs_reinstall ? '重新安装监听 hook' : '安装监听 hook');
+          inst.dataset.act = 'listen-install';
+          inst.dataset.agent = a.agent;
+          acts.append(inst);
+        } else if (a.update_available) {
+          const upd = el('button', 'ef-btn small', '更新 Hook');
+          upd.dataset.act = 'listen-install';
+          upd.dataset.agent = a.agent;
+          acts.append(upd);
+        } else {
+          const inst = el('button', 'ef-btn small', '重装 Hook');
+          inst.dataset.act = 'listen-install';
+          inst.dataset.agent = a.agent;
+          acts.append(inst);
+        }
+        const del = el('button', 'ef-btn small', '移除 Hook');
+        del.dataset.act = 'listen-uninstall';
+        del.dataset.agent = a.agent;
+        acts.append(del);
+      }
+      if (a.mcp_needs_reconnect) {
+        const re = el('button', 'ef-btn small', '重新接入 MCP');
+        re.dataset.act = 'mcp-reconnect';
+        re.dataset.agent = a.agent;
+        acts.append(re);
+      }
+      li.append(acts);
+      ul.append(li);
+    });
+  }
+
+  // 会话（稳定键 + 保留滚动/焦点）
+  const sessions = out.sessions || [];
+  const skey = JSON.stringify(sessions);
+  if (skey !== lastListenSessionsKey) {
+    lastListenSessionsKey = skey;
+    const sul = $('#listen-sessions');
+    const scroll = sul.scrollTop;
+    $('#listen-sessions-empty').hidden = sessions.length > 0;
+    $('#listen-sessions-empty').textContent = !(cfg.sources && sel.length)
+      ? '尚未选择任何来源：在上方「监听渠道」允许至少一个 Agent。'
+      : '已选择来源，但还没有收到会话事件。';
+    sul.replaceChildren();
+    sessions.forEach((s) => {
+      const li = el('li');
+      const main = el('div');
+      const title = el('div');
+      title.append(el('span', 'ef-tag', s.agent),
+        el('span', 'ef-field', `会话 ${String(s.session_id).slice(0, 12)}`));
+      if (!s.source_enabled) title.append(el('span', 'ef-state is-hidden', '来源已暂停'));
+      main.append(title);
+      const meta = el('div', 'meta');
+      meta.append(el('span', 'ef-field',
+        `缓冲 ${s.buffered_rounds}/${cfg.rounds_per_store} │ 已入库 ${s.stored_rounds} 轮`));
+      meta.append(el('span', 'ef-field', `最近事件 ${tsShort(s.last_event) || '—'}`));
+      main.append(meta);
+      if (s.last_error) {
+        const err = el('p', 'ef-notice');
+        err.dataset.flag = '错误';
+        err.textContent = `${s.last_error}（冷却后自动重试）`;
+        main.append(err);
+      }
+      li.append(main);
+      sul.append(li);
+    });
+    sul.scrollTop = scroll;
+  }
+
+  // 入库历史（稳定键）
+  const hist = out.history || [];
+  if (hist.length) noticeIngestBatch(out.latest_batch || hist[0]);
+  const hkey = JSON.stringify(hist);
+  if (hkey !== lastListenHistoryKey) {
+    lastListenHistoryKey = hkey;
+    const hul = $('#listen-history');
+    const scroll = hul.scrollTop;
+    $('#listen-history-empty').hidden = hist.length > 0;
+    hul.replaceChildren();
+    hist.forEach((h) => {
+      const li = el('li');
+      const main = el('div');
+      const title = el('div');
+      title.append(el('span', 'ef-tag', h.agent || '—'),
+        el('span', 'ef-field', `${tsShort(h.ts)}`),
+        el('span', 'ef-field', `${h.rounds} 轮${h.final ? '（收尾）' : ''}`));
+      if (h.notice_level === 'warning') title.append(el('span', 'ef-state is-draft', '有提醒'));
+      else if (h.notice_level === 'info') title.append(el('span', 'ef-state is-hidden', '提示'));
+      main.append(title);
+      const meta = el('div', 'meta');
+      // P2：主展示落库口径 atoms_added（atoms 是抽取数）；附规则卡/笔记/原因
+      const atomsAdded = Number.isFinite(+h.atoms_added) ? +h.atoms_added : h.atoms;
+      meta.append(el('span', 'ef-field',
+        `落库 atoms +${atomsAdded}（抽取 ${h.atoms_extracted ?? h.atoms ?? 0}）` +
+        ` │ 规则卡 +${h.rule_cards_added ?? 0} │ 笔记 +${h.note_cards_added ?? 0}` +
+        ` │ 库存 ${h.cards_after} 卡`));
+      const tags = [];
+      if (h.llm) tags.push(`llm=${h.llm}`);
+      if (h.degraded_to) tags.push(`降级→${h.degraded_to}`);
+      if (h.extract_status) tags.push(`extract=${h.extract_status}`);
+      if (h.missing_assistant_rounds) tags.push(`assistant 空 ${h.missing_assistant_rounds} 轮`);
+      if (tags.length) meta.append(el('span', 'ef-field', tags.join(' │ ')));
+      if (h.info) meta.append(el('span', 'ef-field', h.info));
+      main.append(meta);
+      const warn = warnText(h.warning);
+      if (warn) {
+        const w = el('div', 'ef-field history-warning');
+        w.textContent = warn;
+        main.append(w);
+      }
+      li.append(main);
+      hul.append(li);
+    });
+    hul.scrollTop = scroll;
+  }
+}
+
+async function saveListenSettings() {
+  const btn = $('#btn-listen-save');
+  btn.setAttribute('aria-busy', 'true');
+  try {
+    const rounds = parseInt($('#listen-rounds').value, 10);
+    if (!Number.isFinite(rounds) || rounds < 1 || rounds > 50) {
+      notice('#listen-notice', '轮数需在 1–50 之间（未保存）。');
+      return;
+    }
+    await api('/api/listen/config', { rounds });
+    flashDone(btn, '已保存');
+    notice('#listen-notice', `已设为每 ${rounds} 轮自动入库。`);
+    await refreshListen();
+  } catch (e) {
+    notice('#listen-notice', `保存失败：${e.message}`);
+    await refreshListen();   // 回滚到服务端快照
+  } finally {
+    btn.removeAttribute('aria-busy');
+  }
+}
+
+async function toggleListenEnabled(next) {
+  if (next) {
+    const okBtn = $('#listen-enabled');
+    okBtn.setAttribute('aria-busy', 'true');
+    const ok = await uiConfirm(PRIVACY_CONFIRM, { title: '开启主动监听' });
+    if (!ok) {
+      okBtn.checked = false;           // 取消：不改后端，视觉回滚
+      okBtn.removeAttribute('aria-busy');
+      return;
+    }
+    try {
+      await api('/api/listen/config', { enabled: true });
+      notice('#listen-notice', '主动监听已开启：与被允许 Agent 的对话将自动记录，攒够轮数即入库。');
+    } catch (e) {
+      okBtn.checked = false;
+      notice('#listen-notice', `开启失败：${e.message}`);
+    } finally {
+      okBtn.removeAttribute('aria-busy');
+    }
+  } else {
+    try {
+      await api('/api/listen/config', { enabled: false });
+      notice('#listen-notice', '主动监听已关闭：不再新增原文，已有缓冲保留，可随时再开。');
+    } catch (e) {
+      notice('#listen-notice', `关闭失败：${e.message}`);
+    }
+  }
+  await refreshListen();
+  refresh();
+}
+
+async function toggleListenSource(agent, enable) {
+  try {
+    await api('/api/listen/source', { agent, enabled: !!enable });
+    notice('#listen-notice',
+      `${SOURCE_CN[agent] || agent} 来源已${enable ? '允许' : '暂停'}${enable ? '' : '（已有缓冲保留）'}。`);
+    await refreshListen();
+  } catch (e) { notice('#listen-notice', e.message); }
+}
+
+async function installListen(agent) {
+  try {
+    const out = await api('/api/listen/install', { agent });
+    if (out.installed) {
+      notice('#listen-notice', `${out.cn || agent} hook 已写入（${out.config_path}，备份 ${out.backup || '新文件'}）。` +
+        '安装不改变开关；完全退出并重新打开该 Agent 后生效。');
+    } else {
+      notice('#listen-notice', out.note || '该 Agent 暂不支持被动监听。');
+    }
+  } catch (e) { notice('#listen-notice', `安装失败：${e.message}`); }
+  refreshListen();
+}
+
+async function uninstallListen(agent) {
+  if (!(await uiConfirm(`移除 ${SOURCE_CN[agent] || agent} 的监听 hook？其他配置不动，可随时重装。`)))
+    return;
+  try {
+    const out = await api('/api/listen/uninstall', { agent });
+    notice('#listen-notice', out.note || '已移除。');
+  } catch (e) { notice('#listen-notice', `移除失败：${e.message}`); }
+  refreshListen();
+}
+
+async function reconnectMcp(agent) {
+  try {
+    const out = await api('/api/agents/connect', { agent });
+    notice('#listen-notice', `${out.name} MCP 已按当前监听目录重新接入（备份 ${out.backup || '新文件'}）。请完全重启该 Agent。`);
+  } catch (e) { notice('#listen-notice', `重新接入失败：${e.message}`); }
+  refreshListen(); refresh();
+}
+
 // ---------------------------------------------------------------- 绑定
 function bind() {
 
-  // ============================================================
-  // D8 根治：document 级事件委托——所有交互经单一 listener 按 data-act
-  // 分发。元素被轮询/列表重建替换也永不丢响应；不再依赖元素存活。
-  // ============================================================
+  // D8 根治：document 级事件委托——所有交互经单一 listener 按 data-act 分发。
   const ACTIONS = {
     start: startSystem,
     async demo(btn) {
@@ -444,6 +1045,17 @@ function bind() {
       finally { btn.removeAttribute('aria-busy'); setStatus('连接测试完成'); }
     },
     'refresh-agents': refreshAgents,
+    'listen-refresh': refreshListen,
+    'listen-save': () => saveListenSettings(),
+    'listen-source': (btn) => toggleListenSource(btn.dataset.agent, btn.dataset.enable === '1'),
+    'listen-install': (btn) => installListen(btn.dataset.agent),
+    'listen-uninstall': (btn) => uninstallListen(btn.dataset.agent),
+    'mcp-reconnect': (btn) => reconnectMcp(btn.dataset.agent),
+    'record-open': (btn) => {
+      const rows = (lastRecordsCache.rows || []);
+      const r = rows.find((x) => x.id === btn.dataset.id);
+      if (r) showRecordDetail(r);
+    },
     async selfcheck(btn) {
       btn.setAttribute('aria-busy', 'true');
       setStatus('自检运行中（约十几秒）', true);
@@ -524,17 +1136,48 @@ function bind() {
         } else notice('#records-notice', '操作失败：未找到该卡');
       } catch (e) { notice('#records-notice', e.message); }
     },
+    async 'session-purge'(btn) {
+      const session_id = btn.dataset.sessionId;
+      try {
+        const preview = await api('/api/session/purge', { session_id });
+        const counts = preview.counts || {};
+        const confirmed = await uiConfirm(
+          `清除会话 ${session_id}？将移除 ${counts.source_messages || 0} 条原始消息、` +
+          `${counts.source_spans || 0} 个来源片段、${counts.cards || 0} 张依赖记忆卡` +
+          `（包含引用该来源的跨会话卡）。此操作不可恢复；现有备份不会同步删除。`,
+          { danger: true });
+        if (!confirmed) return;
+        const result = await api('/api/session/purge', { session_id, execute: true });
+        notice('#records-notice', `已清除来源会话 ${session_id}，移除 ${result.count || 0} 张依赖卡。`);
+        loadRecords($('#search-q').value.trim(), true); refresh();
+        $('#record-detail').hidden = true;
+      } catch (e) { notice('#records-notice', e.message); }
+    },
     async 'record-delete'(btn) {
       const id = btn.dataset.id;
-      if (!(await uiConfirm(`删除记忆卡 ${id}？不可恢复。`, { danger: true }))) return;
+      if (!(await uiConfirm(`删除记忆卡 ${id}？这会删除派生卡及其证据链接，原始会话仍保留。`, { danger: true }))) return;
       try {
         const out = await api('/api/records/delete', { id });
         if (out.ok) {
-          notice('#records-notice', `已删除 ${id}`);
+          notice('#records-notice', `已删除 ${id}；原始会话仍保留`);
           loadRecords($('#search-q').value.trim(), true); refresh();
           $('#record-detail').hidden = true;
         } else notice('#records-notice', '删除失败：未找到该卡');
       } catch (e) { notice('#records-notice', e.message); }
+    },
+    async 'record-restore'(btn) {
+      const id = btn.dataset.id;
+      try {
+        const out = await api('/api/forget/restore', { card_id: id });
+        if (out.status === 'restored') {
+          notice('#records-notice', `已恢复 ${out.restored.length} 张遗忘卡（request ${out.request_id}）`);
+          loadRecords($('#search-q').value.trim(), true); refresh(); loadForgetAudit();
+          $('#record-detail').hidden = true;
+        } else notice('#records-notice', `恢复未执行：${out.status}（${out.reason_code || ''}）`);
+      } catch (e) { notice('#records-notice', e.message); }
+    },
+    async 'forget-confirm'() {
+      await confirmForget();
     },
     preset(chip) {
       const preset = (state?.presets || []).find((p) => p.name === chip.textContent);
@@ -558,7 +1201,6 @@ function bind() {
   };
   $('#sel-kind').addEventListener('change', () =>
     loadRecords($('#search-q').value.trim(), true));
-  // D10 双保险：document 级事件委托——列表/表单被轮询重建也不影响回车搜索
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && e.target && e.target.id === 'search-q') {
       e.preventDefault();
@@ -576,16 +1218,26 @@ function bind() {
     try {
       const out = await api('/api/ingest', { text });
       $('#ingest-text').value = '';
-      notice('#records-notice', `已导入 ${out.sessions} 个会话，现有 ${out.cards} 张记忆卡`);
+      // P2-9：导入结果同时展示 info/warning（不再只显示会话数）
+      let msg = `已导入 ${out.sessions} 个会话，落库 ${out.atoms_added ?? out.atoms ?? 0} 条原子，现有 ${out.cards} 张记忆卡`;
+      if (out.info) msg += `；${out.info}`;
+      notice('#records-notice', msg);
+      if (out.warning) notice('#records-notice', `${msg}\n${warnText(out.warning)}`);
       loadRecords($('#search-q').value.trim());
       refresh();
     } catch (err) { notice('#records-notice', `导入失败：${err.message}`); }
     finally { btn.removeAttribute('aria-busy'); }
   };
 
+  // —— 自然语言遗忘：预览优先（design §8.1 桌面永远先预览再确认）——
+  const formForget = $('#form-forget');
+  if (formForget) {
+    formForget.onsubmit = submitForgetPreview;
+    loadForgetAudit();
+  }
 
-  // —— 模型自动查询：URL 填写正确（失焦/回车）即拉取 /v1/models 填 datalist；
-  // —— 不提供查询的端点静默降级为手输（提示但不打扰）——
+
+  // —— 模型自动查询：URL 填写正确（失焦/回车）即拉取 /v1/models 填 datalist ——
   let modelsTimer = null;
   const autoQueryModels = () => {
     clearTimeout(modelsTimer);
@@ -617,8 +1269,8 @@ function bind() {
   };
   $('#pf-url').addEventListener('change', autoQueryModels);
   $('#pf-url').addEventListener('keydown', e => { if (e.key === 'Enter') autoQueryModels(); });
-  $('#pf-key').addEventListener('change', autoQueryModels);   // 补密钥后重查(私有模型)
-  $('#pf-protocol').addEventListener('change', () => {        // 协议切换重置提示
+  $('#pf-key').addEventListener('change', autoQueryModels);
+  $('#pf-protocol').addEventListener('change', () => {
     if ($('#pf-protocol').value !== 'openai')
       $('#pf-models-msg').textContent = '该协议暂无列表服务，请直接输入模型名';
   });
@@ -652,6 +1304,11 @@ function bind() {
     } catch (err) { notice('#link-notice', err.message); }
   };
 
+  $('#form-listen').onsubmit = (e) => e.preventDefault();
+  $('#listen-enabled').addEventListener('change', (e) => {
+    toggleListenEnabled(e.target.checked);
+  });
+
   $('#form-custom').onsubmit = async (e) => {
     e.preventDefault();
     const path = $('#custom-path').value.trim();
@@ -667,18 +1324,36 @@ function bind() {
 
 // ---------------------------------------------------------------- 启动
 let pollInFlight = false;
+let lastRecordsCache = { rows: [] };
 
 async function boot() {
   wireTheme();
+  wireDialogs();
   wireReadouts();
+  const toastClose = $('#ingest-toast-close');
+  if (toastClose) toastClose.addEventListener('click', hideIngestToast);
   bind();
-  $('#status-date').textContent = `${todayField()} │ LMEM v4`;
+  $('#status-date').textContent = `${todayField()} │ LMEM v5`;
   route();
   await refresh();
   setInterval(async () => {
     if (pollInFlight || document.hidden) return;  // 未返回不叠加；后台页暂停轮询
     pollInFlight = true;
-    try { await refresh(); } finally { pollInFlight = false; }
+    try {
+      await refresh();
+      if (location.hash === '#/listen') {
+        const okFlag = await refreshListen();
+        // 状态行：显示最近成功刷新时间；失败时明示"可能不是最新"
+        if (okFlag) {
+          const t = new Date(lastListenOkAt);
+          const p = (x) => String(x).padStart(2, '0');
+          $('#status-text').textContent =
+            `监听状态 ${p(t.getHours())}:${p(t.getMinutes())}:${p(t.getSeconds())} 刷新`;
+        } else {
+          $('#status-text').textContent = '状态可能不是最新（刷新失败）';
+        }
+      }
+    } finally { pollInFlight = false; }
   }, 6000);
 }
 

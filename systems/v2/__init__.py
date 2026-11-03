@@ -56,40 +56,46 @@ def run(questions: list[dict], out_dir: str | Path, tag: str = "v2",
     out_dir.mkdir(parents=True, exist_ok=True)
     model_cfg = model_cfg or deepseek_config()
     backend = OpenAICompatBackend()
+    try:
 
-    if limit:
-        questions = questions[:limit]
-    groups = group_by_haystack(questions)
+        if limit:
+            questions = questions[:limit]
+        groups = group_by_haystack(questions)
 
-    def build_group(g):
-        store = MemoryStore(":memory:")
-        for s in g["sessions"]:
-            ingest_rules(store, s)
-        index = DenseIndex()
-        index.add(store.all_cards())
-        return store, index
+        def build_group(g):
+            from contextlib import ExitStack
+            with ExitStack() as resources:
+                store = resources.enter_context(MemoryStore(":memory:"))
+                for s in g["sessions"]:
+                    ingest_rules(store, s)
+                index = resources.enter_context(DenseIndex())
+                index.add(store.all_cards())
+                resources.pop_all()
+                return store, index
 
-    def answer_one(ctx, q):
-        store, index = ctx
-        try:
-            ans, meta = answer_question(store, index, backend, model_cfg,
-                                        q["question"], q.get("question_date"), abstain)
-        except Exception as e:
-            ans = ABSTAIN
-            meta = {"qtype": "error", "error": str(e)[:200]}
-        return ans, meta
+        def answer_one(ctx, q):
+            store, index = ctx
+            try:
+                ans, meta = answer_question(store, index, backend, model_cfg,
+                                            q["question"], q.get("question_date"), abstain)
+            except Exception as e:
+                ans = ABSTAIN
+                meta = {"qtype": "error", "error": str(e)[:200]}
+            return ans, meta
 
-    t0 = time.time()
-    records, usage_total = run_pipeline(
-        groups, build_group, answer_one, out_dir, tag, workers=workers)
+        t0 = time.time()
+        records, usage_total = run_pipeline(
+            groups, build_group, answer_one, out_dir, tag, workers=workers)
 
-    summary = {"tag": tag, "n_questions": len(records),
-               "elapsed_s": round(time.time() - t0, 1), "usage": usage_total,
-               "qtype_dist": dict(Counter(r["question_type"] for r in records))}
-    (out_dir / f"run_summary_{tag}.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(json.dumps(summary, ensure_ascii=False))
-    return summary
+        summary = {"tag": tag, "n_questions": len(records),
+                   "elapsed_s": round(time.time() - t0, 1), "usage": usage_total,
+                   "qtype_dist": dict(Counter(r["question_type"] for r in records))}
+        (out_dir / f"run_summary_{tag}.json").write_text(
+            json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
+        print(json.dumps(summary, ensure_ascii=False))
+        return summary
+    finally:
+        backend.close()
 
 
 def main() -> None:
