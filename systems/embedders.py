@@ -91,6 +91,58 @@ class _ClosableEmbedder:
         self.close()
 
 
+class OpenAIEmbedder(_ClosableEmbedder):
+    """Explicit OpenAI-compatible embedding service, without local model discovery."""
+
+    BATCH = 32
+
+    def __init__(self, base_url: str, model: str, api_key: str = "", *,
+                 timeout_s: float = 15.0) -> None:
+        super().__init__()
+        from systems.model_catalog import normalize_base_url
+        import httpx
+        self.base_url = normalize_base_url("openai", base_url)
+        if not model or not model.strip():
+            raise ValueError("请查询并选择嵌入模型")
+        self.model = model.strip()
+        self.name = f"openai:{self.model}"
+        self._client = httpx.Client(timeout=httpx.Timeout(timeout_s, connect=min(3.0, timeout_s)))
+        self._headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        self._dimensions = None
+
+    def embed(self, texts: list[str]):
+        import numpy as np
+        with self._resource_lock:
+            self._ensure_open()
+            out = []
+            for start in range(0, len(texts), self.BATCH):
+                batch = texts[start:start + self.BATCH]
+                response = self._client.post(
+                    self.base_url + "/embeddings", headers=self._headers,
+                    json={"model": self.model, "input": batch, "encoding_format": "float"})
+                response.raise_for_status()
+                payload = response.json()
+                items = payload.get("data") if isinstance(payload, dict) else None
+                if not isinstance(items, list) or len(items) != len(batch):
+                    raise ValueError("嵌入接口返回的向量数量与输入不符")
+                if any(not isinstance(item, dict) for item in items):
+                    raise ValueError("嵌入接口返回了无效向量")
+                if sorted(item.get("index", -1) for item in items) != list(range(len(batch))):
+                    raise ValueError("嵌入接口返回的索引缺失或重复")
+                items.sort(key=lambda item: item["index"])
+                vectors = np.asarray([item.get("embedding") for item in items], dtype=np.float32)
+                if vectors.ndim != 2 or vectors.shape[1] == 0 or not np.isfinite(vectors).all():
+                    raise ValueError("嵌入接口返回了无效向量")
+                if self._dimensions is not None and vectors.shape[1] != self._dimensions:
+                    raise ValueError("嵌入模型的向量维数发生变化，请重启以重建索引")
+                self._dimensions = vectors.shape[1]
+                out.extend(vectors)
+            return out
+
+    def query_embed(self, questions: list[str]):
+        return self.embed(questions)
+
+
 class FastembedEmbedder(_ClosableEmbedder):
     """V5 精确路径：fastembed bge-small-en-v1.5（batch 256、512 截断，均与 V5 相同）。"""
 
@@ -191,11 +243,12 @@ class SubprocessEmbedder(_ClosableEmbedder):
 
     BATCH = 1024
 
-    def __init__(self, worker_embedder: str = "onnx") -> None:
+    def __init__(self, worker_embedder: str = "onnx", *, timeout_s: float = 30.0) -> None:
         super().__init__()
         self._python = sys.executable
         self._worker = str(Path(__file__).resolve().parent / "embed_worker.py")
         self._worker_embedder = worker_embedder
+        self.timeout_s = timeout_s
         self.name = "bge-small-en-v1.5" if worker_embedder == "fastembed"             else "bge-small-en-v1.5-onnx"
 
     def embed(self, texts: list[str]):
@@ -210,7 +263,7 @@ class SubprocessEmbedder(_ClosableEmbedder):
                 r = subprocess.run(
                     [self._python, self._worker],
                     input=json.dumps(batch), capture_output=True, text=True,
-                    encoding="utf-8", timeout=600, env=env)
+                    encoding="utf-8", timeout=self.timeout_s, env=env)
                 if r.returncode != 0:
                     raise RuntimeError(f"embed worker failed: {r.stderr[-400:]}")
                 payload = json.loads(r.stdout.strip().splitlines()[-1])
@@ -229,13 +282,15 @@ class ZhipuEmbedder(_ClosableEmbedder):
     BATCH = 64
 
     def __init__(self, api_key: str, base_url: str = "https://open.bigmodel.cn/api/paas/v4",
-                 model: str = "embedding-3", dimensions: int = 1024) -> None:
+                 model: str = "embedding-3", dimensions: int = 1024, *,
+                 timeout_s: float = 15.0, max_attempts: int = 2) -> None:
         super().__init__()
         from openai import OpenAI
         self.model = model
         self.dimensions = dimensions
         self.name = f"{model}-{dimensions}d"
-        self._client = OpenAI(base_url=base_url, api_key=api_key, timeout=120)
+        self._max_attempts = max_attempts
+        self._client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout_s, max_retries=0)
         self._init_cache()
 
     def _hash(self, text: str) -> str:
@@ -244,7 +299,7 @@ class ZhipuEmbedder(_ClosableEmbedder):
     def _embed_remote(self, texts: list[str]) -> list[list[float]]:
         # D4：GPU 嵌入服务冷启动/槽位争用偶发超时——首次快速重试一次再进退避
         last = None
-        for attempt in range(9):
+        for attempt in range(self._max_attempts):
             try:
                 r = self._client.embeddings.create(
                     model=self.model, input=texts, dimensions=self.dimensions)
@@ -252,10 +307,12 @@ class ZhipuEmbedder(_ClosableEmbedder):
             except Exception as e:  # noqa: BLE001
                 name = type(e).__name__
                 last = e
+                if attempt + 1 >= self._max_attempts:
+                    break
                 if attempt == 0 and any(x in name for x in ("Timeout", "Connect")):
                     time.sleep(1.0)          # 首次失败：1s 后快速重试
                     continue
-                if attempt >= 8:
+                if attempt >= 1:
                     break
                 wait = min(60.0, (2 ** min(attempt, 5)) * 2.0)
                 # MCP stdio 用 stdout 承载 JSON-RPC：运行期日志只进 stderr
@@ -308,20 +365,22 @@ class LlamaCppEmbedder(_ClosableEmbedder):
         "records that contain the answer or the relevant personal information."
     )
 
-    def __init__(self, base_url: str | None = None, model: str = "qwen3-embedding-4b") -> None:
+    def __init__(self, base_url: str | None = None, model: str = "qwen3-embedding-4b", *,
+                 timeout_s: float = 15.0, max_attempts: int = 2) -> None:
         super().__init__()
         import os
         from openai import OpenAI
         self.base_url = base_url or os.environ.get(
             "LLAMACPP_EMBED_URL", "http://127.0.0.1:8322/v1")
-        if not embed_server_alive(self.base_url):
+        if not embed_server_alive(self.base_url, timeout=min(1.5, timeout_s)):
             raise RuntimeError(
                 "GPU 嵌入服务未启动（默认档位 qwen4b）。二选一：\n"
                 "  1) 启动：scripts/start_embed_server.bat（需先 scripts/install.bat 下载模型）\n"
                 "  2) 降级：--embed small（bge-small CPU 子进程，本地零开销）")
         self.model = model
         self.name = f"llamacpp-{model}"
-        self._client = OpenAI(base_url=self.base_url, api_key="EMPTY", timeout=300)
+        self._max_attempts = max_attempts
+        self._client = OpenAI(base_url=self.base_url, api_key="EMPTY", timeout=timeout_s, max_retries=0)
         self._init_cache()
 
     def _hash(self, side: str, text: str) -> str:
@@ -331,17 +390,19 @@ class LlamaCppEmbedder(_ClosableEmbedder):
     def _embed_remote(self, texts: list[str]) -> list[list[float]]:
         # D4：GPU 冷启动/槽位争用偶发超时——首次快速重试一次再进退避
         last = None
-        for attempt in range(9):
+        for attempt in range(self._max_attempts):
             try:
                 r = self._client.embeddings.create(model=self.model, input=texts)
                 return [d.embedding for d in r.data]
             except Exception as e:  # noqa: BLE001
                 name = type(e).__name__
                 last = e
+                if attempt + 1 >= self._max_attempts:
+                    break
                 if attempt == 0 and any(x in name for x in ("Timeout", "Connect")):
                     time.sleep(1.0)
                     continue
-                if attempt >= 8:
+                if attempt >= 1:
                     break
                 wait = min(60.0, (2 ** min(attempt, 5)) * 2.0)
                 print(f"[embed] {name}, backoff {wait:.0f}s",
@@ -397,40 +458,47 @@ def embed_server_alive(url: str | None = None, timeout: float = 1.5) -> bool:
 
 
 def probe_default_tier() -> str:
-    """默认档位决策：GPU 服务在线 → qwen4b；否则降级 small（本地开销兜底）。"""
-    return "qwen4b" if embed_server_alive() else "small"
+    """Portable default; retained as a compatibility entrypoint."""
+    return "none"
 
 
-def make_embedder():
-    """默认（EMBED_BACKEND 未设）= Qwen3-Embedding-4B（GPU）——是否因开销改用
-    bge-small 由用户显式决定（--embed small / EMBED_BACKEND=small）。
-    服务不在线时快速失败并给出启动指引（不静默降级）。
-    显式档位：qwen4b / small / fastembed / auto(探测降级) / zhipu / onnx / onnx_sub / none。
+def make_embedder(backend=None, *, url=None, model=None, api_key=None, timeout_s=15.0):
+    """Build an explicit embedding choice; default is model-free lexical search.
+
+    Historical model-specific choices remain accepted for existing deployments.
+    auto only uses the supplied service configuration and never scans the host.
     """
     import os
-    backend = os.environ.get("EMBED_BACKEND", "qwen4b")
+    backend = backend or os.environ.get("EMBED_BACKEND", "none")
     if backend == "auto":
-        backend = probe_default_tier()
+        backend = "openai" if url and model else "none"
         print(f"[embed] auto 档位解析为 {backend}", file=sys.stderr, flush=True)
     if backend in ("none",):
         return None
+    if backend == "openai":
+        return OpenAIEmbedder(url or "", model or "", api_key or "", timeout_s=timeout_s)
     if backend == "zhipu":
-        key = os.environ.get("ZHIPU_EMBED_KEY")
+        key = api_key or os.environ.get("ZHIPU_EMBED_KEY")
         if not key:
             raise RuntimeError("EMBED_BACKEND=zhipu 需要 ZHIPU_EMBED_KEY")
-        return ZhipuEmbedder(api_key=key)
+        return ZhipuEmbedder(api_key=key, base_url=url or "https://open.bigmodel.cn/api/paas/v4",
+                             model=model or "embedding-3", timeout_s=timeout_s, max_attempts=1)
     if backend in ("llamacpp", "qwen4b"):
-        return LlamaCppEmbedder()
+        return LlamaCppEmbedder(base_url=url, model=model or "qwen3-embedding-4b",
+                                timeout_s=timeout_s, max_attempts=1)
     if backend == "qwen8b":
         # 8B 档：默认独立端口 8323（可与 4B 并存）；向量与 4B 不同分布，缓存键随 model 名隔离
-        url = os.environ.get("LLAMACPP_EMBED8B_URL", "http://127.0.0.1:8323/v1")
-        return LlamaCppEmbedder(base_url=url, model="qwen3-embedding-8b")
+        url = url or os.environ.get("LLAMACPP_EMBED8B_URL", "http://127.0.0.1:8323/v1")
+        return LlamaCppEmbedder(base_url=url, model=model or "qwen3-embedding-8b",
+                                timeout_s=timeout_s, max_attempts=1)
     if backend == "small":
-        return SubprocessEmbedder(worker_embedder="fastembed")
+        return SubprocessEmbedder(worker_embedder="fastembed", timeout_s=timeout_s)
     if backend == "onnx":
         return DirectOnnxEmbedder()
     if backend == "onnx_sub":
-        return SubprocessEmbedder(worker_embedder="onnx")
+        return SubprocessEmbedder(worker_embedder="onnx", timeout_s=timeout_s)
     # fastembed（V5 精确路径）也走子进程隔离：其 ORT session 的 arena 在变长 batch 下
     # 同样会碎片化增长（实测单进程 RSS 8GB+），子进程退出即彻底释放
-    return SubprocessEmbedder(worker_embedder="fastembed")
+    if backend == "fastembed":
+        return SubprocessEmbedder(worker_embedder="fastembed", timeout_s=timeout_s)
+    raise ValueError(f"未知嵌入档位: {backend}")

@@ -18,7 +18,8 @@ from pathlib import Path
 
 from lmem.listener import fileops
 from lmem.listener.config import (BUILTIN_SOURCES, CONFIG_VERSION, SCHEMA_OK,
-                                  SCHEMA_UNSUPPORTED, SCHEMA_V1, ListenConfig)
+                                  SCHEMA_UNSUPPORTED, SCHEMA_V1, ListenConfig,
+                                  CONFIG_SOURCE_NAME)
 
 
 @dataclass
@@ -71,6 +72,14 @@ def migrate_listen_config(root: Path,
     root = Path(root)
     cfg, status = ListenConfig.load_with_status(root / "config.json")
     res = MigrationResult(schema_status=status)
+
+    if (root / CONFIG_SOURCE_NAME).exists():
+        # Shared JSON owns policy migration. Do not reset a damaged document
+        # or re-enable sources inferred from installed hooks.
+        if status != SCHEMA_OK:
+            res.notices.append("共享配置不可用：监听保持关闭，请修复共享 JSON 配置。")
+        _migrate_history_only(root)
+        return res
 
     if status == SCHEMA_OK:
         _migrate_history_only(root)

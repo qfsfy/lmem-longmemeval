@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""主动监听的用户设置 v2（runs/listener/config.json）。
+"""主动监听设置：共享 JSON 的 listener 节，兼容未绑定的旧 config.json。
 
 v2 新增来源开关：总开关与来源开关共同决定"是否允许记录"，默认均为关闭；
 策略唯一：capture_allowed(agent) = enabled && sources[normalize(agent)]。
@@ -10,13 +10,16 @@ schema_status：
     unsupported   高于 2 的未知版本——不得降级覆盖，保持捕获关闭
     corrupt       JSON 损坏 / 顶层非对象——按关闭处理
 
-写入一律经 fileops.atomic_write_json，且必须持有 policy.lock（调用方负责）。
+监听目录中的 config-source.json 只记录共享配置路径，不保存第二份设置。
+写入必须持有 policy.lock（调用方负责），共享文档另有独立事务锁。
 """
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field, replace
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from lmem.listener import fileops
 
@@ -29,11 +32,93 @@ BUILTIN_SOURCES = ("zcode", "claude-code", "claude-desktop", "cursor",
                    "codex", "opencode", "trae", "custom")
 
 CONFIG_VERSION = 2
+CONFIG_SOURCE_NAME = "config-source.json"
 
 SCHEMA_OK = "ok"
 SCHEMA_V1 = "v1"
 SCHEMA_UNSUPPORTED = "unsupported"
 SCHEMA_CORRUPT = "corrupt"
+
+
+def shared_config_path(path: Path) -> Path | None:
+    """Resolve the shared document for a legacy listener config path.
+
+    A present but unreadable reference is an error, never permission to fall
+    back to an older local policy.
+    """
+    reference = Path(path).parent / CONFIG_SOURCE_NAME
+    if not reference.exists():
+        return None
+    raw = fileops.read_json_with_retry(reference)
+    if (not isinstance(raw, dict) or type(raw.get("version")) is not int
+            or raw["version"] != 1 or not isinstance(raw.get("config_path"), str)
+            or not raw["config_path"].strip()):
+        raise ValueError("invalid shared listener configuration reference")
+    target = Path(raw["config_path"])
+    if not target.is_absolute():
+        raise ValueError("shared listener configuration path must be absolute")
+    return target.resolve()
+
+
+def bind_shared_config(root: Path, config_path: Path | str) -> Path:
+    """Bind consumers and hooks to one JSON document before migration/start.
+
+    Only a first binding can migrate a valid legacy v2 policy. Once bound,
+    a missing shared document stays missing until explicit initialization or
+    repair; restarting must never restore stale recording authorization.
+    """
+    from lmem import settings
+
+    root, target = Path(root), Path(config_path).expanduser().resolve()
+    with fileops.file_lock(root / "policy.lock", timeout_s=5.0):
+        reference_exists = (root / CONFIG_SOURCE_NAME).exists()
+        try:
+            previous = shared_config_path(root / "config.json")
+        except (ValueError, OSError, fileops.LockTimeout):
+            # Unknown previous ownership cannot authorize migration of a
+            # missing target. A valid explicit document can repair the link.
+            if not target.exists():
+                settings.mark_bound(target)
+                return target
+            previous = None
+        marker = settings.binding_marker_path(target)
+        if previous == target:
+            settings.mark_bound(target)
+            return target
+        if not target.exists() and not marker.exists():
+            def initialize(document):
+                # update_document re-reads under its own lock. A competing
+                # initializer's saved document always takes precedence.
+                if not target.exists():
+                    if reference_exists:
+                        # A new explicitly selected document may initialize,
+                        # but this root's retired policy is never reused.
+                        document["listener"] = settings.default_document()["listener"]
+                    else:
+                        migrated = settings.load_document(
+                            target, legacy_listener_path=root / "config.json")
+                        document["listener"] = migrated.document["listener"]
+                return document
+            settings.update_document(initialize, path=target)
+        settings.mark_bound(target)
+        fileops.atomic_write_json(root / CONFIG_SOURCE_NAME,
+                                  {"version": 1, "config_path": str(target)}, indent=2)
+    return target
+
+
+@contextmanager
+def shared_document_lock(path: Path, timeout_s: float):
+    """Serialize event admission with all shared JSON editors.
+
+    Acquire only after policy.lock. Settings writers never acquire policy.lock,
+    so CLI/document edits and legacy listener edits share one lock order.
+    """
+    target = shared_config_path(path)
+    if target is None:
+        yield
+    else:
+        with fileops.file_lock(target.with_name(target.name + ".lock"), timeout_s=timeout_s):
+            yield
 
 
 def normalize_agent(agent: str) -> str:
@@ -130,8 +215,19 @@ class ListenConfig:
     def load_with_status(cls, path: Path) -> tuple["ListenConfig", str]:
         """读配置并返回 (配置, schema_status)。损坏/未知版本均不得意外开启。"""
         try:
+            target = shared_config_path(path)
+            if target is not None:
+                from lmem import settings
+                # Do not allow default/legacy migration to resurrect a policy
+                # after the bound document has been removed.
+                if not target.is_file():
+                    return cls(schema_status=SCHEMA_CORRUPT), SCHEMA_CORRUPT
+                result = settings.load_document(target)
+                if not result.valid:
+                    return cls(schema_status=SCHEMA_CORRUPT), SCHEMA_CORRUPT
+                return cls.from_dict(result.document["listener"])
             raw = fileops.read_json_with_retry(Path(path))
-        except fileops.LockTimeout:
+        except (fileops.LockTimeout, OSError, ValueError, KeyError):
             # 共享冲突重试耗尽（如杀毒/外部进程占用）：按"暂不可读"失败
             # 关闭（corrupt 口径），绝不崩溃、绝不据此当作 v1 迁移
             cfg = cls()
@@ -147,6 +243,11 @@ class ListenConfig:
             cfg = cls()
             cfg.schema_status = SCHEMA_CORRUPT
             return cfg.clamp(), SCHEMA_CORRUPT
+        return cls.from_dict(raw)
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> tuple["ListenConfig", str]:
+        """Normalize a standalone listener section without filesystem access."""
         if not isinstance(raw, dict):
             cfg = cls()
             cfg.schema_status = SCHEMA_CORRUPT
@@ -161,7 +262,7 @@ class ListenConfig:
             cfg.schema_status = SCHEMA_UNSUPPORTED
         if cfg.schema_status == SCHEMA_UNSUPPORTED:
             # 未知高版本：不读其字段（可能含不认识语义），保持全关
-            return cls().clamp(), SCHEMA_UNSUPPORTED
+            return cls(schema_status=SCHEMA_UNSUPPORTED).clamp(), SCHEMA_UNSUPPORTED
         for f in ("enabled", "require_consumer_alive", "rounds_per_store",
                   "session_idle_minutes", "poll_interval_s", "backfill_interval_s",
                   "max_turn_chars", "max_session_bytes", "max_inbox_bytes"):
@@ -193,7 +294,49 @@ class ListenConfig:
 
     def save(self, path: Path) -> None:
         """原子写（调用方必须已持有 policy.lock）。"""
-        fileops.atomic_write_json(Path(path), self.to_dict())
+        target = shared_config_path(path)
+        if target is None:
+            fileops.atomic_write_json(Path(path), self.to_dict())
+            return
+        from lmem import settings
+        if not target.is_file():
+            raise RuntimeError("config_invalid: 请先修复共享配置")
+        settings.update_document(lambda document: {**document, "listener": self.to_dict()},
+                                 path=target)
+
+    @classmethod
+    def mutate(cls, path: Path, change: Callable[["ListenConfig"], None]) -> "ListenConfig":
+        """Read/modify/write the latest listener section under its document lock.
+
+        The caller holds policy.lock to serialize policy-sensitive operations.
+        Other sections and concurrent independent listener edits are preserved.
+        """
+        target = shared_config_path(path)
+        if target is None:
+            cfg, status = cls.load_with_status(path)
+            if status == SCHEMA_UNSUPPORTED:
+                raise RuntimeError("config_unsupported: 监听配置版本不受支持")
+            change(cfg)
+            cfg.save(path)
+            return cfg
+        from lmem import settings
+        updated = None
+
+        def edit(document):
+            nonlocal updated
+            updated, status = cls.from_dict(document["listener"])
+            if status != SCHEMA_OK:
+                raise RuntimeError("config_invalid: 请先修复共享配置")
+            change(updated)
+            document["listener"] = updated.to_dict()
+            return document
+
+        # Broken or removed shared configurations require explicit repair;
+        # a listener toggle must not silently replace the complete document.
+        if not target.is_file() or not settings.load_document(target).valid:
+            raise RuntimeError("config_invalid: 请先修复共享配置")
+        settings.update_document(edit, path=target)
+        return updated
 
     # ------------------------------------------------------------ 修改入口
     def update(self, enabled: bool | None = None,

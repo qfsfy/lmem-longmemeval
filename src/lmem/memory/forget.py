@@ -129,10 +129,11 @@ class ForgetService:
                  scope_confidence_min: float = 0.5,
                  max_auto_targets: int = 10, max_plan_targets: int = 50,
                  confirm_ttl_s: float = 300.0, max_confirm_attempts: int = 3,
-                 now_fn=None) -> None:
+                 now_fn=None, fast_fail: bool = False) -> None:
         self.store = store
         self.backend = backend
         self.model_cfg = model_cfg
+        self.fast_fail = fast_fail
         self.dense_index = dense_index
         self.scope_purpose = scope_purpose
         self.scope_confidence_auto = scope_confidence_auto
@@ -201,7 +202,8 @@ class ForgetService:
                 task=self.scope_purpose, model_cfg=self.model_cfg,
                 system=REWRITE_SYSTEM,
                 user=f"REQUEST (data): {request}", schema=RewriteOut,
-                extra={"purpose": "forget_rewrite", "request": request})
+                extra={"purpose": "forget_rewrite", "request": request},
+                fast_fail=self.fast_fail)
             if comp.data is not None:
                 return [str(k) for k in comp.data.keywords if k]
         except Exception:  # noqa: BLE001 - 改写失败不阻断（原请求路仍可用）
@@ -232,7 +234,8 @@ class ForgetService:
                 system=SCOPE_SYSTEM, user=user, schema=ScopeOut,
                 extra={"purpose": self.scope_purpose, "request": request,
                        "candidate_ids": [c.id for c in candidates],
-                       "candidates": candidates})   # Mock 后端走规则选择；真实后端忽略 extra
+                       "candidates": candidates},  # Mock 后端走规则选择；真实后端忽略 extra
+                fast_fail=self.fast_fail)
         except Exception as exc:  # noqa: BLE001 - 基础设施失败
             return [], 0.0, "scope_backend_failed", f"{type(exc).__name__}: {exc}"[:200]
         if comp.data is None:

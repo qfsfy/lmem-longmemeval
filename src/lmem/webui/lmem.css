@@ -11,6 +11,9 @@
   --ef-font-text: var(--lmem-font-text);
 }
 
+/* Component display rules must not reveal inactive pages or hidden fields. */
+[hidden] { display: none !important; }
+
 /* ---------- 骨架：留足呼吸感的页边距与分区距 ---------- */
 
 main {
@@ -149,6 +152,7 @@ main {
 /* ---------- 连接 ---------- */
 
 .ef-form { display: grid; gap: 1.1rem; }
+#embed-api-fields:not([hidden]) { display: grid; gap: 1.1rem; }
 .ef-form .field.wide textarea { resize: vertical; }
 
 /* ---------- 接入 ---------- */
@@ -368,3 +372,15 @@ main {
   padding: 0 0.2rem;
 }
 .history-warning { white-space: pre-wrap; }
+.config-editor {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 28rem;
+  padding: 1rem;
+  resize: vertical;
+  tab-size: 2;
+  font-family: Consolas, monospace;
+  font-size: 0.9rem;
+  line-height: 1.55;
+}
+.config-path { overflow-wrap: anywhere; }

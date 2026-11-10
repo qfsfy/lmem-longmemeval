@@ -32,7 +32,7 @@ def generate_answer(
     cards: list[MemoryCard],
     as_of: Optional[str] = None,
     qtype: str = "",
-    *, evidence_budgeted: bool = False,
+    *, evidence_budgeted: bool = False, fast_fail: bool = False,
 ) -> AnswerObj:
     if not evidence_budgeted:
         from systems.evidence import budget_evidence
@@ -50,8 +50,11 @@ def generate_answer(
         user=user,
         schema=AnswerObj,
         extra={"evidence": evidence_briefs, "question": question, "abstain_hint": not cards},
+        fast_fail=fast_fail,
     )
     if comp.data is None:
+        if fast_fail:
+            raise ValueError("模型结构化输出无法解析")
         return AnswerObj(answer="生成失败：模型输出无法解析。", confidence=0.0, abstained=True)
     answer = comp.data
     answer.citations = list(dict.fromkeys(

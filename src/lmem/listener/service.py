@@ -182,13 +182,7 @@ class ListenerService:
     def _config_tx(self, mutate: Callable[[ListenConfig], None]) -> dict:
         """配置修改：policy.lock 内读盘→改→原子写回；写失败让 API 失败。"""
         with fileops.file_lock(self.root / "policy.lock", timeout_s=5.0):
-            cfg, status = ListenConfig.load_with_status(self.root / "config.json")
-            if status == "unsupported":
-                raise RuntimeError("config_unsupported: 配置为未知新版本，"
-                                   "请先从桌面版或 CLI 完成升级")
-            mutate(cfg)
-            cfg.save(self.root / "config.json")
-            self.config = cfg
+            self.config = ListenConfig.mutate(self.root / "config.json", mutate)
             return self.config_brief()
 
     def set_config(self, enabled: bool | None = None,

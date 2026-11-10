@@ -2,7 +2,7 @@
 # 说明：所有字段都有内置默认值，此文件只覆盖需要修改的项。
 # API Key 一律从环境变量读取（见 .env.example），不要写进本文件。
 
-backend: auto          # auto=有 Key 走 API，否则 Mock 演示模式；可强制 openai / mock
+backend: mock          # 默认离线；配置好服务后显式改为 openai（auto 仅保留旧配置兼容）
 store_path: runs/store.sqlite3
 
 flash:                 # 快/省档：写入管线、查询分析、rerank、默认生成

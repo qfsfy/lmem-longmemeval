@@ -53,5 +53,5 @@ if "$download_data"; then
 fi
 echo '[3/3] Installation complete.'
 echo 'Offline demo: bash run.sh --llm mock --embed none demo'
-echo 'CLI default qwen4b requires the GPU embedding service.'
+echo 'Defaults: offline mock LLM and keyword retrieval; no model service required.'
 echo 'CPU embeddings: install --with-embeddings and choose --embed small.'

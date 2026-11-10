@@ -1,0 +1,29 @@
+include README.md LICENSE pyproject.toml MANIFEST.in .env.example .gitignore .gitattributes
+include run.py run.bat run.sh LMem桌面版.bat 启动记忆系统.bat
+recursive-include src/lmem *.py
+recursive-include src/lmem/webui *.html *.css *.js *.mjs *.svg
+recursive-include src/lmem/schemas *.json
+include src/lmem/assets/lmem.ico
+recursive-include src/lmem/assets/fonts *.ttf OFL-Saira.txt
+recursive-include systems *.py
+recursive-include docs *.md
+include configs/default.yaml configs/lmem.example.json
+recursive-include tests *.py
+include tests/fixtures/stop_transcript_zcode.jsonl
+include scripts/build_release.py scripts/check_wheel_install.py scripts/install.bat scripts/install.sh
+include scripts/start_embed_server.bat scripts/start_embed8b_server.bat scripts/start_local_server.bat
+include scripts/audit_input_oracle.py scripts/audit_source_context.py scripts/smoke_input_oracle.py
+include scripts/sanitize_transcript_fixture.py
+prune runs
+prune data
+prune integrations
+prune tmp
+prune rules
+prune research
+prune reports
+prune deliverables
+prune tts-assets
+prune 艾拉语音包
+prune .models
+prune .tools
+global-exclude *.py[cod] __pycache__ *.sqlite3 *.sqlite3-wal *.sqlite3-shm *.gguf *.log .env

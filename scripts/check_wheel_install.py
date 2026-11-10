@@ -29,8 +29,12 @@ import threading
 import urllib.request
 
 root = Path.cwd()
+# Inherited developer connections must not influence the clean installation.
+for key in list(os.environ):
+    if key.startswith("LMEM_"):
+        os.environ.pop(key)
 os.environ.update(LMEM_LLM="mock", LMEM_EMBED="none", EMBED_BACKEND="none",
-                  LMEM_DATA_DIR=str(root / "state"), LMEM_STORE=str(root / "memory.sqlite3"),
+                  LMEM_DATA_DIR=str(root / "state"),
                   LMEM_LISTEN_DIR=str(root / "listener"),
                   LMEM_ASSET_ROOT=str(root / "assets"), PYTHONIOENCODING="utf-8")
 import lmem
@@ -41,6 +45,10 @@ for module in (lmem, systems.interactive):
 assets = importlib.resources.files("lmem").joinpath("webui")
 for name in ("index.html", "app.js", "dial.js", "fx.js", "endfield.css"):
     assert assets.joinpath(name).is_file(), name
+resources = importlib.resources.files("lmem")
+for name in ("schemas/config.schema.json", "assets/lmem.ico",
+             "assets/fonts/Saira-w112-400.ttf", "assets/fonts/OFL-Saira.txt"):
+    assert resources.joinpath(name).is_file(), name
 entries = {p.name for p in importlib.metadata.distribution("lmem").entry_points}
 assert {"lmem", "lmem-mcp", "lmem-desktop"} <= entries
 scripts = Path(sysconfig.get_path("scripts"))
@@ -51,17 +59,31 @@ def cli(name, *args):
     assert result.returncode == 0, (result.stdout, result.stderr)
     return result.stdout
 assert "ingest" in cli("lmem", "--help")
-data = json.loads(cli("lmem", "--llm", "mock", "--embed", "none", "ingest",
+assert cli("lmem", "--version").strip() == "lmem " + importlib.metadata.version("lmem")
+configuration = root / "configuration" / "shared.json"
+cli("lmem", "--config", str(configuration), "config", "init")
+cli("lmem", "--config", str(configuration), "config", "set", "storage.path",
+    json.dumps("../memory.sqlite3"))
+cli("lmem", "--config", str(configuration), "config", "set", "listener.rounds_per_store", "9")
+cli("lmem", "--config", str(configuration), "config", "validate")
+schema = json.loads(cli("lmem", "config", "schema"))
+assert "2020-12" in schema["$schema"] and "listener" in schema["properties"]
+document = json.loads(cli("lmem", "--config", str(configuration), "config", "show"))
+assert document["listener"]["rounds_per_store"] == 9
+assert document["embedding"]["tier"] == "none"
+data = json.loads(cli("lmem", "--config", str(configuration), "ingest",
                       "I live in Beijing.", "--date", "2026-11-02", "--conversation-id", "wheel"))
 assert data["sessions"] == 1 and data["cards"] > 0
-assert json.loads(cli("lmem-mcp", "--selfcheck"))["ok"] is True
+assert (root / "memory.sqlite3").is_file()
+assert json.loads(cli("lmem-mcp", "--config", str(configuration), "--selfcheck"))["ok"] is True
 
 # Exercise the actual stdio transport and tool dispatch, not just registration.
 async def mcp_roundtrip():
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
     params = StdioServerParameters(command=str(scripts / ("lmem-mcp" + suffix)),
-                                   args=[], env=dict(os.environ), cwd=str(root))
+                                   args=["--config", str(configuration)],
+                                   env=dict(os.environ), cwd=str(root))
     with (root / "mcp-stderr.log").open("w", encoding="utf-8") as errors:
         async with stdio_client(params, errlog=errors) as (read, write):
             async with ClientSession(read, write) as session:
@@ -87,19 +109,18 @@ except BaseException:
     print((root / "mcp-stderr.log").read_text(encoding="utf-8"), file=sys.stderr)
     raise
 
-# Saved Mock/none profile prevents inherited developer API keys or GPU defaults
-# from influencing the independent desktop HTTP process state.
-from lmem import apiprofiles
-apiprofiles.save_state([apiprofiles.Profile("wheel-offline", protocol="mock")],
-                      "wheel-offline", "none")
+# Desktop and its HTTP configuration editor use the same CLI-created document.
 from lmem import desktop
+desktop.STATE = desktop.State(config_path=configuration)
+assert Path(desktop.STATE.store_path) == root / "memory.sqlite3"
 server = desktop._NoReuseServer(("127.0.0.1", 0), desktop.make_handler())
 desktop._bound_port[0] = server.server_address[1]
 worker = threading.Thread(target=server.serve_forever, daemon=True)
 worker.start()
 try:
     base = f"http://127.0.0.1:{server.server_address[1]}"
-    for path in ("/", "/app.js", "/endfield.css"):
+    for path in ("/", "/app.js", "/endfield.css", "/assets/lmem.ico",
+                 "/assets/fonts/Saira-w112-400.ttf"):
         with urllib.request.urlopen(base + path, timeout=10) as response:
             assert response.status == 200 and response.read(), path
     def post(path, payload):
@@ -108,6 +129,13 @@ try:
         with urllib.request.urlopen(request, timeout=30) as response:
             assert response.status == 200
             return json.loads(response.read())
+    with urllib.request.urlopen(base + "/api/config", timeout=10) as response:
+        snapshot = json.loads(response.read())
+    assert snapshot["document"]["listener"]["rounds_per_store"] == 9
+    snapshot["document"]["listener"]["rounds_per_store"] = 12
+    post("/api/config", {"document": snapshot["document"], "revision": snapshot["revision"]})
+    updated = json.loads(cli("lmem", "--config", str(configuration), "config", "show"))
+    assert updated["listener"]["rounds_per_store"] == 12
     started = post("/api/start", {})
     assert started["llm"] == "mock" and started["embed"].startswith("none"), started
     added = post("/api/ingest", {"text": "I like coffee.",
@@ -115,13 +143,15 @@ try:
     assert added["sessions"] == 1 and added["cards"] > started["cards"], added
     with urllib.request.urlopen(base + "/api/records?q=coffee", timeout=10) as response:
         assert "coffee" in response.read().decode("utf-8")
+    with urllib.request.urlopen(base + "/api/records?q=Beijing", timeout=10) as response:
+        assert "Beijing" in response.read().decode("utf-8")
 finally:
     server.shutdown()
     server.server_close()
     worker.join(timeout=5)
     desktop.STATE.close()
     assert desktop.STATE.memory is None
-print("Installed wheel: CLI ingest, MCP stdio tools, desktop HTTP ingest and shared store passed.")
+print("Installed wheel: shared JSON, CLI ingest, MCP stdio tools, desktop HTTP and shared store passed.")
 '''
 
 

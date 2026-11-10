@@ -39,8 +39,11 @@ class ModelConfig:
     # None = 不向 API 传思考开关；True/False = 显式传 extra_body.thinking
     thinking: Optional[bool] = None
     extra_body: dict = field(default_factory=dict)
+    api_key_value: Optional[str] = field(default=None, repr=False)
 
     def api_key(self) -> Optional[str]:
+        if self.api_key_value is not None:
+            return self.api_key_value or None
         return env_or_none(self.api_key_env)
 
     def has_key(self) -> bool:
@@ -105,7 +108,7 @@ class WriterConfig:
 
 @dataclass
 class HarnessConfig:
-    backend: str = "auto"  # auto | openai | mock
+    backend: str = "mock"  # Explicit auto remains supported for legacy configurations.
     store_path: str = "runs/store.sqlite3"
     flash: ModelConfig = field(default_factory=ModelConfig)
     flagship: ModelConfig = field(

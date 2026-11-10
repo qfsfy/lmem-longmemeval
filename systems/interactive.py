@@ -2,12 +2,13 @@
 
 协议选择（--llm）：
 - mock       零 API 离线演示（规则抽取 + 模板生成）
-- openai     任意 OpenAI 兼容端点（智谱/DeepSeek/vLLM/llama-server，默认智谱）
+- openai     任意显式配置的 OpenAI 兼容端点
 - anthropic  Anthropic Messages 协议
 
 嵌入档位（--embed）：
-- none    纯词法（BM25，V1/V4 路线，零模型）
-- small   本地 bge-small-en-v1.5（子进程隔离，CPU，默认）
+- none    纯词法（BM25，默认，零模型）
+- openai  通用嵌入服务（显式地址、模型和可选密钥）
+- small   旧版 bge-small-en-v1.5 兼容档（需可选依赖）
 - qwen4b  本地 GPU Qwen3-Embedding-4B（llama.cpp --embedding 服务，8322 端口）
 - zhipu   智谱 embedding-3 API
 - onnx    直连 ONNX（备用）
@@ -21,7 +22,7 @@ import os
 import sys
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
 from lmem.llm.client import (AnthropicMessagesBackend, BaseBackend, MockBackend,
@@ -45,11 +46,12 @@ from systems.runner import ABSTAIN   # 官方拒答串唯一来源（版本文�
 
 # 提示级别排序（§3.6）：warning > info > none
 _LEVEL_ORDER = {"none": 0, "info": 1, "warning": 2}
+_HEALTHY_EXTRACTION_REASONS = {"ok", "valid_empty", "empty_input", "deferred"}
 
 # 首次检索等待后台索引预热的预算（秒，评审：首个 search/answer 工具调用不得
 # 同步嵌入整库——10^4 卡约 70s 会超 agent 侧工具超时）。预热未完成时本轮
 # 退化为纯 BM25，索引建好后自动恢复混合检索。
-_INDEX_WAIT_S = float(os.environ.get("LMEM_INDEX_WAIT_S", "2.0"))
+_INDEX_WAIT_S = 2.0
 # 预热失败后的后台退避重试（检索路径只调度，不同步重建整库）
 _INDEX_RETRY_MIN_S = 5.0
 _INDEX_RETRY_MAX_S = 60.0
@@ -86,7 +88,7 @@ class LLMChoice:
     protocol: str = "mock"          # mock | openai | anthropic
     model: Optional[str] = None
     base_url: Optional[str] = None
-    api_key: Optional[str] = None   # 明文或 ENV:VARNAME
+    api_key: Optional[str] = field(default=None, repr=False)   # 明文或 ENV:VARNAME
 
     def resolve_key(self) -> Optional[str]:
         if not self.api_key:
@@ -98,43 +100,37 @@ class LLMChoice:
 
 @dataclass
 class EmbedChoice:
-    tier: str = "qwen4b"            # 默认 GPU 4B；qwen8b/small/auto 见 embedders 档位表
-    url: Optional[str] = None       # qwen4b 的 llama-server 地址
+    tier: str = "none"
+    url: Optional[str] = None
+    model: Optional[str] = None
+    api_key: Optional[str] = field(default=None, repr=False)
+    timeout_s: float = 15.0
 
 
 def resolve_embedder(choice: EmbedChoice):
     from systems.embedders import make_embedder
-    if choice.tier not in ("none", "small", "qwen4b", "qwen8b", "zhipu", "onnx",
+    from systems.model_catalog import resolve_api_key
+    if choice.tier not in ("openai", "none", "small", "qwen4b", "qwen8b", "zhipu", "onnx",
                             "onnx_sub", "auto", "fastembed"):
         raise ValueError(f"未知嵌入档位: {choice.tier}")
-    os.environ["EMBED_BACKEND"] = choice.tier
-    if choice.url:
-        os.environ["LLAMACPP_EMBED_URL"] = choice.url   # 兑现 --embed-url 承诺
-    return make_embedder()
+    key, error = resolve_api_key(choice.api_key)
+    if error and choice.tier not in ("none",):
+        raise ValueError(error)
+    return make_embedder(choice.tier, url=choice.url, model=choice.model, api_key=key,
+                         timeout_s=choice.timeout_s)
 
 
 def resolve_openai_endpoint(c: "LLMChoice") -> tuple[str, str, str]:
-    """LLMChoice(openai) → (base_url, model, key)：端点缺省/模型推断的唯一实现。
+    """LLMChoice(openai) → explicit (base_url, model, key), without host discovery.
 
     _model_cfg 与 desktop /api/status 共用，保证探测端点 == 实际调用端点。
     """
-    base = c.base_url or os.environ.get("DEEPSEEK_BASE_URL")
-    model = c.model
-    key = c.resolve_key()
-    if not base:
-        if key or os.environ.get("ZAI_CODING_KEY"):
-            base = "https://open.bigmodel.cn/api/coding/paas/v4"
-            key = key or os.environ.get("ZAI_CODING_KEY")
-        else:
-            base = "https://api.deepseek.com/v1"
-    # F5：按端点推断缺省模型名
-    if not model:
-        model = ("glm-5.3-flash" if "bigmodel" in base
-                 else "deepseek-chat" if "deepseek" in base
-                 else os.environ.get("DEEPSEEK_MODEL", "") or "gpt-4o-mini")
-    if key:
-        os.environ["INTERACTIVE_API_KEY"] = key
-    return base, model, (key or "")
+    from systems.model_catalog import normalize_base_url
+    try:
+        base = normalize_base_url("openai", c.base_url) if c.base_url else ""
+    except ValueError:
+        base = ""  # An invalid connection still permits local memory operations.
+    return base, (c.model or "").strip(), c.resolve_key() or ""
 
 
 # ---------------------------------------------------------------- 门面
@@ -156,7 +152,8 @@ class InteractiveMemory:
                  touch_on_answer: bool = True, *, store=None, backend=None,
                  model_config=None, owns_store=None, owns_backend=None,
                  harness_config=None, evidence_tokens: int = DEFAULT_EVIDENCE_TOKENS,
-                 supersede_on_conflict: bool = True, capacity: int | None = 400) -> None:
+                 supersede_on_conflict: bool = True, capacity: int | None = 400,
+                 fallback=None, resilience=None) -> None:
         self._closed = False
         self._close_lock = threading.RLock()
         self._resources_released = False
@@ -171,9 +168,19 @@ class InteractiveMemory:
         self.harness_config = harness_config
         self.evidence_tokens = evidence_tokens
         self._fallback_instance = None
-        self.llm_choice = llm or LLMChoice()
-        self.embed_choice = embed or EmbedChoice()
+        from lmem.runtime import FallbackConfig, ResilienceConfig
+        from systems.model_catalog import resolve_api_key
+        self.resilience = resilience if resilience is not None else ResilienceConfig.from_env()
+        self.fallback = fallback if fallback is not None else FallbackConfig.from_env()
+        choice = llm or LLMChoice()
+        key, self._llm_key_error = resolve_api_key(choice.api_key)
+        self.llm_choice = replace(choice, api_key=key)
+        fallback_key, self._fallback_key_error = resolve_api_key(self.fallback.api_key)
+        self.fallback = replace(self.fallback, api_key=fallback_key)
+        self.embed_choice = replace(embed or EmbedChoice(),
+                                    timeout_s=self.resilience.embedding_timeout_s)
         self.backend: BaseBackend = backend if backend is not None else self._make_backend()
+        self.backend.fast_fail_timeout_s = self.resilience.llm_timeout_s
         self.store = store if store is not None else MemoryStore(store_path or ":memory:")
         # design §4.1：InteractiveMemory 构造时 loader 并传 store（桌面 State.start
         # 与 MCP 共用）；优先级 代码默认 < 显式入参 < LMEM_DECAY_* 环境变量
@@ -186,10 +193,16 @@ class InteractiveMemory:
         if harness_config is not None:
             self.atoms.supersede_on_conflict = harness_config.writer.supersede_on_conflict
         self.sources = self.atoms.sources
-        self.embedder = resolve_embedder(self.embed_choice)
+        self.embed_status = "ok"
+        try:
+            self.embedder = resolve_embedder(self.embed_choice)
+        except Exception as exc:
+            self.embedder = None
+            reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            self.embed_status = f"unavailable: {reason}; using BM25"
         self.index = None
         if self.embedder is not None:
-            self.index = DenseIndex(self.embedder)
+            self.index = DenseIndex(self.embedder, cooldown_s=self.resilience.embedding_cooldown_s)
         # mock 无需核验；真实模型默认开启证据核验
         self.verify = (self.llm_choice.protocol != "mock") if verify is None else verify
         self.touch_on_answer = touch_on_answer   # 评测臂/unlearning 置 False
@@ -203,7 +216,7 @@ class InteractiveMemory:
         self._index_build_error: Optional[BaseException] = None
         self._index_build_lock = threading.Lock()
         self._index_retry_at = 0.0            # 预热失败后的下次重试时刻（monotonic）
-        self._index_retry_delay = _INDEX_RETRY_MIN_S
+        self._index_retry_delay = self.resilience.index_retry_min_s
         if self.index is not None:
             self._start_index_prewarm()
         self.t0 = time.time()
@@ -222,7 +235,7 @@ class InteractiveMemory:
             cfg = self._model_cfg("extract")
             self._forget_service = ForgetService(
                 self.store, backend=self.backend, model_cfg=cfg,
-                dense_index=self.index)
+                dense_index=self.index, fast_fail=True)
         return self._forget_service
 
     @_tracked_operation
@@ -252,16 +265,15 @@ class InteractiveMemory:
         if c.protocol == "mock":
             return MockBackend()
         if c.protocol == "anthropic":
-            return AnthropicMessagesBackend(base_url=c.base_url,
-                                            api_key=c.resolve_key(), model=c.model)
+            return AnthropicMessagesBackend(base_url=c.base_url or "",
+                                            api_key=c.resolve_key() or "", model=c.model or "")
         return OpenAICompatBackend()
 
     def _model_cfg(self, purpose: str = "gen"):
         """解析当前 LLM 配置（purpose ∈ gen/extract 决定 max_tokens 预算）。
 
-        F5 修复：显式 base_url 而 model 缺省时按端点推断（deepseek→deepseek-chat、
-        bigmodel→glm-5.3-flash），不再落 gpt-4o-mini 触发 400。
-        降耦合：解析结果缓存到 _resolved_cache，供降级链与 api_health 复用。
+        配置只来自当前连接，缺失模型保持空值；查询按钮负责模型发现。
+        解析结果缓存到 _resolved_cache，供降级链与 api_health 复用。
         """
         from lmem.config import ModelConfig
         if self._injected_model_config is not None:
@@ -270,15 +282,19 @@ class InteractiveMemory:
         c = self.llm_choice
         if c.protocol == "mock":
             return ModelConfig(name="mock", temperature=0.0, max_tokens=max_tokens)
+        key_error = self._llm_key_error
+        if key_error:
+            raise ValueError("连接配置不可用：" + key_error)
         if c.protocol == "anthropic":
-            return ModelConfig(name=c.model or "claude-sonnet-4-20250514",
-                               base_url=c.base_url or "https://api.anthropic.com",
-                               api_key_env="ANTHROPIC_API_KEY", temperature=0.0,
+            self._resolved_cache = {"base_url": c.base_url or "", "model": c.model or "", "key": c.resolve_key() or ""}
+            return ModelConfig(name=c.model or "",
+                               base_url=c.base_url or "",
+                               api_key_value=c.resolve_key() or "", temperature=0.0,
                                max_tokens=max_tokens, thinking=False)
         base, model, key = resolve_openai_endpoint(c)
         self._resolved_cache = {"base_url": base, "model": model, "key": key}
         return ModelConfig(name=model, base_url=base,
-                           api_key_env="INTERACTIVE_API_KEY", temperature=0.0,
+                           api_key_value=key, temperature=0.0,
                            max_tokens=max_tokens)
 
     # ------------------------------------------------------------ 降级链
@@ -294,33 +310,34 @@ class InteractiveMemory:
                                        "balance", "Connection", "Timed out"))
 
     def _fallback_cfg(self):
-        """备用供应商配置（DeepSeek）。不可用时返回 None。"""
+        """Read the instance snapshot; other connections cannot change this backup."""
         from lmem.config import ModelConfig
-        key = os.environ.get("DEEPSEEK_API_KEY")
-        if not key:
+        choice = self.fallback
+        url, model = choice.base_url, choice.model
+        if not choice.enabled or not url or not model or self._fallback_key_error:
             return None
-        os.environ.setdefault("INTERACTIVE_FALLBACK_KEY", key)
+        from systems.model_catalog import normalize_base_url
+        try:
+            url = normalize_base_url(choice.protocol, url)
+        except ValueError:
+            return None
         return ModelConfig(
-            name=os.environ.get("DEEPSEEK_MODEL", "deepseek-chat"),
-            base_url=os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1"),
-            api_key_env="INTERACTIVE_FALLBACK_KEY", temperature=0.0, max_tokens=800)
+            name=model, base_url=url,
+            api_key_value=choice.api_key, temperature=0.0, max_tokens=800)
 
     def _fallback_backend(self, fb=None):
-        """按备用配置构造匹配协议的后端（design §3.5 评审第 9 条）。
-
-        当前备用只有 OpenAI 兼容的 DeepSeek；主协议是 anthropic 时
-        self.backend 绑定 AnthropicMessagesBackend，其 _post 固定使用
-        self.base_url/self.api_key，直接复用会把 DeepSeek 模型发到
-        Anthropic 端点——必须按备用协议构造 OpenAICompatBackend。
-        若未来扩展 anthropic 备用，在这里按备用 protocol 分派构造。
-        调用方已取到 fb 时直接传入（避免 _fallback_cfg() 重复读取）。
-        """
-        from lmem.llm.client import OpenAICompatBackend
+        """The backup has its own protocol, credentials and request budget."""
+        from lmem.llm.client import OpenAICompatBackend, AnthropicMessagesBackend
         fb = fb or self._fallback_cfg()
         if fb is None:
             return None
         if self._fallback_instance is None:
-            self._fallback_instance = OpenAICompatBackend()
+            if self.fallback.protocol == "anthropic":
+                self._fallback_instance = AnthropicMessagesBackend(
+                    base_url=fb.base_url, api_key=fb.api_key(), model=fb.name)
+            else:
+                self._fallback_instance = OpenAICompatBackend()
+            self._fallback_instance.fast_fail_timeout_s = self.resilience.llm_timeout_s
         return self._fallback_instance
 
     def _reset_degrade_state(self) -> None:
@@ -328,10 +345,11 @@ class InteractiveMemory:
 
         此前 degraded_to 只在降级时设置、从不复位，stats()/MCP 会长期误报
         「当前经备用供应商」。主端点成功即复位；备用成功不复位（本批次仍
-        显示 degraded_to=deepseek）。
+        显示 degraded_to=fallback）。
         """
         self.degraded_to = None
         self._degrade_until = 0.0
+        self._fallback_retry_at = 0.0
         self.llm_status = "ok"
 
     def _call_fb(self, *, task, model_cfg, system, user, extra=None, schema=None):
@@ -343,39 +361,49 @@ class InteractiveMemory:
 
     def _complete(self, *, task: str, system: str, user: str, extra=None,
                   purpose: str = "gen", schema=None):
-        """带跨供应商降级的调用：主端点失败(配额/网络) → DeepSeek 重试一次。
+        """Try the configured service, then an explicit fallback, then evidence.
 
-        降级状态记入 self.llm_status / degraded_to，stats() 与 MCP api_status 可见。
-        主端点成功后 _reset_degrade_state()（§3.9）；备用调用一律走
-        _fallback_backend()（匹配协议）并带 fast_fail 预算（§3.5 评审 18 条）。
+        The circuit also applies when no backup is configured. Local evidence is
+        reported as retrieval, never as a successful model-generated answer.
         """
-        # 熔断窗口内直接走备用端点（主端点刚失败过，避免每次重试多耗数秒）
-        fb = self._fallback_cfg() if time.time() < self._degrade_until else None
-        if fb is not None:
-            self.degraded_to = "deepseek"
-            return self._call_fb(task=task, model_cfg=fb, system=system,
-                                 user=user, extra=extra, schema=schema)
-        cfg = self._model_cfg(purpose)
-        try:
-            out = self.backend.complete(task=task, model_cfg=cfg, system=system,
-                                        user=user, extra=extra, schema=schema,
-                                        fast_fail=True)
-            self._reset_degrade_state()
-            return out
-        except Exception as exc:  # noqa: BLE001
-            if self.llm_choice.protocol == "mock" or not self._is_infra_error(exc):
-                raise
-            self.llm_status = f"{type(exc).__name__}: {str(exc)[:120]}"
-            fb = self._fallback_cfg()
-            if fb is None:
-                raise
-            self.degraded_to = "deepseek"
-            self._degrade_until = time.time() + 300
-            # Bug2：stdout 是 MCP stdio 传输的 JSON-RPC 载荷，运行期降级提示只进 stderr
-            print(f"[lmem] 主端点失败，降级 DeepSeek（熔断 5 分钟）：{self.llm_status}",
-                  file=sys.stderr, flush=True)
-            return self._call_fb(task=task, model_cfg=fb, system=system,
-                                 user=user, extra=extra, schema=schema)
+        if time.time() >= self._degrade_until:
+            try:
+                cfg = self._model_cfg(purpose)
+                out = self.backend.complete(task=task, model_cfg=cfg, system=system,
+                                            user=user, extra=extra, schema=schema,
+                                            fast_fail=True)
+                if task == "generate" and not (out.text or "").strip():
+                    raise ValueError("模型返回空内容")
+                self._reset_degrade_state()
+                return out
+            except Exception as exc:
+                if self.llm_choice.protocol == "mock":
+                    raise
+                reason = str(exc) if str(exc).startswith("连接配置不可用：") else type(exc).__name__
+                self.llm_status = f"unavailable: {reason}"
+                self._degrade_until = time.time() + self.resilience.llm_cooldown_s
+        fb = self._fallback_cfg()
+        if fb is not None and time.time() >= getattr(self, "_fallback_retry_at", 0):
+            try:
+                out = self._call_fb(task=task, model_cfg=fb, system=system,
+                                    user=user, extra=extra, schema=schema)
+                if task == "generate" and not (out.text or "").strip():
+                    raise ValueError("备用模型返回空内容")
+                self.degraded_to = "fallback"
+                return out
+            except Exception as exc:
+                self.llm_status = f"fallback_unavailable: {type(exc).__name__}"
+                self._fallback_retry_at = time.time() + self.resilience.llm_cooldown_s
+        self.degraded_to = "rules" if task == "extract" else "evidence"
+        if task != "generate":
+            raise RuntimeError(self.llm_status)
+        from lmem.llm.client import Completion
+        evidence = (extra or {}).get("evidence", [])
+        lines = [f"[{item.get('cite', i)}] {item['content']}"
+                 for i, item in enumerate(evidence, 1) if item.get("content")]
+        text = ("模型服务暂不可用，以下是检索到的记忆原文：\n" + "\n".join(lines)
+                if lines else ABSTAIN)
+        return Completion(text=text, model="evidence")
 
     def _extract_via_fallback(self, session):
         """主端点失败后：切备用供应商重试抽取（fast_fail 预算，design §3.5）。
@@ -383,31 +411,48 @@ class InteractiveMemory:
         成功返回 ExtractionResult，失败/无备用返回 None。
         备用后端按备用协议构造（OpenAICompatBackend），不复用主协议 backend。
         """
+        if time.time() >= self._degrade_until:
+            self._degrade_until = time.time() + self.resilience.llm_cooldown_s
+        self.degraded_to = "rules"
         fb = self._fallback_cfg()
         if fb is None:
             return None
-        self._degrade_until = time.time() + 300   # 抽取路径同样进入熔断窗口
-        self.degraded_to = "deepseek"
+        if time.time() < getattr(self, "_fallback_retry_at", 0):
+            return None
         try:
             res = extract_atoms_with_status(self._fallback_backend(fb), fb,
                                             session, fast_fail=True,
                                             retry_empty=False, context_lookup=self.sources.lookup,
                                             on_episode=self.sources.capture_episode)
-            print(f"[lmem] 抽取已降级 DeepSeek 成功（{len(res.atoms)} 原子）",
+            if res.reason not in _HEALTHY_EXTRACTION_REASONS:
+                self.llm_status = f"fallback_extract_failed: {res.reason}"
+                self._fallback_retry_at = time.time() + self.resilience.llm_cooldown_s
+                return res  # Preserve grounded partial atoms and the failure reason.
+            self.degraded_to = "fallback"
+            print(f"[lmem] 备用模型抽取完成（{len(res.atoms)} 原子）",
                   file=sys.stderr, flush=True)
             return res
         except Exception as exc:  # noqa: BLE001
-            self.llm_status = f"fallback_also_failed: {str(exc)[:100]}"
+            self.llm_status = f"fallback_also_failed: {type(exc).__name__}"
+            self._fallback_retry_at = time.time() + self.resilience.llm_cooldown_s
             return None
 
     def api_health(self, embed_url: Optional[str] = None) -> dict:
         """API 可用性报告（CLI probe / MCP api_status / UI 面板共用）。"""
         from systems.health import health_report
-        self._model_cfg()  # 确保解析缓存就绪
+        try:
+            self._model_cfg()  # Ensure diagnostic settings match the active connection.
+        except ValueError:
+            self._resolved_cache = {"base_url": self.llm_choice.base_url,
+                                    "model": self.llm_choice.model,
+                                    "key": self.llm_choice.api_key}
         r = self._resolved_cache
         return health_report(self.llm_choice.protocol, r.get("base_url"),
                              r.get("key") or self.llm_choice.api_key,
-                             r.get("model"), embed_url)
+                             r.get("model"), embed_url,
+                             fallback=self._fallback_cfg() is not None,
+                             configuration_error=self._llm_key_error,
+                             timeout_s=self.resilience.llm_timeout_s)
 
     # ------------------------------------------------------------ 写入
     @staticmethod
@@ -520,9 +565,12 @@ class InteractiveMemory:
         raw_detail: dict = {}
         pending: list[dict] = []
         try:
+            if not is_mock and time.time() < self._degrade_until:
+                raise RuntimeError("模型连接冷却中，使用降级路径")
+            cfg = self._model_cfg("extract")
             res = extract_atoms_with_status(
-                self.backend, self._model_cfg("extract"), session,
-                fast_fail=True, retry_empty=True, context_lookup=self.sources.lookup,
+                self.backend, cfg, session,
+                fast_fail=True, retry_empty=False, context_lookup=self.sources.lookup,
                 on_episode=self.sources.capture_episode, episodes=episodes)
             atoms = res.atoms
             pending = getattr(res, "pending", [])
@@ -530,8 +578,21 @@ class InteractiveMemory:
             raw_detail = res.detail
             trace["primary_extract_status"] = res.reason
             trace["extract_status"] = res.reason
-            # 主端点健康（含 valid_empty）：复位全局降级态（§3.9 评审第 11 条）
-            self._reset_degrade_state()
+            if res.reason in _HEALTHY_EXTRACTION_REASONS:
+                if res.reason != "empty_input":
+                    self._reset_degrade_state()
+            else:
+                self.llm_status = f"extract_failed: {res.reason}"
+                if not is_mock:
+                    fb_res = self._extract_via_fallback(session)
+                    if fb_res is not None:
+                        trace["fallback_extract_status"] = fb_res.reason
+                        atoms = [*atoms, *fb_res.atoms]
+                        pending = [*pending, *getattr(fb_res, "pending", [])]
+                        raw_detail = {**raw_detail, "fallback": fb_res.detail}
+                        atoms_extracted = len(atoms)
+                trace["llm_status"] = self.llm_status
+                trace["degraded_to"] = self.degraded_to or ""
         except Exception as exc:  # noqa: BLE001 - 抽取失败 → 降级链 → 规则卡兜底
             exc_name = type(exc).__name__
             trace["extract_status"] = "extract_exception"
@@ -541,7 +602,8 @@ class InteractiveMemory:
                 trace["llm_status"] = f"extract_failed: {exc_name}: {str(exc)[:100]}"
                 self.llm_status = trace["llm_status"]
             else:
-                self.llm_status = f"extract_failed: {str(exc)[:100]}"
+                detail = str(exc) if str(exc).startswith("连接配置不可用：") else exc_name
+                self.llm_status = f"extract_failed: {detail}"
                 fb_res = self._extract_via_fallback(session)
                 trace["llm_status"] = self.llm_status
                 trace["degraded_to"] = self.degraded_to or ""
@@ -596,8 +658,8 @@ class InteractiveMemory:
                            "（输入可能无长期记忆价值，或中文规则未覆盖）。")
                 level = "warning"
         elif reason == "extract_exception":
-            if not is_mock and trace["degraded_to"]:
-                warning = (f"主端点失败（{exc_name}）；已降级到 DeepSeek，"
+            if not is_mock and trace["degraded_to"] == "fallback":
+                warning = (f"主端点失败（{exc_name}）；已降级到备用模型，"
                            f"落库用户原子 {stats.atoms_added}、"
                            f"规则卡 {stats.rule_cards_added}、"
                            f"助手笔记 {stats.note_cards_added}。")
@@ -621,6 +683,11 @@ class InteractiveMemory:
                        f"用户原子 {stats.atoms_added}、"
                        f"规则卡 {stats.rule_cards_added}、"
                        f"笔记 {stats.note_cards_added}。")
+            if trace["degraded_to"]:
+                destination = "备用模型" if trace["degraded_to"] == "fallback" else "规则写入"
+                warning += f"已降级到{destination}；原文已保存。"
+            if trace["fallback_extract_status"] not in ("", *_HEALTHY_EXTRACTION_REASONS):
+                warning += f"备用抽取失败（{trace['fallback_extract_status']}）。"
             level = "warning"
         if is_mock:
             # Mock 前缀与级别正交（§3.6 评审第 4/17 条 + B8）：前缀总是加，
@@ -684,11 +751,11 @@ class InteractiveMemory:
                         self._refresh_index()
                 self._index_build_error = None
                 self._index_retry_at = 0.0
-                self._index_retry_delay = _INDEX_RETRY_MIN_S
+                self._index_retry_delay = self.resilience.index_retry_min_s
             except Exception as exc:  # noqa: BLE001 - 预热失败不致命，退避重试
                 self._index_build_error = exc
                 self._index_retry_delay = min(
-                    self._index_retry_delay * 2, _INDEX_RETRY_MAX_S)
+                    self._index_retry_delay * 2, self.resilience.index_retry_max_s)
             finally:
                 if self._stop_event.is_set():
                     self._release_if_idle()
@@ -723,7 +790,7 @@ class InteractiveMemory:
                 if not hasattr(self, "_indexed_ids"):
                     th = self._index_thread
                     if th is not None and th.is_alive():
-                        th.join(_INDEX_WAIT_S)
+                        th.join(self.resilience.index_wait_s)
                     if not hasattr(self, "_indexed_ids"):
                         # 预热仍在跑/已失败：后台重试，本轮 BM25-only
                         self._maybe_retry_index_prewarm()
@@ -744,13 +811,19 @@ class InteractiveMemory:
 
     def _rebuild_index_for_sig(self) -> bool:
         """按跨进程签名增量重建；失败返回 False（不推进签名）。"""
+        if self._index_build_error is not None and time.monotonic() < self._index_retry_at:
+            return False
         with self._index_build_lock:
             try:
                 self._refresh_index()
                 self._index_build_error = None
+                self._index_retry_at = 0.0
+                self._index_retry_delay = self.resilience.index_retry_min_s
                 return True
             except Exception as exc:  # noqa: BLE001
                 self._index_build_error = exc
+                self._index_retry_at = time.monotonic() + self._index_retry_delay
+                self._index_retry_delay = min(self._index_retry_delay * 2, self.resilience.index_retry_max_s)
                 return False
 
     def _refresh_index_if_built(self) -> None:
@@ -903,7 +976,9 @@ class InteractiveMemory:
                          and (self.index is None or cos_top < 0.35)):
             meta["abstain"] = "no_evidence"
             meta.update(abstained=True, gate_action="abstain_coverage", coverage=0.0,
-                        confidence=0.0, route="flash", model_used=self._model_cfg().name)
+                        confidence=0.0, route="flash", model_used=(
+                            self._injected_model_config.name if self._injected_model_config is not None
+                            else self.llm_choice.model or self.llm_choice.protocol))
             # §3.9 第 5 条：拒答/早退未调用 LLM——generated=False 且 trace 为空
             return {"answer": ABSTAIN, "meta": meta, "evidence": [],
                     "citations": [], "citation_status": "abstain",
@@ -915,7 +990,29 @@ class InteractiveMemory:
         meta.update(budget_meta)
         meta["n_evidence"] = len(cards)
         if self.harness_config is not None:
-            return self._answer_configured(question, cards, as_of, meta, info, ev=ev)
+            try:
+                if time.time() < self._degrade_until:
+                    raise RuntimeError("模型连接冷却中")
+                result = self._answer_configured(question, cards, as_of, meta, info, ev=ev)
+                self._reset_degrade_state()
+                return result
+            except Exception as exc:
+                self.llm_status = f"unavailable: {type(exc).__name__}"
+                if time.time() >= self._degrade_until:
+                    self._degrade_until = time.time() + self.resilience.llm_cooldown_s
+                evidence = [c.brief(i) for i, c in enumerate(cards, 1)]
+                comp = self._complete(task="generate", system=GEN_SYSTEM_V3,
+                                      user=build_prompt(cards, question, as_of, info["qtype"]),
+                                      extra={"question": question, "evidence": evidence})
+                generated = self.degraded_to != "evidence"
+                meta.update(degraded=True, confidence=0.0, abstained=False,
+                            gate_action="fallback", model_used=comp.model,
+                            warning="主模型不可用；已使用备用模型" if generated else "模型不可用；已返回记忆原文")
+                return {"answer": comp.text, "meta": meta, "evidence": evidence,
+                        "citations": list(range(1, len(cards) + 1)),
+                        "citation_status": "implicit" if generated else "retrieval",
+                        "generated": generated, "degraded_to": self.degraded_to,
+                        "llm_status": self.llm_status}
         final_cards = cards              # final_evidence 追踪点（design §3.1）
         hint = QTYPE_HINTS.get(info["qtype"], "")
         lines = evidence_lines(final_cards)
@@ -950,7 +1047,7 @@ class InteractiveMemory:
         # 进入 _verify_quality() 之前立即快照本次生成 trace——后者会再调用
         # _complete(task="verify")，若 verify 主端点成功会复位全局降级态，
         # 事后再读全局就会丢掉 generate 的真实降级。
-        gen_trace = {"generated": True,
+        gen_trace = {"generated": self.degraded_to != "evidence",
                      "degraded_to": self.degraded_to or "",
                      "llm_status": self.llm_status}
 
@@ -966,13 +1063,15 @@ class InteractiveMemory:
         if self.touch_on_answer and final_cards:
             now = as_of or today_iso()
             quality = 0.5
-            if self.verify and ans.lower().strip(". !") != ABSTAIN_PHRASE:
+            if self.verify and gen_trace["generated"] and ans.lower().strip(". !") != ABSTAIN_PHRASE:
                 quality = self._verify_quality(question, ans, final_cards)
                 meta["verify_quality"] = quality
             self.store.touch([c.id for c in final_cards], now_day=now,
                              quality=quality)
+        if not gen_trace["generated"]:
+            meta.update(degraded=True, warning="模型服务不可用；已返回记忆原文，未生成答案")
         return {"answer": ans, "meta": meta, "evidence": evidence,
-                "citations": citations, "citation_status": "implicit",
+                "citations": citations, "citation_status": "retrieval" if not gen_trace["generated"] else "implicit",
                 **gen_trace}
 
     def _answer_configured(self, question, cards, as_of, meta, info, *, ev=None):
@@ -986,11 +1085,11 @@ class InteractiveMemory:
         route = "flagship" if model is cfg.flagship else "flash"
         started = time.perf_counter()
         answer = generate_answer(self.backend, model, question, cards, as_of, qtype,
-                                 evidence_budgeted=True)
+                                 evidence_budgeted=True, fast_fail=True)
         if should_upgrade(cfg.router, answer, qtype):
             model = cfg.flagship
             answer = generate_answer(self.backend, model, question, cards, as_of, qtype,
-                                     evidence_budgeted=True)
+                                     evidence_budgeted=True, fast_fail=True)
             route = "flash->flagship"
         # Coverage is a bounded retrieval signal, never a model correctness claim.
         from systems.retrieval import evidence_coverage
@@ -1067,6 +1166,12 @@ class InteractiveMemory:
         st["llm"] = self.llm_choice.protocol
         st["embed"] = (self.embed_choice.tier if self.embedder is not None
                        else "none(纯词法)")
+        embed_error = (str(type(self._index_build_error).__name__) if self._index_build_error
+                       else getattr(self.index, "last_error", ""))
+        st["requested_embed"] = self.embed_choice.tier
+        st["embed_status"] = f"unavailable: {embed_error}; using BM25" if embed_error else self.embed_status
+        if embed_error:
+            st["embed"] = "none(纯词法)"
         st["uptime_s"] = round(time.time() - self.t0, 1)
         st["llm_status"] = self.llm_status
         if self.degraded_to:

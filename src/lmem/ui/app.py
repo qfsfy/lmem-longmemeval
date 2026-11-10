@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from typing import Optional
 
 DEMO_TEXT = """2024-01-10 | My name is Xiaoming. I live in Beijing and I work as a software engineer. I love hiking on weekends and my favorite color is blue.
@@ -17,6 +18,30 @@ DEMO_TEXT = """2024-01-10 | My name is Xiaoming. I live in Beijing and I work as
 2024-03-02 | I moved to Shanghai last month. My new job is data scientist. Now I prefer red jackets, and I swapped hiking for running. I also adopted a corgi named Biscuit.
 
 2024-05-20 | I finished reading The Three-Body Problem in two weeks. Planning a trip to Japan this summer for the cherry blossoms."""
+
+
+def _connection_env(memory, *, redact_keys: bool = False) -> dict[str, str]:
+    """Use the selected connection for export, including the actual store file."""
+    runtime = getattr(memory, "runtime_config", None)
+    if runtime is not None:
+        from lmem.runtime import connection_env
+        return connection_env(runtime, snapshot=runtime.overrides_applied or not runtime.config_path)
+    from lmem import autoconfig
+    store_path = None
+    store = getattr(memory, "store", None)
+    conn = getattr(store, "conn", None)
+    if conn is not None:
+        with getattr(store, "_lock", nullcontext()):
+            databases = conn.execute("PRAGMA database_list").fetchall()
+        store_path = next((row[2] for row in databases
+                           if row[1] == "main" and row[2]), None)
+    env = autoconfig.choices_to_env(memory.llm_choice, memory.embed_choice, store_path)
+    if redact_keys:
+        for key, placeholder in (("LMEM_API_KEY", "LMEM_LLM_SECRET"),
+                                 ("LMEM_EMBED_API_KEY", "LMEM_EMBED_SECRET")):
+            if env.get(key) and not env[key].startswith("ENV:"):
+                env[key] = f"ENV:{placeholder}"
+    return env
 
 
 def launch(memory, host: str = "127.0.0.1", port: int = 7860,
@@ -37,11 +62,10 @@ def launch(memory, host: str = "127.0.0.1", port: int = 7860,
             f"curl -X POST {base}/chat -H \"Content-Type: application/json\" "
             f"-d '{{\"question\": \"What pets do I have?\"}}'"
         )
-        st = memory.stats()
         # 展示与实际写入同构：复用 autoconfig.server_block（含监听 env 注入）
         mcp_cfg = json.dumps({
             "mcpServers": {"lmem-memory": autoconfig.server_block(
-                llm=st["llm"], embed=st["embed"])}
+                env=_connection_env(memory, redact_keys=True))}
         }, ensure_ascii=False, indent=2)
         return curl, mcp_cfg
 
@@ -123,7 +147,7 @@ def launch(memory, host: str = "127.0.0.1", port: int = 7860,
         return DEMO_TEXT, msg, _stats_md()
 
     def ac_connect(agent: str):
-        out = autoconfig.connect(agent)
+        out = autoconfig.connect(agent, env=_connection_env(memory))
         note = (f"✅ {out['name']} 接入成功！配置已写入 `{out['config_path']}`"
                 f"（原配置已自动备份）。请**完全退出并重新打开**该应用后生效。")
         return note, agent_status_rows(), *agent_snippets(host, api_port)
@@ -134,7 +158,7 @@ def launch(memory, host: str = "127.0.0.1", port: int = 7860,
 
     def ac_selfcheck():
         return ("```\n" + autoconfig.selfcheck_text(
-            llm=memory.stats()["llm"], embed="none") + "\n```")
+            env=_connection_env(memory)) + "\n```")
 
     # ------------------------------------------------------------ 界面
     with gr.Blocks(title="LMem · 长交互式AI记忆系统") as demo:
@@ -197,6 +221,10 @@ def launch(memory, host: str = "127.0.0.1", port: int = 7860,
                     mcp_code = gr.Code(mcp0, language="json")
                     gr.Markdown(
                         "MCP 以 stdio 方式启动：`python -m lmem.mcp_server`\n"
+                        "显示的配置使用当前连接与嵌入设置。明文密钥会替换成环境变量引用；"
+                        "手动复制时请在 AGENT 的启动环境设置 `LMEM_LLM_SECRET` / "
+                        "`LMEM_EMBED_SECRET`，已有 `ENV:` 引用保持原样。"
+                        "一键接入会直接使用当前保存的密钥。\n"
                         "提供工具：`add_memory` / `search_memory` / `answer_question` / `memory_stats`")
                 with gr.Accordion("③ OpenAI 兼容说明", open=False):
                     gr.Markdown(

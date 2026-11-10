@@ -16,7 +16,7 @@ const el = (tag, cls, text) => {
 };
 
 const KIND_CN = { profile: '画像', atom: '原子', fact: '事实', note: '笔记' };
-const PAGE_KEYS = ['overview', 'records', 'link', 'agents', 'listen'];
+const PAGE_KEYS = ['overview', 'records', 'link', 'agents', 'listen', 'config'];
 const SOURCE_CN = {
   'zcode': 'ZCode（智谱）', 'claude-code': 'Claude Code',
   'claude-desktop': 'Claude 桌面版', 'cursor': 'Cursor', 'codex': 'Codex CLI',
@@ -38,14 +38,20 @@ let lastListenOkAt = 0;    // 最近一次成功刷新（状态行"可能不是�
 // P3 批次 toast：null=尚未建基线（首次加载只建基线不补播旧历史）
 let lastSeenBatchId = null;
 let toastHideTimer = null;
+let embedDirty = false;
+let lastConnectionOptions = '';
+const modelRequests = { pf: null, em: null };
+let configView = null;
+let configDirty = false;
+let configBusy = false;
 
 // ---------------------------------------------------------------- 请求
-async function api(path, body) {
+async function api(path, body, signal) {
   const opt = body === undefined
     ? {}
     : { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body) };
-  const r = await fetch(path, opt);
+  const r = await fetch(path, { ...opt, signal });
   const data = await r.json().catch(() => ({}));
   if (!r.ok || data.error) {
     throw new Error(data.error || `${r.status} ${r.statusText}`);
@@ -110,8 +116,91 @@ function route() {
   if (page === 'agents') refreshAgents();
   if (page === 'records') loadRecords();
   if (page === 'listen') refreshListen();
+  if (page === 'config' && !configView && !configBusy) readConfig();
 }
 window.addEventListener('hashchange', route);
+
+function showConfig(out) {
+  configView = out;
+  configDirty = false;
+  $('#config-document').value = JSON.stringify(out.document, null, 2);
+  $('#config-path').textContent = out.path;
+  $('#config-meta').textContent = `来源 ${out.source} · ${out.valid ? '配置有效' : '配置无效，已离线降级'}${out.restart_required ? ' · 重新启动系统后应用新配置' : ''}`;
+  $('#config-repair-field').hidden = out.valid;
+  $('#config-repair').checked = false;
+  notice('#config-notice', (out.diagnostics || []).join('\n'));
+}
+
+async function configAction(action) {
+  if (configBusy) return;
+  configBusy = true;
+  const controls = [...$('#page-config').querySelectorAll('button, input, textarea')];
+  controls.forEach(control => { control.disabled = true; });
+  try { await action(); }
+  catch (err) { notice('#config-notice', err.message); }
+  finally {
+    controls.forEach(control => { control.disabled = false; });
+    configBusy = false;
+  }
+}
+
+async function readConfig() {
+  if (configDirty && !(await uiConfirm('重新读取会放弃编辑器中尚未保存的修改，继续？'))) return;
+  await configAction(async () => showConfig(await api('/api/config')));
+}
+
+function downloadJson(name, document) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(document, null, 2) + '\n'],
+    { type: 'application/json;charset=utf-8' }));
+  const link = el('a');
+  link.href = url;
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function bindConfig() {
+  $('#config-document').addEventListener('input', () => { configDirty = true; });
+  $('#btn-config-reload').onclick = readConfig;
+  $('#config-import').onchange = async (event) => {
+    const file = event.target.files[0];
+    if (!file) return;
+    if (configDirty && !(await uiConfirm('导入会替换编辑器中尚未保存的内容，继续？'))) {
+      event.target.value = ''; return;
+    }
+    await configAction(async () => {
+      if (file.size > 1024 * 1024) throw new Error('配置文件上限为 1 MB');
+      const documentText = (await file.text()).replace(/^\uFEFF/, '');
+      await api('/api/config/validate', { document_text: documentText });
+      $('#config-document').value = documentText;
+      configDirty = true;
+      notice('#config-notice', '已导入并校验，通过「保存配置」写入共享文件。');
+    });
+    event.target.value = '';
+  };
+  $('#btn-config-validate').onclick = () => configAction(async () => {
+    await api('/api/config/validate', { document_text: $('#config-document').value });
+    notice('#config-notice', '校验通过。配置尚未保存。');
+  });
+  $('#btn-config-save').onclick = () => configAction(async () => {
+    if (!configView) throw new Error('请先重新读取配置');
+    const out = await api('/api/config', {
+      document_text: $('#config-document').value, revision: configView.revision,
+      replace_invalid: $('#config-repair').checked,
+    });
+    showConfig(out);
+    notice('#config-notice', '已保存共享 JSON。模型与存储配置在重新启动系统后生效；CLI / MCP 在下次启动时读取。');
+    await refresh();
+  });
+  $('#btn-config-export').onclick = () => configAction(async () => {
+    const out = await api('/api/config/validate', { document_text: $('#config-document').value });
+    downloadJson('lmem.json', out.document);
+    notice('#config-notice', '已导出脱敏 JSON。占位符只可在原配置中保留密钥；迁移到新机器时请填入密钥或 ENV:变量名。');
+  });
+  $('#btn-config-schema').onclick = () => configAction(async () => {
+    downloadJson('lmem.schema.json', await api('/api/config/schema'));
+  });
+}
 
 // ---------------------------------------------------------------- 渲染
 function fig(id, value) {
@@ -212,8 +301,9 @@ function renderState(st) {
   }
   $('#fig-start-hint').textContent = `连接 ${st.active_profile} │ 档位 ${st.embed_tier}`;
   $('#active-profile').textContent = `当前连接 │ ${st.active_profile}`;
-  $('#embed-tier').value = st.embed_tier;
+  renderConnectionOptions(st);
   $('#btn-start').textContent = st.running ? '重启系统' : '启动系统';
+  $('#btn-start-link').textContent = st.running ? '重启系统' : '启动系统';
   const dataKey = JSON.stringify([st.running, st.cards, st.active, st.sessions]);
   if (dataKey !== lastRecordsKey) {
     lastRecordsKey = dataKey;
@@ -295,6 +385,7 @@ function renderProfiles(st) {
 }
 
 function openEditor(p, originalName) {
+  resetModelQuery('pf');
   editingProfile = p ? (originalName !== undefined ? originalName : p.name) : null;
   $('#panel-editor').hidden = false;
   $('#editor-title').textContent = editingProfile ? '编辑连接' : '新建连接';
@@ -303,11 +394,117 @@ function openEditor(p, originalName) {
   $('#pf-url').value = p ? p.base_url : '';
   $('#pf-model').value = p ? p.model : '';
   $('#pf-key').value = '';
-  $('#dl-models').innerHTML = '';
-  $('#pf-models-msg').textContent =
-    '填写 Base URL 后自动查询可用模型；不支持查询的端点直接输入即可';
+  $('#pf-clear-key').checked = false;
+  updateProfileProtocol();
   const cm = $('#pf-check-msg'); cm.hidden = true; cm.textContent = '';
   $('#panel-editor').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+function renderConnectionOptions(st) {
+  const key = JSON.stringify([st.presets, st.embed_presets]);
+  if (key !== lastConnectionOptions) {
+    lastConnectionOptions = key;
+    for (const [id, templates, action, title] of [
+      ['#presets', st.presets, 'preset', '连接模板'],
+      ['#embed-presets', st.embed_presets, 'embed-preset', '嵌入模板'],
+    ]) {
+      const list = $(id);
+      list.replaceChildren(el('span', 'ef-field', title));
+      for (const template of templates || []) {
+        const button = el('button', 'ef-chip', template.name);
+        button.type = 'button'; button.dataset.act = action;
+        button.title = template.note || '';
+        list.append(button);
+      }
+    }
+  }
+  if (!embedDirty) {
+    const tier = $('#embed-tier');
+    tier.querySelectorAll('[data-legacy]').forEach(option => option.remove());
+    const legacy = !['none', 'openai'].includes(st.embed_tier);
+    if (legacy) {
+      const option = el('option', '', `已保存的旧配置：${st.embed_tier}`);
+      option.value = st.embed_tier; option.dataset.legacy = 'true';
+      tier.append(option);
+    }
+    tier.value = st.embed_tier;
+    $('#em-url').value = st.embedding?.base_url || '';
+    $('#em-model').value = st.embedding?.model || '';
+    $('#embed-api-fields').hidden = tier.value !== 'openai';
+    notice('#embed-legacy-notice', legacy
+      ? '当前保留旧版配置。可选择通用嵌入 API 填写自己的服务，或切换 BM25；保存后再启动生效。' : '');
+  }
+}
+
+function modelDraft(kind) {
+  return {
+    protocol: kind === 'pf' ? $('#pf-protocol').value : 'openai',
+    base_url: $(`#${kind}-url`).value.trim(),
+    api_key: $(`#${kind}-key`).value.trim(),
+    clear_api_key: $(`#${kind}-clear-key`).checked,
+    original: kind === 'pf' ? editingProfile : null,
+    purpose: kind === 'em' ? 'embedding' : 'llm',
+  };
+}
+
+function resetModelQuery(kind) {
+  modelRequests[kind]?.abort();
+  modelRequests[kind] = null;
+  $(kind === 'pf' ? '#btn-list-models' : '#btn-list-embed-models').disabled = false;
+  $(kind === 'pf' ? '#btn-list-models' : '#btn-list-embed-models').removeAttribute('aria-busy');
+  $(kind === 'pf' ? '#dl-models' : '#em-models').replaceChildren();
+  $(`#${kind}-model-choice`).replaceChildren();
+  $(`#${kind}-model-choice-field`).hidden = true;
+  $(`#${kind}-models-msg`).textContent = kind === 'pf'
+    ? '无需知道模型名；填写地址和密钥后点击「查询模型」。'
+    : '查询无需模型名。服务可能同时返回聊天模型，请选择支持嵌入的模型。';
+}
+
+function updateProfileProtocol() {
+  const offline = $('#pf-protocol').value === 'mock';
+  for (const id of ['pf-url', 'pf-key', 'pf-model', 'pf-clear-key', 'btn-list-models'])
+    $(`#${id}`).disabled = offline;
+  if (offline) $('#pf-models-msg').textContent = '离线规则无需模型名、服务地址或密钥。';
+}
+
+async function queryModels(kind) {
+  resetModelQuery(kind);
+  const draft = modelDraft(kind);
+  if (draft.protocol === 'mock') { updateProfileProtocol(); return; }
+  const controller = new AbortController();
+  modelRequests[kind] = controller;
+  const button = $(kind === 'pf' ? '#btn-list-models' : '#btn-list-embed-models');
+  const msg = $(`#${kind}-models-msg`);
+  button.disabled = true; button.setAttribute('aria-busy', 'true');
+  msg.textContent = '正在查询服务提供的模型列表…';
+  try {
+    const out = await api('/api/profiles/models', { draft }, controller.signal);
+    if (modelRequests[kind] !== controller || JSON.stringify(modelDraft(kind)) !== JSON.stringify(draft)) return;
+    msg.textContent = out.message || '查询未返回模型，可手动输入模型名。';
+    if (out.detail) msg.textContent += ` ${out.detail}`;
+    if (out.ok && out.models?.length) {
+      const list = $(kind === 'pf' ? '#dl-models' : '#em-models');
+      const select = $(`#${kind}-model-choice`);
+      const prompt = el('option', '', '请选择一个模型'); prompt.value = '';
+      select.append(prompt);
+      for (const name of out.models) {
+        const option = el('option', '', name); option.value = name;
+        select.append(option);
+        list.append(option.cloneNode(true));
+      }
+      select.value = out.models.includes($(`#${kind}-model`).value) ? $(`#${kind}-model`).value : '';
+      $(`#${kind}-model-choice-field`).hidden = false;
+      if (kind === 'em') msg.textContent += ' 请确认所选模型支持嵌入；列表也可能包含聊天模型。';
+    }
+  } catch (error) {
+    if (error.name !== 'AbortError' && modelRequests[kind] === controller)
+      msg.textContent = `查询失败：${error.message}。可修正后重试，或手动输入模型名。`;
+  } finally {
+    if (modelRequests[kind] === controller) {
+      modelRequests[kind] = null;
+      button.disabled = false; button.removeAttribute('aria-busy');
+    }
+  }
 }
 
 // ---------------------------------------------------------------- 动作
@@ -323,8 +520,8 @@ async function startSystem() {
   if (state?.running &&
       !(await uiConfirm('系统已在运行，重启以应用新配置？'))) return;
   startingInFlight = true;
-  const btn = $('#btn-start');
-  btn.setAttribute('aria-busy', 'true');
+  const buttons = [$('#btn-start'), $('#btn-start-link')];
+  buttons.forEach(button => { button.disabled = true; button.setAttribute('aria-busy', 'true'); });
   setStatus('启动中', true);
   try {
     const out = await api('/api/start', {});
@@ -332,12 +529,14 @@ async function startSystem() {
       `系统就绪（${out.llm} / ${out.embed}，记忆卡 ${out.cards} 张）。` +
       '到「记忆库」页导入记忆；对话请通过接入的 Agent 进行（「接入」页）。');
     setStatus(`记忆卡 ${out.cards} 张 · 就绪`);
+    notice('#link-notice', `系统已启动：${out.llm} / ${out.embed}。`);
   } catch (e) {
     notice('#overview-notice', `启动失败：${e.message}`);
+    notice('#link-notice', `启动失败：${e.message}`);
     setStatus('启动失败');
   } finally {
     startingInFlight = false;
-    btn.removeAttribute('aria-busy');
+    buttons.forEach(button => { button.disabled = false; button.removeAttribute('aria-busy'); });
     refresh();
   }
 }
@@ -630,7 +829,7 @@ const ATTENTION_CN = {
   ingest_error: '入库失败', state_write_error: '状态写入异常',
   consumer_stalled: '消费者停滞', memory_not_ready: '记忆系统未启动',
   hook_reinstall: 'Hook 需重装', mcp_reconnect: 'MCP 需重接',
-  migration_required: '配置需迁移', config_unsupported: '配置版本未知',
+  migration_required: '配置需迁移', config_unsupported: '配置不可用',
   mock_backend: 'Mock 演示', refresh_failed: '刷新失败',
 };
 
@@ -1013,6 +1212,7 @@ async function reconnectMcp(agent) {
 
 // ---------------------------------------------------------------- 绑定
 function bind() {
+  bindConfig();
 
   // D8 根治：document 级事件委托——所有交互经单一 listener 按 data-act 分发。
   const ACTIONS = {
@@ -1067,7 +1267,9 @@ function bind() {
       finally { btn.removeAttribute('aria-busy'); }
     },
     'new-profile': () => openEditor(null),
-    'cancel-edit': () => { $('#panel-editor').hidden = true; },
+    'cancel-edit': () => { resetModelQuery('pf'); $('#panel-editor').hidden = true; },
+    'list-models': () => queryModels('pf'),
+    'list-embed-models': () => queryModels('em'),
     'profile-use': (btn) => activateProfile(btn.dataset.name),
     'profile-edit': (btn) => {
       const p = (state?.profiles || []).find(x => x.name === btn.dataset.name);
@@ -1082,6 +1284,7 @@ function bind() {
       cm.hidden = false; cm.textContent = '测试中…'; cm.dataset.flag = '结果';
       try {
         const out = await api('/api/profiles/check', { draft: {
+          ...modelDraft('pf'),
           protocol: $('#pf-protocol').value,
           base_url: $('#pf-url').value.trim(),
           api_key: $('#pf-key').value.trim(),
@@ -1103,8 +1306,7 @@ function bind() {
         const r = await api('/api/status', {});
         const lines = [
           `LLM    ：${r.llm_summary}`,
-          `备用   ：${r.fallback?.available
-            ? '✅ DeepSeek（主端点失败自动切换，熔断 5 分钟）' : '⚪ 未配置'}`,
+          `降级   ：模型不可用时保存规则记忆；嵌入不可用时使用 BM25`,
         ];
         if (r.embed_summary) lines.push(`嵌入   ：${r.embed_summary}`);
         if (r.degraded_to) lines.push(`⚠ 降级中：${r.degraded_to}（${(r.llm_status || '').slice(0, 60)}）`);
@@ -1113,8 +1315,8 @@ function bind() {
           insufficient_balance: '余额不足：请充值或更换 Key。',
           auth_error: '密钥无效：请检查连接配置中的密钥。',
           network_error: '网络不通：检查代理/防火墙；写入会自动降级。',
-          model_error: '模型名错误：在编辑连接里填好 Base URL 后自动查询可用模型。',
-          not_configured: '未配置密钥：当前为离线演示模式。',
+          model_error: '模型名错误：在编辑连接里点击「查询模型」后选择。',
+          not_configured: '配置不完整：填写服务地址并查询模型；也可以使用离线规则。',
         }[r.llm?.status];
         if (tip) lines.push(`建议   ：${tip}`);
         log.textContent = lines.join('\n');
@@ -1185,6 +1387,19 @@ function bind() {
       openEditor({ name: preset.name, protocol: preset.protocol,
                    base_url: preset.base_url, model: preset.model }, null);
     },
+    'embed-preset'(chip) {
+      const preset = (state?.embed_presets || []).find(p => p.name === chip.textContent);
+      if (!preset) return;
+      embedDirty = true;
+      resetModelQuery('em');
+      $('#embed-tier').value = preset.tier;
+      $('#em-url').value = preset.base_url;
+      $('#em-model').value = preset.model;
+      $('#em-key').value = '';
+      $('#em-clear-key').checked = false;
+      $('#embed-api-fields').hidden = false;
+      notice('#embed-legacy-notice', '');
+    },
   };
 
   document.addEventListener('click', (e) => {
@@ -1237,42 +1452,25 @@ function bind() {
   }
 
 
-  // —— 模型自动查询：URL 填写正确（失焦/回车）即拉取 /v1/models 填 datalist ——
-  let modelsTimer = null;
-  const autoQueryModels = () => {
-    clearTimeout(modelsTimer);
-    modelsTimer = setTimeout(async () => {
-      const proto = $('#pf-protocol').value;
-      const url = $('#pf-url').value.trim();
-      if (proto !== 'openai' || !/^https?:\/\//.test(url)) return;
-      const msg = $('#pf-models-msg');
-      const cur = $('#pf-model').value.trim();
-      try {
-        const out = await api('/api/profiles/models', { draft: {
-          base_url: url, api_key: $('#pf-key').value.trim(),
-        } });
-        if (out.ok) {
-          $('#dl-models').innerHTML =
-            out.models.map(m => `<option value="${m}"></option>`).join('');
-          if (!cur || !out.models.includes(cur)) {
-            const pick = out.models.includes('deepseek-chat') ? 'deepseek-chat'
-              : out.models.includes('glm-5.3-flash') ? 'glm-5.3-flash'
-              : out.models[0];
-            $('#pf-model').value = pick;
-          }
-          msg.textContent = `已自动查到 ${out.models.length} 个模型，点击模型名下拉选择`;
-        } else if (cur === '') {
-          msg.textContent = '该端点不提供模型查询，请直接输入模型名';
-        }
-      } catch (e) { /* 查询失败不打扰填写；保存前可用「测试连接」验证 */ }
-    }, 350);
-  };
-  $('#pf-url').addEventListener('change', autoQueryModels);
-  $('#pf-url').addEventListener('keydown', e => { if (e.key === 'Enter') autoQueryModels(); });
-  $('#pf-key').addEventListener('change', autoQueryModels);
+  // Explicit queries allow credentials to be entered before sending a request.
+  for (const kind of ['pf', 'em']) {
+    for (const suffix of ['url', 'key', 'clear-key']) {
+      $(`#${kind}-${suffix}`).addEventListener('input', () => {
+        resetModelQuery(kind);
+        if (kind === 'em') embedDirty = true;
+      });
+    }
+    $(`#${kind}-url`).addEventListener('keydown', event => {
+      if (event.key === 'Enter') { event.preventDefault(); queryModels(kind); }
+    });
+    $(`#${kind}-model-choice`).addEventListener('change', event => {
+      if (event.target.value) $(`#${kind}-model`).value = event.target.value;
+      if (kind === 'em') embedDirty = true;
+    });
+  }
+  $('#em-model').addEventListener('input', () => { embedDirty = true; });
   $('#pf-protocol').addEventListener('change', () => {
-    if ($('#pf-protocol').value !== 'openai')
-      $('#pf-models-msg').textContent = '该协议暂无列表服务，请直接输入模型名';
+    resetModelQuery('pf'); updateProfileProtocol();
   });
 
 
@@ -1287,6 +1485,7 @@ function bind() {
           base_url: $('#pf-url').value.trim(),
           model: $('#pf-model').value.trim(),
           api_key: $('#pf-key').value.trim(),
+          clear_api_key: $('#pf-clear-key').checked,
         },
       });
       $('#panel-editor').hidden = true;
@@ -1295,13 +1494,40 @@ function bind() {
     } catch (err) { notice('#link-notice', err.message); }
   };
 
-  $('#form-embed').onsubmit = (e) => e.preventDefault();
-  $('#embed-tier').onchange = async (e) => {
+  $('#embed-tier').onchange = () => {
+    embedDirty = true;
+    resetModelQuery('em');
+    $('#embed-api-fields').hidden = $('#embed-tier').value !== 'openai';
+    notice('#embed-legacy-notice', '');
+  };
+  $('#form-embed').onsubmit = async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const controls = [...form.querySelectorAll('input, select, button'),
+      ...$('#embed-presets').querySelectorAll('button')];
+    const previouslyDisabled = controls.map(control => control.disabled);
+    const payload = {
+      tier: $('#embed-tier').value,
+      config: {
+        base_url: $('#em-url').value.trim(), model: $('#em-model').value.trim(),
+        api_key: $('#em-key').value.trim(), clear_api_key: $('#em-clear-key').checked,
+      },
+    };
+    resetModelQuery('em');
+    controls.forEach(control => { control.disabled = true; });
+    form.setAttribute('aria-busy', 'true');
     try {
-      await api('/api/embed', { tier: e.target.value });
-      notice('#link-notice', `嵌入档位已切换为 ${e.target.value}。「启动系统」后生效。`);
+      await api('/api/embed', payload);
+      embedDirty = false;
+      $('#em-key').value = '';
+      $('#em-clear-key').checked = false;
+      notice('#link-notice', '检索配置已保存。「启动系统」后生效。');
       refresh();
     } catch (err) { notice('#link-notice', err.message); }
+    finally {
+      controls.forEach((control, i) => { control.disabled = previouslyDisabled[i]; });
+      form.removeAttribute('aria-busy');
+    }
   };
 
   $('#form-listen').onsubmit = (e) => e.preventDefault();

@@ -3,7 +3,8 @@
 
 一个配置档 = 协议 + Base URL + 模型 + 密钥（明文或 ENV:变量名）。
 - 预设（PRESETS）只是表单填充模板，用户保存后才落盘；
-- 用户配置档持久化在 runs/api_profiles.json；
+- 用户配置档与运行策略共同持久化在共享 lmem.json（由 LMEM_CONFIG 指定）；
+- 旧 api_profiles.json 只在首次加载共享配置时迁移，读取不会覆盖旧文件；
 - LLMChoice.resolve_key() 原生支持 ENV:VARNAME 形式，密钥不必写明文。
 
 与 InteractiveMemory 的对接：profile.to_llm_choice()。
@@ -13,7 +14,6 @@
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -28,7 +28,7 @@ def _state_path() -> Path:
 PROTOCOLS = {
     "openai": "OpenAI 兼容（智谱 / DeepSeek / vLLM / Ollama …）",
     "anthropic": "Anthropic Messages",
-    "mock": "Mock（离线演示，无需 API）",
+    "mock": "离线规则（无需 API）",
 }
 
 
@@ -67,8 +67,8 @@ class Profile:
 
     def describe(self) -> str:
         if self.protocol == "mock":
-            return "离线演示 · 无需 API"
-        parts = [self.model or "默认模型"]
+            return "离线规则抽取 + 词法检索 · 无需 API"
+        parts = [self.model or "尚未选择模型"]
         if self.base_url:
             parts.append(self.base_url)
         return " / ".join(parts)
@@ -83,67 +83,134 @@ class Profile:
 
 # ---------------------------------------------------------------- 预设模板
 PRESETS: list[Profile] = [
-    Profile("离线演示（Mock）", protocol="mock",
-            note="零 API 完整体验：规则抽取 + 模板生成", preset=True),
-    Profile("自动（读 .env / 环境变量）", protocol="openai",
-            note="按 .env 中已配置的密钥自动选择端点与模型",
-            preset=True),
-    Profile("DeepSeek", protocol="openai",
-            base_url="https://api.deepseek.com/v1", model="deepseek-chat",
-            api_key="ENV:DEEPSEEK_API_KEY", note="", preset=True),
+    Profile("离线规则", protocol="mock",
+            note="无需密钥、模型或 GPU；保存记忆并返回检索证据", preset=True),
+    Profile("通用 OpenAI 兼容 API", protocol="openai",
+            note="适用于云服务、中转与自托管服务；填写地址和密钥后查询模型", preset=True),
     Profile("OpenAI", protocol="openai",
-            base_url="https://api.openai.com/v1", model="gpt-4o-mini",
-            api_key="ENV:OPENAI_API_KEY", note="", preset=True),
+            base_url="https://api.openai.com/v1",
+            note="填写自己的密钥，再查询账号可用模型", preset=True),
     Profile("Anthropic", protocol="anthropic",
             base_url="https://api.anthropic.com",
-            model="claude-sonnet-4-20250514",
-            api_key="ENV:ANTHROPIC_API_KEY", note="", preset=True),
-    Profile("本地服务（vLLM / llama-server / Ollama）", protocol="openai",
-            base_url="http://127.0.0.1:8000/v1", model="",
-            api_key="", note="端口与模型名按本机服务修改", preset=True),
+            note="Anthropic Messages 协议；支持查询模型", preset=True),
+    Profile("Ollama", protocol="openai",
+            base_url="http://localhost:11434/v1",
+            note="填写已运行的服务地址；支持远程主机", preset=True),
+    Profile("自托管 OpenAI 兼容服务", protocol="openai",
+            note="适用于 vLLM、llama.cpp、LM Studio 等；填写服务地址后查询", preset=True),
 ]
 
 EMBED_TIERS = [
-    ("qwen4b", "GPU Qwen3-Embedding-4B（默认 · 需嵌入服务）"),
-    ("qwen8b", "GPU Qwen3-Embedding-8B（最佳分数 · 显存更大）"),
-    ("small", "bge-small CPU（无 GPU 降级档）"),
-    ("zhipu", "智谱 embedding-3 API（需 ZHIPU_EMBED_KEY）"),
-    ("auto", "自动探测（依次尝试 GPU → CPU）"),
-    ("none", "纯词法 BM25（零模型）"),
+    ("none", "词法检索 BM25（默认，无需模型）"),
+    ("openai", "通用嵌入 API（OpenAI 兼容）"),
+]
+
+EMBED_PRESETS = [
+    {"name": "通用嵌入 API", "tier": "openai", "base_url": "", "model": ""},
+    {"name": "OpenAI 嵌入", "tier": "openai", "base_url": "https://api.openai.com/v1", "model": ""},
+    {"name": "Ollama 嵌入", "tier": "openai", "base_url": "http://localhost:11434/v1", "model": ""},
 ]
 
 
 # ---------------------------------------------------------------- 持久化
 def load_state() -> dict:
+    if _STATE is None:
+        from lmem.settings import load_document
+        loaded = load_document()
+        document = loaded.document
+        embedding = document["embedding"]
+        return {"profiles": document["profiles"], "active": document["active_profile"],
+                "embed": embedding["tier"],
+                "embedding": {key: embedding[key] for key in ("base_url", "model", "api_key")}}
+    default = {"profiles": [], "active": None, "embed": "none", "embedding": {}}
     try:
-        data = json.loads(_state_path().read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("profiles"), list):
-            return data
-    except (json.JSONDecodeError, OSError):
-        pass
-    return {"profiles": [], "active": None, "embed": "qwen4b"}
+        data = json.loads(_state_path().read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return default
+    except (ValueError, OSError, UnicodeError) as exc:
+        import logging
+        logging.getLogger(__name__).warning(
+            "无法读取连接配置 %s（%s）；使用离线默认值，原文件保持不变",
+            _state_path(), type(exc).__name__)
+        return default
+    if not isinstance(data, dict):
+        return default
+    profiles, names = [], set()
+    rows = data.get("profiles")
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        name = row.get("name")
+        if not isinstance(name, str) or not name.strip() or name.strip() in names:
+            continue
+        name = name.strip()
+        clean = {key: value.strip() if isinstance(value, str) else ""
+                 for key, value in ((key, row.get(key)) for key in
+                                    ("base_url", "model", "api_key", "note"))}
+        protocol = row.get("protocol", "openai")
+        protocol = protocol.strip().lower() if isinstance(protocol, str) else ""
+        if protocol not in PROTOCOLS:
+            protocol = "mock"
+            clean["note"] = "原连接协议不可用，已使用离线规则；请重新选择连接模板"
+        profiles.append({"name": name, "protocol": protocol,
+                         "preset": row.get("preset") is True, **clean})
+        names.add(name)
+    active = data.get("active")
+    active = active.strip() if isinstance(active, str) else None
+    if active not in names:
+        active = profiles[0]["name"] if profiles else None
+    # Existing explicit legacy tiers remain readable; they are never offered as
+    # new templates or selected by inspecting local models.
+    embed = data.get("embed")
+    allowed_tiers = {"none", "openai", "small", "qwen4b", "qwen8b", "zhipu",
+                     "onnx", "onnx_sub", "auto", "fastembed"}
+    embed = embed.strip() if isinstance(embed, str) else "none"
+    if embed not in allowed_tiers:
+        embed = "none"
+    embedding = data.get("embedding")
+    embedding = {key: value.strip() for key, value in embedding.items()
+                 if key in {"base_url", "model", "api_key"} and isinstance(value, str)} \
+        if isinstance(embedding, dict) else {}
+    return {"profiles": profiles, "active": active, "embed": embed,
+            "embedding": embedding}
 
 
 def save_state(profiles: list[Profile], active: str | None,
-               embed: str = "qwen4b") -> None:
+               embed: str = "none", embedding: dict | None = None) -> None:
+    if _STATE is None:
+        from lmem.settings import update_document
+
+        def update(document):
+            document["profiles"] = [asdict(profile) for profile in profiles]
+            document["active_profile"] = active
+            document["embedding"] = {"tier": embed, **dict(embedding or {})}
+
+        update_document(update)
+        return
     from lmem.listener.fileops import atomic_write_json
     atomic_write_json(_state_path(), {
         "profiles": [asdict(p) for p in profiles],
         "active": active, "embed": embed,
+        "embedding": dict(embedding or {}),
     }, indent=2)
 
 
 def load_profiles() -> tuple[list[Profile], str | None, str]:
     st = load_state()
-    fields = Profile.__dataclass_fields__
-    profiles = [Profile(**{k: v for k, v in p.items() if k in fields})
-                for p in st["profiles"]
-                if isinstance(p, dict) and p.get("name")]
-    return profiles, st.get("active"), st.get("embed") or "qwen4b"
+    profiles = [Profile(**p) for p in st["profiles"]]
+    if not profiles:
+        profiles = [default_profile()]
+    return profiles, st.get("active") or profiles[0].name, st["embed"]
 
 
 def default_profile() -> Profile:
-    """首次运行：环境变量里有智谱/DeepSeek 密钥 → 自动档；否则 Mock。"""
-    if (os.environ.get("ZAI_CODING_KEY") or os.environ.get("DEEPSEEK_API_KEY")):
-        return Profile("自动（读 .env / 环境变量）", protocol="openai")
-    return Profile("离线演示（Mock）", protocol="mock")
+    """首次运行始终可离线使用；模板与默认连接不扫描机器配置。"""
+    return Profile("离线规则", protocol="mock")
+
+
+def load_embedding() -> dict:
+    data = load_state().get("embedding")
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items()
+            if k in {"base_url", "model", "api_key"} and isinstance(v, str)}

@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from lmem import apiprofiles, autoconfig, embedlaunch
+from lmem import apiprofiles, autoconfig
 from lmem.apiprofiles import Profile
 
 _WEBUI = Path(__file__).resolve().parent / "webui"
@@ -58,21 +58,29 @@ class HTTPError(Exception):
 class State:
     """单实例桌面会话：记忆系统 + 配置档。所有请求经一把锁串行。"""
 
-    def __init__(self, store_path: str | None = None) -> None:
+    def __init__(self, store_path: str | None = None, *, config_path=None) -> None:
         self.lock = threading.RLock()
+        self._lifecycle_lock = threading.Lock()
         self.memory = None
         # .env 统一走 load_env：CWD 相对与仓库根各读一次（setdefault，不覆盖已有）
         from systems.config import load_env
         load_env()
         load_env(_ROOT / ".env")
         from lmem.runtime import resolve_store_path
+        self._store_override = store_path
+        self._legacy_state = apiprofiles._STATE is not None and config_path is None
+        self.config_result = None
+        self._config_path = config_path
+        self._running_revision = None
         self.store_path = resolve_store_path(store_path)
-        self.profiles, self.active_name, self.embed_tier = apiprofiles.load_profiles()
-        if not self.profiles:
+        self._reload_config()
+        if not self._legacy_state:
+            self.store_path = self._runtime_config().store_path
+        if self._legacy_state and not self.profiles:
             p = apiprofiles.default_profile()
             self.profiles = [p]
             self.active_name = p.name
-        if self.active_name not in {p.name for p in self.profiles}:
+        if self._legacy_state and self.active_name not in {p.name for p in self.profiles}:
             self.active_name = self.profiles[0].name
         self.qa = 0
         self.ingest_sessions = 0
@@ -83,23 +91,94 @@ class State:
         listen_root = resolve_listen_root(store_path=self.store_path,
                                           env=os.environ)
         self.listen_root = listen_root
+        if not self._legacy_state:
+            from lmem.listener.config import bind_shared_config
+            bind_shared_config(listen_root, self._config_path)
+            self._reload_config()
         self.migration_result = migration.migrate_listen_config(listen_root)
         self.listener = ListenerService(
             listen_root, ingest_fn=self._ingest_listened_session,
             memory_ready=lambda: self.memory is not None)
         self._listen_cache = (0.0, None)   # (ts, attention+简报缓存)
 
+    def _reload_config(self) -> None:
+        if self._legacy_state:
+            if hasattr(self, "profiles"):
+                return
+            self.profiles, self.active_name, self.embed_tier = apiprofiles.load_profiles()
+            self.embedding = apiprofiles.load_embedding()
+            return
+        from lmem import settings
+        self.config_result = settings.load_document(self._config_path)
+        self._config_path = self.config_result.path
+        doc = self.config_result.document
+        self.profiles = [Profile(**p) for p in doc["profiles"]]
+        self.active_name = doc["active_profile"]
+        self.embed_tier = doc["embedding"]["tier"]
+        self.embedding = {k: v for k, v in doc["embedding"].items() if k != "tier"}
+
+    def _runtime_config(self):
+        from lmem.runtime import RuntimeConfig
+        return RuntimeConfig.from_document(
+            self.config_result.document, config_path=self.config_result.path,
+            overrides={"store_path": self._store_override})
+
+    def config_snapshot(self) -> dict:
+        from lmem import settings
+        with self.lock:
+            self._reload_config()
+            loaded = self.config_result
+            if loaded is None:
+                raise HTTPError(409, "当前是旧版隔离配置，请通过 --config 指定共享 JSON")
+            return {"document": settings.redact_document(loaded.document),
+                    "path": str(loaded.path), "revision": loaded.revision,
+                    "source": loaded.source, "valid": loaded.valid,
+                    "diagnostics": list(loaded.diagnostics),
+                    "restart_required": bool(self.memory and
+                                             loaded.revision != self._running_revision)}
+
+    def validate_config(self, body: dict) -> dict:
+        from lmem import settings
+        with self.lock:
+            loaded = settings.load_document(self._config_path)
+            document = settings.merge_redacted(self._config_document(body), loaded.document)
+            validated = settings.validate_document(document)
+            return {"ok": True, "document": settings.redact_document(validated)}
+
+    def save_config(self, body: dict) -> dict:
+        from lmem import settings
+        revision = body.get("revision")
+        if not isinstance(revision, str) or not revision:
+            raise HTTPError(409, "请先读取配置及版本，再保存修改")
+        with self.lock:
+            draft = self._config_document(body)
+            settings.update_document(
+                lambda previous: settings.merge_redacted(draft, previous),
+                self._config_path, expected_revision=revision,
+                force=body.get("replace_invalid") is True)
+            return self.config_snapshot()
+
+    @staticmethod
+    def _config_document(body: dict) -> dict:
+        from lmem import settings
+        if "document_text" in body:
+            if not isinstance(body["document_text"], str):
+                raise ValueError("document_text 必须是 JSON 文本")
+            return settings.parse_document(body["document_text"])
+        return body.get("document")
+
     # ------------------------------------------------------------ 快照
     def active_profile(self) -> Profile:
         for p in self.profiles:
             if p.name == self.active_name:
                 return p
-        return self.profiles[0]
+        return apiprofiles.default_profile()
 
     def snapshot(self) -> dict:
         # 轻锁只取引用与计数器；stats() 在锁外算——长问答持锁期间
         # 状态轮询也不会被卡住（sqlite 连接允许跨线程读，WAL 并发安全）
         with self.lock:
+            self._reload_config()
             mem = self.memory
             profiles = list(self.profiles)
             active_name = self.active_name
@@ -110,6 +189,7 @@ class State:
         by_kind: dict = {}
         llm = "—"
         embed_running = "未启动"
+        st = {}
         if running:
             try:
                 st = mem.stats()
@@ -124,12 +204,28 @@ class State:
             notice = "系统未启动：「连接」页选好连接与嵌入档位后，点右上「启动系统」。"
         elif llm == "mock":
             # P2-8（design §3.10 第 1 条）：配置状态，不是入库失败
-            notice = ("桌面连接为 Mock（ZCode 内的 MCP 工具另按 config.json 的 "
-                      "LMEM_LLM）。当前自动监听入库不会调用真实模型。")
+            notice = "正在使用离线规则（Mock）：可保存和检索记忆；回答以已有证据为准。"
+        degradation = []
+        if st.get("degraded_to"):
+            degradation.append(f"模型已降级为 {st['degraded_to']}")
+        if st.get("embed_status") and st["embed_status"] != "ok":
+            degradation.append(f"嵌入暂不可用，已使用 BM25（{st['embed_status']}）")
+        if degradation:
+            notice = "；".join(filter(None, [notice, *degradation]))
+        if self.config_result and self.config_result.diagnostics:
+            notice = "；".join(filter(None, [notice, *self.config_result.diagnostics]))
         out = {
             "running": running, "cards": cards, "active": active,
             "sessions": sessions, "by_kind": by_kind,
             "llm": llm, "embed": embed_running, "embed_tier": embed_tier,
+            "embedding": {"base_url": self.embedding.get("base_url", ""),
+                          "model": self.embedding.get("model", ""),
+                          "has_key": bool(self.embedding.get("api_key"))},
+            "embed_tiers": apiprofiles.EMBED_TIERS,
+            "embed_presets": apiprofiles.EMBED_PRESETS,
+            "degraded_to": st.get("degraded_to", ""),
+            "llm_status": st.get("llm_status", ""),
+            "embed_status": st.get("embed_status", ""),
             "qa": qa, "ingest": ingest,
             "active_profile": active_name,
             "profiles": [{
@@ -144,8 +240,14 @@ class State:
                 "note": p.note,
             } for p in apiprofiles.PRESETS],
             "notice_overview": notice,
-            "embed_server": (None if embed_tier not in embedlaunch.TIERS
-                             else embedlaunch.healthy(embed_tier)),
+            "embed_server": None,
+            "config": ({"path": str(self.config_result.path),
+                        "revision": self.config_result.revision,
+                        "source": self.config_result.source,
+                        "valid": self.config_result.valid,
+                        "restart_required": bool(running and self._running_revision !=
+                                                 self.config_result.revision)}
+                       if self.config_result else None),
         }
         # 监听简报（service 自带锁，State 锁外取——避免 锁序倒置）。
         # attention 计算含 Agent 配置探测：缓存 10s，监听页轮询会主动刷新。
@@ -207,37 +309,69 @@ class State:
 
     # ------------------------------------------------------------ 动作
     def start(self) -> dict:
+        # Stop the consumer before changing its root or replacing its kernel.
+        # Joining while holding State.lock could deadlock an in-flight ingest.
+        with self._lifecycle_lock:
+            if not self.listener.stop_background():
+                raise HTTPError(409, "监听入库尚未结束，请稍后重试启动")
+            try:
+                return self._start_locked()
+            finally:
+                self.listener.start_background()
+
+    def _start_locked(self) -> dict:
         with self.lock:
             from systems.interactive import EmbedChoice
             from lmem.runtime import create_memory
-            # qwen4b/qwen8b 需要本地 GPU 嵌入服务：不在线则自动拉起
-            if self.embed_tier in embedlaunch.TIERS:
-                ok, msg = embedlaunch.ensure(self.embed_tier)
-                if not ok:
-                    raise RuntimeError(msg)
+            self._reload_config()
             profile = self.active_profile()
             old = self.memory
-            mem = create_memory(
+            mem = self._runtime_config().create_memory() if not self._legacy_state else create_memory(
                 llm=profile.to_llm_choice(),
-                embed=EmbedChoice(tier=self.embed_tier),
+                embed=EmbedChoice(tier=self.embed_tier,
+                                  url=self.embedding.get("base_url") or None,
+                                  model=self.embedding.get("model") or None,
+                                  api_key=self.embedding.get("api_key") or None),
                 store_path=self.store_path)
+            try:
+                st = mem.stats()
+                if self.config_result:
+                    from lmem.listener import ListenerService, migration
+                    from lmem.listener.paths import resolve_listen_root
+                    from lmem.listener.config import bind_shared_config
+                    store_path = self._runtime_config().store_path
+                    root = resolve_listen_root(store_path=store_path, env=os.environ)
+                    bind_shared_config(root, self._config_path)
+                    if root != self.listen_root:
+                        migrated = migration.migrate_listen_config(root)
+                        listener = ListenerService(
+                            root, ingest_fn=self._ingest_listened_session,
+                            memory_ready=lambda: self.memory is not None)
+                        self.listen_root, self.listener = root, listener
+                        self.migration_result = migrated
+                        self._listen_cache = (0.0, None)
+                    self.store_path = store_path
+                    self._running_revision = self.config_result.revision
+            except Exception:
+                mem.close()
+                raise
             self.memory = mem
             if old is not None:   # 重启：释放旧库连接
                 try:
                     old.close()
                 except Exception:  # noqa: BLE001
                     pass
-            st = mem.stats()
             return {"llm": st["llm"], "embed": st["embed"], "cards": st["cards"]}
 
     def close(self) -> None:
         # Stop intake before detaching the kernel. The state lock waits for an
         # already-running listener operation before the old kernel is released.
-        self.listener.stop_background()
-        with self.lock:
-            memory, self.memory = self.memory, None
-        if memory is not None:
-            memory.close()
+        with self._lifecycle_lock:
+            self.listener.stop_background()
+            with self.lock:
+                memory, self.memory = self.memory, None
+            if memory is not None:
+                memory.close()
 
     def purge_session(self, session_id: str, *, execute: bool = False) -> dict:
         if not isinstance(execute, bool):
@@ -269,10 +403,9 @@ class State:
 
     def demo(self) -> dict:
         """载入示例记忆：系统未启动时自动用当前连接与档位启动（含嵌入服务）。"""
-        with self.lock:
-            if self.memory is None:
-                self.start()
-            return self.ingest(DEMO_TEXT)
+        if self.memory is None:
+            self.start()
+        return self.ingest(DEMO_TEXT)
 
     def records(self, query: str = "", kind: str = "") -> dict:
         """管理视图（design §8.3）：显式 include_invalid=True（MANAGE 池，
@@ -542,16 +675,15 @@ class State:
             attention.append({"kind": "migration_required",
                               "message": "监听配置为旧版本，正在按默认（全部关闭）运行；"
                                          "本次启动已完成迁移，请到监听页确认来源。"})
-        elif schema == "unsupported":
+        elif schema in {"unsupported", "corrupt"}:
             attention.append({"kind": "config_unsupported",
-                              "message": "监听配置为未知新版本：捕获保持关闭，请升级 LMem。"})
+                              "message": "监听配置不可用或版本不受支持：捕获保持关闭，请在配置页检查共享 JSON。"})
         # 8 mock_backend（design §3.10 第 2 条）：配置状态，常驻提醒
         if (cfg["enabled"] and any(cfg["sources"].values())
                 and str(out.get("ingest_backend") or "") == "mock"):
             attention.append({"kind": "mock_backend",
-                              "message": "桌面连接为 Mock（ZCode 内的 MCP 工具另按 "
-                                         "config.json 的 LMEM_LLM）。当前自动监听入库"
-                                         "不会调用真实模型。"})
+                              "message": "当前连接使用离线规则，自动监听入库不会调用模型服务。"
+                                         "桌面和 MCP 使用共享 JSON，配置修改后请重新启动。"})
         # 去重 + 统一排序（§4.1：ingest_error → state_write_error → … → mock_backend）
         seen, uniq = set(), []
         for item in attention:
@@ -564,11 +696,12 @@ class State:
 
     # ------------------------------------------------ 监听控制 API
     def listen_config(self, body: dict) -> dict:
-        cfg = self.listener.set_config(enabled=body.get("enabled"),
-                                       rounds=body.get("rounds"))
-        if cfg["enabled"]:
-            self.listener.start_background()
-        return cfg
+        with self._lifecycle_lock:
+            cfg = self.listener.set_config(enabled=body.get("enabled"),
+                                           rounds=body.get("rounds"))
+            if cfg["enabled"]:
+                self.listener.start_background()
+            return cfg
 
     def listen_source(self, body: dict) -> dict:
         agent = (body.get("agent") or "").strip()
@@ -577,10 +710,11 @@ class State:
         from lmem.listener.config import BUILTIN_SOURCES
         if agent not in BUILTIN_SOURCES:
             raise RuntimeError(f"未知来源: {agent}")
-        cfg = self.listener.set_source(agent, bool(body.get("enabled")))
-        if cfg["enabled"] and any(cfg["sources"].values()):
-            self.listener.start_background()
-        return cfg
+        with self._lifecycle_lock:
+            cfg = self.listener.set_source(agent, bool(body.get("enabled")))
+            if cfg["enabled"] and any(cfg["sources"].values()):
+                self.listener.start_background()
+            return cfg
 
     def listen_install(self, agent: str) -> dict:
         from lmem.listener import hooks_install
@@ -639,6 +773,7 @@ class State:
     # ------------------------------------------------------------ 配置档
     def save_profile(self, original: str | None, data: dict) -> dict:
         with self.lock:
+            self._reload_config()
             name = (data.get("name") or "").strip()
             if not name:
                 raise RuntimeError("连接名称不能为空")
@@ -648,11 +783,22 @@ class State:
                         base_url=(data.get("base_url") or "").strip(),
                         model=(data.get("model") or "").strip(),
                         api_key=(data.get("api_key") or "").strip())
+            if data.get("clear_api_key"):
+                p.api_key = ""
+            if p.protocol not in apiprofiles.PROTOCOLS:
+                raise ValueError("不支持的模型协议")
+            if p.protocol != "mock":
+                from systems.model_catalog import normalize_base_url
+                p.base_url = normalize_base_url(p.protocol, p.base_url)
+                if not p.model:
+                    raise ValueError("请先查询并选择模型，或手动填写模型名")
             if original:
                 for i, old in enumerate(self.profiles):
                     if old.name == original:
                         # 密钥留空 = 沿用旧值（避免每次编辑都要重输）
-                        if not p.api_key:
+                        if (not p.api_key and not data.get("clear_api_key")
+                                and self._same_endpoint(p.protocol, p.base_url,
+                                                        old.protocol, old.base_url)):
                             p.api_key = old.api_key
                         self.profiles[i] = p
                         if self.active_name == original:
@@ -667,6 +813,7 @@ class State:
 
     def activate(self, name: str) -> dict:
         with self.lock:
+            self._reload_config()
             if not any(p.name == name for p in self.profiles):
                 raise RuntimeError(f"连接「{name}」不存在")
             self.active_name = name
@@ -675,6 +822,7 @@ class State:
 
     def delete_profile(self, name: str) -> dict:
         with self.lock:
+            self._reload_config()
             if len(self.profiles) <= 1:
                 raise RuntimeError("至少保留一个连接配置")
             self.profiles = [p for p in self.profiles if p.name != name]
@@ -683,16 +831,96 @@ class State:
             self._persist()
             return {"ok": True}
 
-    def set_embed(self, tier: str) -> dict:
+    def set_embed(self, tier: str, config: dict | None = None) -> dict:
         with self.lock:
-            if tier not in {t for t, _ in apiprofiles.EMBED_TIERS}:
+            self._reload_config()
+            if tier not in {t for t, _ in apiprofiles.EMBED_TIERS} and tier != self.embed_tier:
                 raise RuntimeError(f"未知嵌入档位: {tier}")
+            values = dict(self.embedding)
+            if config is not None:
+                values = {k: str(config.get(k) or "").strip()
+                          for k in ("base_url", "model", "api_key")}
+                if config.get("clear_api_key"):
+                    values["api_key"] = ""
+                if tier == "openai":
+                    from systems.model_catalog import normalize_base_url
+                    values["base_url"] = normalize_base_url("openai", values["base_url"])
+                    if not values["model"]:
+                        raise ValueError("请先查询并选择嵌入模型，或手动填写模型名")
+                if (not values["api_key"] and not config.get("clear_api_key")
+                        and self._same_endpoint("openai", values["base_url"], "openai",
+                                                self.embedding.get("base_url", ""))):
+                    values["api_key"] = self.embedding.get("api_key", "")
+            elif tier == "openai" and not (values.get("base_url") and values.get("model")):
+                raise ValueError("请填写嵌入服务地址并选择模型")
             self.embed_tier = tier
+            self.embedding = values
             self._persist()
             return {"ok": True}
 
     def _persist(self) -> None:
-        apiprofiles.save_state(self.profiles, self.active_name, self.embed_tier)
+        if self._legacy_state:
+            apiprofiles.save_state(self.profiles, self.active_name, self.embed_tier,
+                                  self.embedding)
+            return
+        from dataclasses import asdict
+        from lmem import settings
+        try:
+            settings.patch_document({
+                "profiles": [asdict(p) for p in self.profiles],
+                "active_profile": self.active_name,
+                "embedding": {"tier": self.embed_tier, **self.embedding},
+            }, self._config_path, expected_revision=self.config_result.revision)
+        finally:
+            # A rejected save must never leave unsaved values active in memory.
+            self._reload_config()
+
+    @staticmethod
+    def _same_endpoint(protocol, url, old_protocol, old_url) -> bool:
+        if protocol != old_protocol:
+            return False
+        from systems.model_catalog import normalize_base_url
+        try:
+            return normalize_base_url(protocol, url) == normalize_base_url(protocol, old_url)
+        except ValueError:
+            return url.rstrip("/") == old_url.rstrip("/")
+
+    def _draft_key(self, draft: dict) -> str:
+        """Editing can reuse a saved secret only for that same endpoint."""
+        if draft.get("clear_api_key"):
+            return ""
+        key = (draft.get("api_key") or "").strip()
+        if key:
+            return key
+        with self.lock:
+            if draft.get("purpose") == "embedding":
+                old = self.embedding
+                if self._same_endpoint("openai", draft.get("base_url", ""),
+                                       "openai", old.get("base_url", "")):
+                    return old.get("api_key", "")
+            else:
+                for p in self.profiles:
+                    if (p.name == draft.get("original") and self._same_endpoint(
+                            draft.get("protocol") or "openai", draft.get("base_url", ""),
+                            p.protocol, p.base_url)):
+                        return p.api_key
+        return ""
+
+    def connection_env(self) -> dict:
+        if not self._legacy_state:
+            from lmem.runtime import connection_env
+            with self.lock:
+                self._reload_config()
+                if not self.config_result.valid:
+                    raise ValueError("共享配置无效，请先在配置页修复")
+                return connection_env(self._runtime_config(),
+                                      snapshot=self._store_override is not None)
+        from systems.interactive import EmbedChoice
+        return autoconfig.choices_to_env(
+            self.active_profile().to_llm_choice(),
+            EmbedChoice(tier=self.embed_tier, url=self.embedding.get("base_url"),
+                        model=self.embedding.get("model"), api_key=self.embedding.get("api_key")),
+            store_path=self.store_path)
 
     # ------------------------------------------------------------ 测试
     def check_draft(self, draft: dict) -> dict:
@@ -701,26 +929,17 @@ class State:
         from systems.health import check_llm
         load_env()
         proto = draft.get("protocol") or "openai"
-        key = (draft.get("api_key") or "").strip()
+        key = self._draft_key(draft)
         h = check_llm(proto, (draft.get("base_url") or "").strip() or None,
                       key or None, (draft.get("model") or "").strip() or None)
         return h.as_dict() | {"summary": h.summary()}
 
     def list_models(self, draft: dict) -> dict:
         """查询端点可用模型列表；失败返回 ok=False（前端降级为手输）。"""
-        from systems.config import load_env
-        from systems.health import list_models
-        load_env()
+        from systems.model_catalog import discover_models
         url = (draft.get("base_url") or "").strip()
-        key = (draft.get("api_key") or "").strip()
-        if not url:
-            return {"ok": False, "models": [], "message": "请先填写 Base URL"}
-        models = list_models(url, key or None)
-        if models:
-            return {"ok": True, "models": models,
-                    "message": f"查到 {len(models)} 个模型，点击模型名输入框选择"}
-        return {"ok": False, "models": [],
-                "message": "端点不提供模型查询，请直接输入模型名"}
+        return discover_models(draft.get("protocol") or "openai", url,
+                               self._draft_key(draft) or None)
 
     def api_status(self) -> dict:
         """API 可用性报告（限流/余额/密钥/网络分类 + 嵌入 + 降级链）。
@@ -729,64 +948,38 @@ class State:
         保证探测端点 == 实际调用端点（不再自造不完整副本）。
         """
         with self.lock:
-            import os
-            from systems.config import load_env
             from systems.health import health_report
-            from systems.interactive import resolve_openai_endpoint
-            load_env()
             profile = self.active_profile()
-            c = profile.to_llm_choice()
-            if c.protocol == "anthropic":
-                base = c.base_url or "https://api.anthropic.com"
-                model = c.model or "claude-sonnet-4-20250514"
-                key = c.api_key or next(
-                    (f"ENV:{e}" for e in ("ANTHROPIC_API_KEY",)
-                     if os.environ.get(e)), None)
-            else:
-                base, model, key = resolve_openai_endpoint(c)
-                key = key or next(
-                    (f"ENV:{e}" for e in ("ZAI_CODING_KEY", "DEEPSEEK_API_KEY")
-                     if os.environ.get(e)), None)
-            r = health_report(c.protocol, base, key, model)
+            extra = {} if self._legacy_state else {"fallback": self._runtime_config().fallback}
+            r = health_report(profile.protocol, profile.base_url,
+                              profile.api_key, profile.model, **extra)
             mem = self.memory.stats() if self.memory else {}
             r["degraded_to"] = mem.get("degraded_to", "")
             r["llm_status"] = mem.get("llm_status", "")
+            r["embed_summary"] = (f"{mem.get('embed', self.embed_tier)} · "
+                                  f"{mem.get('embed_status', '启动后按实际检索报告状态')}")
             return r
 
     def test_connection(self) -> dict:
-        import os
         with self.lock:
             profile = self.active_profile()
-            saved = os.environ.get("EMBED_BACKEND")
-            try:
-                from systems.interactive import EmbedChoice
-                from lmem.runtime import create_memory
-                mem = create_memory(llm=profile.to_llm_choice(),
-                                        embed=EmbedChoice(tier="none"),
-                                        store_path=":memory:")
-                comp = mem.backend.complete(
-                    task="generate", model_cfg=mem._model_cfg(),  # noqa: SLF001
-                    system="You are a connectivity test. Reply with exactly: OK",
-                    user="ping")
-                reply = (comp.text or "").strip()[:120] or "(空回复)"
-                return {"ok": True,
-                        "message": f"{profile.name} 连接正常。模型回复：{reply}"}
-            except Exception as e:  # noqa: BLE001
-                return {"ok": False, "message": f"{profile.name} 连接失败：{e}"}
-            finally:
-                if saved is None:
-                    os.environ.pop("EMBED_BACKEND", None)
-                else:
-                    os.environ["EMBED_BACKEND"] = saved
+            from systems.health import check_llm
+            health = check_llm(profile.protocol, profile.base_url,
+                               profile.api_key, profile.model)
+            return {"ok": health.ok,
+                    "message": f"{profile.name}：{health.summary()}"}
 
 
 _ROOT = Path(__file__).resolve().parents[2]
-STATE = State()
+STATE: State | None = None
 _bound_port = [_PORT]   # 实际监听端口（默认端口被占回退时更新）
 
 
 # ---------------------------------------------------------------- HTTP
 def make_handler() -> type:
+    global STATE
+    if STATE is None:
+        STATE = State()
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"   # 有 Content-Length，可安全启用
         MAX_BODY = 10 * 1024 * 1024     # 请求体上限 10MB
@@ -800,8 +993,8 @@ def make_handler() -> type:
             port = _bound_port[0]
             origin = self.headers.get("Origin")
             if origin:
-                if not (origin.startswith(f"http://127.0.0.1:{port}") or
-                        origin.startswith(f"http://localhost:{port}")):
+                if origin not in (f"http://127.0.0.1:{port}",
+                                  f"http://localhost:{port}"):
                     return False
             host = (self.headers.get("Host") or "").lower()
             return host in (f"127.0.0.1:{port}", f"localhost:{port}")
@@ -822,7 +1015,7 @@ def make_handler() -> type:
             n = int(self.headers.get("Content-Length") or 0)
             if not n:
                 return {}
-            if n > self.MAX_BODY:
+            if n < 0 or n > self.MAX_BODY:
                 raise RuntimeError("请求体过大（上限 10MB）")
             raw = self.rfile.read(n)
             try:
@@ -830,7 +1023,20 @@ def make_handler() -> type:
             except UnicodeDecodeError:
                 text = raw.decode("gbk", "replace")   # GBK 控制台下的 curl 兼容
             try:
-                return json.loads(text)
+                def unique_keys(pairs):
+                    result = {}
+                    for key, value in pairs:
+                        if key in result:
+                            raise ValueError("请求 JSON 含重复字段")
+                        result[key] = value
+                    return result
+                def reject_constant(_):
+                    raise ValueError("请求 JSON 数值必须为有限值")
+                result = json.loads(text, object_pairs_hook=unique_keys,
+                                    parse_constant=reject_constant)
+                if not isinstance(result, dict):
+                    raise ValueError("请求 JSON 顶层必须为对象")
+                return result
             except json.JSONDecodeError:
                 raise RuntimeError("请求体不是有效 JSON")
 
@@ -862,6 +1068,11 @@ def make_handler() -> type:
             try:
                 if u.path == "/api/state":
                     self._json(STATE.snapshot())
+                elif u.path == "/api/config":
+                    self._json(STATE.config_snapshot())
+                elif u.path == "/api/config/schema":
+                    from lmem.settings import schema_document
+                    self._json(schema_document())
                 elif u.path == "/api/records":
                     qs = parse_qs(u.query)
                     self._json(STATE.records((qs.get("q") or [""])[0],
@@ -892,6 +1103,10 @@ def make_handler() -> type:
                 body = self._body()
                 if u.path == "/api/start":
                     self._json(STATE.start())
+                elif u.path == "/api/config":
+                    self._json(STATE.save_config(body))
+                elif u.path == "/api/config/validate":
+                    self._json(STATE.validate_config(body))
                 elif u.path == "/api/ask":
                     q = (body.get("question") or "").strip()
                     if not q:
@@ -917,7 +1132,7 @@ def make_handler() -> type:
                 elif u.path == "/api/profiles/delete":
                     self._json(STATE.delete_profile(body.get("name") or ""))
                 elif u.path == "/api/embed":
-                    self._json(STATE.set_embed(body.get("tier") or ""))
+                    self._json(STATE.set_embed(body.get("tier") or "", body.get("config")))
                 elif u.path == "/api/test":
                     self._json(STATE.test_connection())
                 elif u.path == "/api/records/delete":
@@ -954,9 +1169,8 @@ def make_handler() -> type:
                     self._json(STATE.api_status())
                 elif u.path == "/api/agents/connect":
                     agent = body.get("agent") or ""
-                    profile = STATE.active_profile()
                     out = autoconfig.connect(agent, embed=STATE.embed_tier,
-                                              env=profile.to_env())
+                                              env=STATE.connection_env())
                     self._json(out)
                 elif u.path == "/api/agents/disconnect":
                     self._json(autoconfig.disconnect(body.get("agent") or ""))
@@ -964,14 +1178,11 @@ def make_handler() -> type:
                     path = (body.get("path") or "").strip()
                     if not path:
                         raise RuntimeError("请填写配置文件的完整路径")
-                    profile = STATE.active_profile()
                     self._json(autoconfig.connect_custom(
-                        path, embed=STATE.embed_tier, env=profile.to_env()))
+                        path, embed=STATE.embed_tier, env=STATE.connection_env()))
                 elif u.path == "/api/selfcheck":
-                    st = STATE.snapshot()
                     self._json({"text": autoconfig.selfcheck_text(
-                        llm=st.get("llm", "mock"),
-                        embed=st.get("embed_tier", "none"))})
+                        env=STATE.connection_env())})
                 elif u.path == "/api/listen/config":
                     self._json(STATE.listen_config(body))
                 elif u.path == "/api/listen/source":
@@ -993,7 +1204,11 @@ def make_handler() -> type:
             except HTTPError as e:
                 self._error(str(e), e.code)
             except Exception as e:  # noqa: BLE001
-                self._error(e, 400)
+                from lmem.settings import ConfigConflictError
+                if isinstance(e, ConfigConflictError):
+                    self._error("配置已被其他进程修改，请重新读取并合并后保存", 409)
+                else:
+                    self._error(e, 400)
 
     return Handler
 
@@ -1015,7 +1230,16 @@ def _serve() -> ThreadingHTTPServer:
         return srv
 
 
-def main() -> None:
+def main(argv=None) -> None:
+    import argparse
+    parser = argparse.ArgumentParser(description="LMem 桌面版 · CLI 共用 JSON 配置")
+    parser.add_argument("--config", help="共享 JSON 配置文件路径（也可设 LMEM_CONFIG）")
+    parser.add_argument("--store", help="本次运行使用的记忆数据库路径")
+    args = parser.parse_args(argv)
+    global STATE
+    if STATE is not None:
+        STATE.close()
+    STATE = State(store_path=args.store, config_path=args.config)
     server = _serve()
     _bound_port[0] = server.server_address[1]
     url = f"http://127.0.0.1:{_bound_port[0]}/"

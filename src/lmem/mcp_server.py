@@ -1,7 +1,7 @@
 """MCP (Model Context Protocol) stdio 服务 —— 供电脑 AGENT（Claude Desktop / Cursor 等）链接。
 
 启动：
-    lmem mcp --llm mock --embed small
+    lmem --llm mock --embed none mcp
 
 Claude Desktop / Cursor 配置示例（claude_desktop_config.json）：
 {
@@ -9,7 +9,7 @@ Claude Desktop / Cursor 配置示例（claude_desktop_config.json）：
     "lmem-memory": {
       "command": "<仓库>/.venv/Scripts/python.exe",
       "args": ["-m", "lmem.mcp_server"],
-      "env": {"LMEM_LLM": "mock", "LMEM_EMBED": "small"}
+      "env": {"LMEM_CONFIG": "<配置目录>/lmem.json"}
     }
   }
 }
@@ -166,21 +166,19 @@ class LazyMemory:
 
 def main(argv: list[str] | None = None, *, config=None) -> None:
     from lmem.runtime import RuntimeConfig
+    import argparse
+    parser = argparse.ArgumentParser(prog="lmem-mcp")
+    parser.add_argument("--config", help="Shared JSON configuration file")
+    parser.add_argument("--selfcheck", action="store_true")
+    args = parser.parse_args(argv)
     _load_repo_env()
-    config = config or RuntimeConfig.from_env()
-    if "--selfcheck" in (argv if argv is not None else sys.argv[1:]):
+    config = config or RuntimeConfig.load(config_path=args.config)
+    for diagnostic in getattr(config, "diagnostics", ()):
+        print(f"[lmem config] {diagnostic}", file=sys.stderr)
+    if args.selfcheck:
         # 自检：不启动 stdio 循环，仅验证记忆系统可构造、工具可注册
         import json as _json
-        tier = config.embed_tier
-        if tier in ("qwen4b", "qwen8b"):
-            from lmem import embedlaunch
-            ok, msg = embedlaunch.ensure(
-                tier, log=lambda msg: print(msg, file=sys.stderr, flush=True))
-            if not ok:
-                print(f"[lmem-mcp] 嵌入服务自动启动失败：{msg}；自检降级 small",
-                      file=sys.stderr, flush=True)
-                tier = "small"
-        memory = config.create_memory(embed_tier=tier)
+        memory = config.create_memory()
         try:
             st = memory.stats()
             tools = ["add_memory", "search_memory", "touch_memories",
@@ -216,28 +214,8 @@ def main(argv: list[str] | None = None, *, config=None) -> None:
     # 不依赖 agent 启动时的当前目录；可用 LMEM_STORE 覆盖。
     default_store = config.store_path
     embed_tier = config.embed_tier
-    # qwen 档需要本地 GPU 嵌入服务：MCP 被独立拉起时外部服务未必在线。
-    # Bug2 修复：GPU 首次装载 30-180s 绝不能计入 MCP 启动/握手预算（zcode
-    # 超时判失败后进程滞留 stdio 循环成僵尸）——服务已在线才用 qwen 档；
-    # 未在线则**后台线程**拉起（供之后的进程使用），本进程立即降级 small，
-    # 保证 mcp.run 秒级可达。任何人类可读日志只进 stderr（stdout 是 stdio
-    # 传输的 JSON-RPC 载荷，污染即握手失败）。
-    if embed_tier in ("qwen4b", "qwen8b"):
-        from lmem import embedlaunch
-
-        def _embed_log(msg: str) -> None:
-            print(msg, file=sys.stderr, flush=True)
-
-        if embedlaunch.healthy(embed_tier, timeout=0.5):
-            pass   # 已在线：直接用该档（ensure 也只会原样返回）
-        else:
-            threading.Thread(
-                target=lambda tier=embed_tier: embedlaunch.ensure(tier, log=_embed_log),
-                daemon=True, name="lmem-embed-launch").start()
-            _embed_log("[lmem-mcp] 嵌入服务未在线，已转后台拉起（GPU 装载约 "
-                       "30-90 秒，日志 runs/embed_server.log）；本次降级 small，"
-                       "下次启动自动用回 qwen 档")
-            embed_tier = "small"
+    # Shared kernel handles unavailable embedding services with lexical retrieval.
+    # Starting MCP never launches a GPU process or downloads an optional model.
     def _build_memory():
         return config.create_memory(embed_tier=embed_tier)
 
@@ -321,8 +299,7 @@ def _serve_mcp(memory, config, default_store, FastMCP) -> None:
         if "400" in msg or "model" in msg.lower()[:80] and "not" in msg.lower():
             return _wrap("模型或参数错误",
                          "模型名可能不被端点支持：请用户在新建连接时点「查询模型」"
-                         "获取可用列表，或改用端点默认模型（DeepSeek→deepseek-chat，"
-                         "智谱→glm-5.3-flash）。")
+                         "获取可用列表；不支持查询的服务可按其文档输入模型名。")
         # 未配置
         if "未配置" in msg or "not_configured" in msg or "ZHIPU_EMBED_KEY" in msg:
             return _wrap("配置缺失", str(exc)[:200] + "——请用户在 .env 中补上对应配置。")
@@ -342,9 +319,20 @@ def _serve_mcp(memory, config, default_store, FastMCP) -> None:
     # 主动监听：MCP 侧上报通道（与 hook 写同一个 spool；消费在桌面版/lmem listen）。
     # 根目录与身份都经唯一 resolver / 归一化：LMEM_AGENT 只是归组标签，不是认证。
     from lmem.listener.paths import resolve_listen_root
-    from lmem.listener.config import normalize_agent
+    from lmem.listener.config import bind_shared_config, normalize_agent
     _listen_root = resolve_listen_root(store_path=config.store_path, env=os.environ,
                                       default_store=default_store)
+    _listener_binding_error = ""
+    if getattr(config, "config_path", None):
+        try:
+            bind_shared_config(_listen_root, config.config_path)
+        except Exception as exc:
+            # Capture must not fall back to an unrelated legacy authorization.
+            # Memory tools remain usable when the listener directory is locked
+            # or unwritable, including while LazyMemory retries the database.
+            _listener_binding_error = type(exc).__name__
+            print(f"[lmem-mcp] 共享监听配置绑定失败（{_listener_binding_error}）；"
+                  "监听上报已关闭，记忆工具仍可用", file=sys.stderr, flush=True)
     _agent_tag = normalize_agent(os.environ.get("LMEM_AGENT") or "custom")
 
     @mcp.tool()
@@ -361,6 +349,9 @@ def _serve_mcp(memory, config, default_store, FastMCP) -> None:
         """
         from lmem.listener import fileops, spool
         from lmem.listener.config import ListenConfig
+        if _listener_binding_error:
+            return (f"监听配置暂不可用（{_listener_binding_error}），本次未记录。"
+                    "请检查共享配置路径与监听目录权限后重启 MCP；其他记忆工具仍可使用。")
         role_n = role.strip().lower()
         if role_n not in ("user", "assistant"):
             return "[API_ERROR:参数] role 必须是 user 或 assistant。"
@@ -595,7 +586,7 @@ def _serve_mcp(memory, config, default_store, FastMCP) -> None:
         except Exception as exc:  # noqa: BLE001
             return _api_error_text(exc, "健康检查")
         lines = [f"LLM：{r['llm_summary']}",
-                 f"备用供应商（DeepSeek）：{'✅ 可用' if r['fallback']['available'] else '⚪ 未配置'}"]
+                 f"备用模型：{'已配置' if r['fallback']['available'] else '未配置'}；离线规则始终可用"]
         if r.get("embed_summary"):
             lines.append(f"嵌入：{r['embed_summary']}")
         st = memory.stats()
@@ -606,7 +597,7 @@ def _serve_mcp(memory, config, default_store, FastMCP) -> None:
                "auth_error": "密钥无效：请检查 .env 中的 Key。",
                "network_error": "网络不通：检查代理/防火墙；写入将自动降级。",
                "model_error": "模型名错误：检查 --llm-model / .env 配置。",
-               "not_configured": "未配置密钥：当前为演示模式。"}.get(
+               "not_configured": "连接配置不完整：可先用离线规则保存和检索记忆。"}.get(
                    r["llm"]["status"], "")
         if tip:
             lines.append(f"处置建议：{tip}")

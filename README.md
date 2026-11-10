@@ -9,6 +9,8 @@
 
 ## 版本总览
 
+2026-11-10 · **0.2.0**：CLI、桌面和 MCP 共用版本化 JSON，覆盖连接、嵌入、备用模型、超时与冷却、记忆和监听策略。桌面提供完整 JSON 编辑、校验与导入导出；使用通用服务模板和按钮查询模型。见 [统一 JSON 配置](docs/统一JSON配置.md)、[可用性与降级](docs/可用性与降级.md) 和 [发布说明](docs/发布说明.md)。
+
 2026-11-03 工程收尾：MCP、CLI、GUI 和公开 Python API 共享记忆内核，补齐来源上下文、安装入口与资源释放。详见 [最新技术栈与交付报告](reports/closure-engineering-report-2026-11-03.md)；[11 月 2 日输入改造报告](reports/input-kernel-tech-stack-2026-11-02.md)保留为历史记录。下表分数为历史版本结果；新版尚未取得新的全量 Oracle 官方裁判得分。
 
 | 版本 | 一句话 | 写入 | 检索 | 读取 | 状态 |
@@ -29,13 +31,26 @@
 ## 🧭 小白快速上手（推荐新手，三步接入 + 可选监听）
 
 1. **双击 `LMem桌面版.bat`** —— 首次运行自动安装依赖，打开原生桌面应用（也可以用 `启动记忆系统.bat` 走浏览器版）；
-2. **导入记忆**：启动系统后到「记忆库」页点「载入示例记忆」（也可以粘贴你自己的对话）；无 API 也能完整体验（默认离线演示连接）；
+2. **导入记忆**：启动系统后到「记忆库」页点「载入示例记忆」（也可以粘贴你自己的对话）；首次默认为离线规则 + BM25（`mock` + `none`），无需密钥、GPU 或嵌入模型；
 3. **连接 AGENT**：到「接入」页一键接入 **Claude Code / Claude Desktop / Cursor / Codex CLI / OpenCode / Trae / ZCode**（或任意自定义 mcp.json 路径）——自动检测配置文件、合并写入、写前备份，重启 AGENT 后即可直接说“帮我记住……”“我之前说过什么？”；
 4. **主动监听（可选，两层开关默认全关）**：到「监听」页先**允许来源**、再开**总开关**（有隐私确认），并可给 ZCode / Claude Code **安装监听 hook**（安装不代替你开关）；hook 来源对话全自动被动记录、按设定轮数（默认 5 轮）存入长期记忆，其余 AGENT 走 MCP `listen_turn` 工具或 REST `POST /api/listen/turn` **主动上报**（一律归入 custom 来源，不采纳上报方自填的 Agent 名）。
 
-自定义 API：桌面版「连接」页可新建任意 OpenAI 兼容 / Anthropic 协议的连接（Base URL、模型名、密钥，密钥支持 `ENV:变量名` 引用不落明文），并带连接测试。命令行等价操作是 `run.bat connect cursor` / `run.bat connect codex` / `run.bat connect all`，`run.bat connect status` 查看状态。
+自定义 API：桌面版「连接」页选择通用 OpenAI 兼容、Anthropic、Ollama 等模板，填写 Base URL 和可选密钥后点 **查询模型**，无需预先知道模型名。嵌入单独选择通用 API 模板，点 **查询嵌入模型** 后选择支持嵌入的模型。密钥支持 `ENV:变量名`；列表不受本机模型或供应商密钥影响，不支持列表查询的服务可手动输入模型名。保存后重启系统生效。
+
+模型或嵌入服务不可用时，系统保留来源文本、规则记忆与 BM25 检索；生成失败会明确返回检索证据。配置步骤、备用服务和限制见 [可用性与降级](docs/可用性与降级.md)。接入状态可用 `run.bat connect status` 查看。
 
 ## 快速开始
+
+配置一次，多入口共用：
+
+```text
+lmem --config ./my-config/lmem.json config init
+lmem-desktop --config ./my-config/lmem.json
+lmem --config ./my-config/lmem.json chat
+lmem-mcp --config ./my-config/lmem.json
+```
+
+不指定路径时统一读取数据目录中的 `lmem.json`；源码模式默认为 `runs/lmem.json`。已有 JSON 优先于旧模型环境变量，显式 CLI 参数仅覆盖本次运行。完整示例见 [configs/lmem.example.json](configs/lmem.example.json)。
 
 > **环境说明**：评测流水线只依赖轻量 Python 包，**无需 conda**（官方 LongMemEval 的
 > conda 环境仅在复现其 RAG/长上下文基线时需要，本仓库只用其数据集与判分协议）。
@@ -81,15 +96,14 @@ run.bat --llm mock --embed none demo
 run.bat [全局参数] <命令>            # Windows（Linux/macOS: ./run.sh）
 
 全局参数：
-  --llm {mock,openai,anthropic}  LLM 协议（默认自动探测：有 Key=openai，无=mock）
-  --llm-model M / --llm-url URL  覆盖模型与端点
-  --api-key KEY 或 ENV:NAME      密钥
-  --embed {qwen4b,qwen8b,small,auto,none,zhipu,onnx,onnx_sub}
-       qwen4b  CLI 默认：GPU Qwen3-Embedding-4B（需显式安装并启动嵌入服务）
-       small   bge-small-en-v1.5（66MB 量化 ONNX，CPU 子进程；认为 4B 开销过大时的显式降级档）
-       auto    探测：GPU 服务在线用 qwen4b，离线自动降级 small
-       none    纯词法 BM25（零模型）
-       zhipu   智谱 embedding-3 API（需 ZHIPU_EMBED_KEY）
+  --llm {mock,openai,anthropic}  LLM 协议（未配置时默认 mock）
+  --llm-model M / --llm-url URL  指定查询得到的模型名与服务地址
+  --api-key KEY 或 ENV:NAME      密钥；无鉴权服务可留空
+  --embed {none,openai,...}      默认 none：纯词法 BM25，无需模型
+  --embed-url URL               通用嵌入服务地址
+  --embed-model M               嵌入模型名
+  --embed-api-key KEY 或 ENV:NAME 嵌入密钥
+       qwen4b/qwen8b/small/zhipu/onnx/onnx_sub/auto 保留显式旧配置兼容
 
 命令：demo / chat / ingest / serve / api / mcp / connect / listen / eval / judge / probe
 ```
@@ -97,9 +111,9 @@ run.bat [全局参数] <命令>            # Windows（Linux/macOS: ./run.sh）
 | 场景 | 命令 |
 |---|---|
 | 无 API、无嵌入模型演示 | `run.bat --llm mock --embed none demo` |
-| OpenAI 兼容协议对话 | `run.bat --llm openai chat` |
-| Anthropic 协议对话 | `run.bat --llm anthropic --llm-model claude-sonnet-4-20250514 chat` |
-| **Web GUI**（+REST AGENT 端点） | `run.bat --llm openai --embed qwen4b serve --api` |
+| OpenAI 兼容协议对话 | `run.bat --llm openai --llm-url https://api.openai.com/v1 --llm-model YOUR_CHAT_MODEL --api-key ENV:MY_LLM_KEY chat` |
+| Anthropic 协议对话 | `run.bat --llm anthropic --llm-url https://api.anthropic.com --llm-model YOUR_CHAT_MODEL --api-key ENV:MY_LLM_KEY chat` |
+| **Web GUI**（+REST AGENT 端点） | `run.bat --llm mock --embed none serve --api` |
 | 保留对话上下文的导入 | `run.bat --llm mock --embed none ingest --file dialogue.txt --conversation-id family` |
 | GPU 嵌入服务 | `scripts\start_embed_server.bat`（Qwen3-Embedding-4B，端口 8322） |
 | LongMemEval 评测 | `run.bat eval -- --system v7 --backend zhipu` |
@@ -118,8 +132,9 @@ run.bat [全局参数] <命令>            # Windows（Linux/macOS: ./run.sh）
 | **MCP** | `run.bat mcp` 启动 stdio 服务；Claude Desktop / Cursor 配置见 GUI「Agent 接入」页 |
 | **OpenAI 兼容** | AGENT 侧把 `POST /chat` 作为工具调用，或在系统提示注入检索结果 |
 
-全局参数须放在子命令前。CLI 默认 `qwen4b`、直接 MCP 启动默认 `small`、桌面使用已保存配置；
-共享内核不强制覆盖这些启动偏好。基础安装可明确选择 `none`。
+全局参数须放在子命令前。CLI、直接 MCP 和首次桌面启动在未显式配置时统一使用 `mock` + `none`；
+桌面继续读取用户已保存的配置。不会因本机存在供应商密钥而自动选择模型，也不会默认探测或拉起 GPU 服务。
+`YOUR_CHAT_MODEL` 需替换为查询结果中的模型 ID；密钥变量需在启动进程前设置。
 
 状态目录：`LMEM_DATA_DIR` 可统一指定可写数据根；源码运行默认仓库 `runs/`，
 wheel 安装默认用户应用数据目录。`LMEM_STORE` 单独覆盖数据库，`LMEM_LISTEN_DIR`
@@ -169,6 +184,7 @@ runs/                        # 各版本 JSONL / records / 判分结果
 | [docs/架构设计文档.md](docs/架构设计文档.md) | **架构图、记忆数据模型、写入/更新/检索/遗忘流程、选型理由与已知局限**（交付物 #2） |
 | [docs/接口文档.md](docs/接口文档.md) | 当前接口、共享内核、来源数据、REST/MCP 与评测协议 |
 | [docs/使用说明书.md](docs/使用说明书.md) | **详尽使用说明书**：安装/三种入口/桌面版与Web GUI/Agent接入/记忆管理/模型切换/评测复现/FAQ |
+| [docs/可用性与降级.md](docs/可用性与降级.md) | 通用模型模板、按钮查询、独立嵌入配置、备用服务和故障行为矩阵 |
 | [ITERATIONS.md](ITERATIONS.md) | **每次迭代的技术栈选择理由、被否方案、得分与失败模式** |
 | [research/](research/) | 立项调研（基准/开源仓库/论文/幻觉抑制/harness 设计） |
 | [reports/](reports/) | 评估报告（配置、Overall、分题型、成本、失败模式） |

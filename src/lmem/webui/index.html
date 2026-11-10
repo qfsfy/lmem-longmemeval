@@ -29,6 +29,7 @@
         <a href="#/link">连接<small>Connection</small></a>
         <a href="#/agents">接入<small>Agents</small><span class="count" id="nav-agents-count" hidden>0</span></a>
         <a href="#/listen">监听<small>Listen</small></a>
+        <a href="#/config">配置<small>JSON</small></a>
       </nav>
       <div class="util">
         <span class="ef-field" id="cmdbar-status">未启动</span>
@@ -150,7 +151,8 @@
           <h2><span class="ef-pair"><span class="ef-eyebrow">Profiles</span><span>连接配置</span></span>
             <span class="ef-field" id="active-profile">当前连接 │ —</span></h2>
           <p class="ef-actions">
-            <button class="ef-btn go" id="btn-new-profile" type="button">新建连接</button>
+            <button class="ef-btn go" id="btn-new-profile" data-act="new-profile" type="button">新建连接</button>
+            <button class="ef-btn" id="btn-start-link" data-act="start" type="button">启动系统</button>
             <button class="ef-btn" id="btn-test" data-act="test" type="button">测试连接（当前激活）</button>
             <button class="ef-btn" id="btn-api-status" data-act="api-status" type="button">API 状态</button>
           </p>
@@ -162,14 +164,7 @@
         <section class="ef-panel" id="panel-editor" hidden>
           <h2><span class="ef-pair"><span class="ef-eyebrow">Edit</span><span id="editor-title">新建连接</span></span></h2>
           <div class="chips" id="presets">
-            <span class="ef-field">预设</span>
-            <button class="ef-chip" type="button">离线演示（Mock）</button>
-            <button class="ef-chip" type="button">自动（读 .env / 环境变量）</button>
-            <button class="ef-chip" type="button">智谱编程套餐</button>
-            <button class="ef-chip" type="button">DeepSeek</button>
-            <button class="ef-chip" type="button">OpenAI</button>
-            <button class="ef-chip" type="button">Anthropic</button>
-            <button class="ef-chip" type="button">本地服务（vLLM / llama-server / Ollama）</button>
+            <span class="ef-field">连接模板</span>
           </div>
           <form class="ef-form" id="form-profile">
             <label class="field"><span>名称</span><input id="pf-name" autocomplete="off" /></label>
@@ -177,17 +172,21 @@
               <select id="pf-protocol">
                 <option value="openai">OpenAI 兼容（智谱 / DeepSeek / vLLM / Ollama …）</option>
                 <option value="anthropic">Anthropic Messages</option>
-                <option value="mock">Mock（离线演示，无需 API）</option>
+                <option value="mock">离线规则（无需 API）</option>
               </select>
             </label>
-            <label class="field"><span>Base URL</span><input id="pf-url" placeholder="https://api.deepseek.com/v1" autocomplete="off" /></label>
-            <label class="field"><span>模型名</span><input id="pf-model" placeholder="留空按协议默认" list="dl-models" autocomplete="off" />
+            <label class="field"><span>Base URL</span><input id="pf-url" placeholder="https://服务地址/v1" autocomplete="off" /></label>
+            <label class="field"><span>模型名</span><input id="pf-model" placeholder="先查询选择，也可手动填写" list="dl-models" autocomplete="off" />
               <datalist id="dl-models"></datalist>
-              <small id="pf-models-msg">填写 Base URL 后自动查询可用模型；不支持查询的端点直接输入即可</small></label>
+              <small id="pf-models-msg" role="status" aria-live="polite">无需知道模型名；填写地址和密钥后点击「查询模型」。</small></label>
+            <label class="field" id="pf-model-choice-field" hidden><span>查询结果</span>
+              <select id="pf-model-choice" aria-label="选择大模型"></select></label>
             <label class="field"><span>密钥</span><input id="pf-key" type="password" placeholder="明文或 ENV:变量名（推荐）" autocomplete="off" />
-              <small>支持 ENV:VARNAME 引用环境变量，避免明文落盘；留空沿用 .env 回退。</small></label>
+              <small>本地无鉴权服务可留空。编辑同一服务时留空保留已存密钥；更换地址需重新填写。</small></label>
+            <label class="field"><span><input id="pf-clear-key" type="checkbox" /> 清除已保存密钥</span></label>
             <p class="ef-actions">
               <button class="ef-btn go" type="submit">保存</button>
+              <button class="ef-btn" type="button" id="btn-list-models" data-act="list-models">查询模型</button>
               <button class="ef-btn" type="button" id="btn-check-draft" data-act="check-draft">测试连接</button>
               <button class="ef-btn" type="button" id="btn-cancel-edit" data-act="cancel-edit">取消</button>
             </p>
@@ -196,20 +195,57 @@
         </section>
 
         <section class="ef-panel">
-          <h2><span class="ef-pair"><span class="ef-eyebrow">Embedding</span><span>嵌入档位</span></span></h2>
+          <h2><span class="ef-pair"><span class="ef-eyebrow">Embedding</span><span>检索与嵌入模型</span></span></h2>
+          <div class="chips" id="embed-presets"><span class="ef-field">嵌入模板</span></div>
           <form class="ef-form" id="form-embed">
-            <label class="field"><span>档位</span>
+            <label class="field"><span>检索方式</span>
               <select id="embed-tier">
-                <option value="qwen4b">GPU Qwen3-Embedding-4B（默认 · 需嵌入服务）</option>
-                <option value="qwen8b">GPU Qwen3-Embedding-8B（最佳分数 · 显存更大）</option>
-                <option value="small">bge-small CPU（无 GPU 降级档）</option>
-                <option value="zhipu">智谱 embedding-3 API</option>
-                <option value="auto">自动探测</option>
-                <option value="none">纯词法 BM25（零模型）</option>
+                <option value="none">词法检索 BM25（默认，无需模型）</option>
+                <option value="openai">通用嵌入 API（OpenAI 兼容）</option>
               </select>
-              <small>切换连接或档位后需「启动系统」重新生效（记忆不丢）。Qwen3 档位在启动时会自动拉起本地 GPU 嵌入服务（首次装载约 30-90 秒）。</small>
+              <small>保存后点「启动系统」生效。嵌入服务不可用时自动使用 BM25；不会下载或启动本地模型。</small>
             </label>
+            <div id="embed-api-fields" hidden>
+              <label class="field"><span>嵌入 Base URL</span><input id="em-url" placeholder="https://服务地址/v1" autocomplete="off" /></label>
+              <label class="field"><span>嵌入密钥</span><input id="em-key" type="password" placeholder="可留空，或 ENV:变量名" autocomplete="off" />
+                <small>同一服务留空保留已存密钥；更换地址需重新填写。</small></label>
+              <label class="field"><span><input id="em-clear-key" type="checkbox" /> 清除已保存嵌入密钥</span></label>
+              <label class="field"><span>嵌入模型名</span><input id="em-model" placeholder="查询后选择嵌入模型，或手动填写" list="em-models" autocomplete="off" />
+                <datalist id="em-models"></datalist></label>
+              <button class="ef-btn" type="button" id="btn-list-embed-models" data-act="list-embed-models">查询嵌入模型</button>
+              <p id="em-models-msg" role="status" aria-live="polite">查询无需模型名。服务可能同时返回聊天模型，请选择支持嵌入的模型。</p>
+              <label class="field" id="em-model-choice-field" hidden><span>查询结果</span>
+                <select id="em-model-choice" aria-label="选择嵌入模型"></select></label>
+            </div>
+            <p id="embed-legacy-notice" class="ef-notice" hidden></p>
+            <p class="ef-actions"><button class="ef-btn go" type="submit">保存检索配置</button></p>
           </form>
+        </section>
+      </section>
+
+      <section id="page-config" class="page" hidden>
+        <section class="ef-panel">
+          <h2><span class="ef-pair"><span class="ef-eyebrow">Shared JSON</span><span>统一配置文件</span></span></h2>
+          <p class="intro">CLI、桌面和 MCP 共用此文件。可编辑连接、嵌入、备用模型、超时与冷却、记忆策略、存储路径及监听策略。模型、记忆与存储配置保存后需重新启动系统；监听开关立即生效。</p>
+          <p class="ef-field config-path" id="config-path">正在读取配置路径…</p>
+          <p class="ef-field" id="config-meta"></p>
+          <p>已保存的明文密钥以占位符显示，原样保存会保留密钥；填写空字符串会清除。推荐使用 <code>ENV:变量名</code>，这样导出的配置可直接复用。</p>
+          <div class="ef-actions">
+            <button class="ef-btn" type="button" id="btn-config-reload">重新读取</button>
+            <label class="ef-btn" for="config-import">导入 JSON</label>
+            <input type="file" id="config-import" accept=".json,application/json" hidden />
+            <button class="ef-btn" type="button" id="btn-config-export">导出脱敏 JSON</button>
+            <button class="ef-btn" type="button" id="btn-config-schema">下载 JSON Schema</button>
+          </div>
+          <label class="field" for="config-document"><span>完整 JSON 文档</span></label>
+          <textarea id="config-document" class="config-editor" rows="25" spellcheck="false" aria-describedby="config-notice" autocomplete="off"></textarea>
+          <label class="field" id="config-repair-field" hidden><span><input type="checkbox" id="config-repair" /> 用当前文档替换损坏的配置（原文件将备份）</span></label>
+          <div class="ef-actions">
+            <button class="ef-btn" type="button" id="btn-config-validate">校验文档</button>
+            <button class="ef-btn go" type="button" id="btn-config-save">保存配置</button>
+            <button class="ef-btn" type="button" data-act="start">启动 / 重新启动系统</button>
+          </div>
+          <p class="ef-notice" id="config-notice" role="status" aria-live="polite" hidden></p>
         </section>
       </section>
 

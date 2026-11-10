@@ -1,0 +1,422 @@
+{
+  "$defs": {
+    "DecayDocument": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "temperature_days": {
+          "default": 180.0,
+          "exclusiveMinimum": 0,
+          "title": "Temperature Days",
+          "type": "number"
+        },
+        "retention_floor": {
+          "default": 0.05,
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Retention Floor",
+          "type": "number"
+        },
+        "utility_alpha": {
+          "default": 0.2,
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Utility Alpha",
+          "type": "number"
+        }
+      },
+      "title": "DecayDocument",
+      "type": "object"
+    },
+    "EmbeddingDocument": {
+      "additionalProperties": false,
+      "properties": {
+        "base_url": {
+          "default": "",
+          "title": "Base Url",
+          "type": "string"
+        },
+        "model": {
+          "default": "",
+          "title": "Model",
+          "type": "string"
+        },
+        "api_key": {
+          "default": "",
+          "title": "Api Key",
+          "type": "string"
+        },
+        "tier": {
+          "default": "none",
+          "enum": [
+            "none",
+            "openai",
+            "small",
+            "qwen4b",
+            "qwen8b",
+            "zhipu",
+            "onnx",
+            "onnx_sub",
+            "auto",
+            "fastembed"
+          ],
+          "title": "Tier",
+          "type": "string"
+        }
+      },
+      "title": "EmbeddingDocument",
+      "type": "object"
+    },
+    "FallbackDocument": {
+      "additionalProperties": false,
+      "properties": {
+        "base_url": {
+          "default": "",
+          "title": "Base Url",
+          "type": "string"
+        },
+        "model": {
+          "default": "",
+          "title": "Model",
+          "type": "string"
+        },
+        "api_key": {
+          "default": "",
+          "title": "Api Key",
+          "type": "string"
+        },
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "protocol": {
+          "default": "openai",
+          "enum": [
+            "openai",
+            "anthropic"
+          ],
+          "title": "Protocol",
+          "type": "string"
+        }
+      },
+      "title": "FallbackDocument",
+      "type": "object"
+    },
+    "ListenerDocument": {
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "const": 2,
+          "default": 2,
+          "title": "Version",
+          "type": "integer"
+        },
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "require_consumer_alive": {
+          "default": true,
+          "title": "Require Consumer Alive",
+          "type": "boolean"
+        },
+        "sources": {
+          "additionalProperties": {
+            "type": "boolean"
+          },
+          "propertyNames": {
+            "enum": [
+              "zcode",
+              "claude-code",
+              "claude-desktop",
+              "cursor",
+              "codex",
+              "opencode",
+              "trae",
+              "custom"
+            ]
+          },
+          "title": "Sources",
+          "type": "object"
+        },
+        "rounds_per_store": {
+          "default": 5,
+          "maximum": 50,
+          "minimum": 1,
+          "title": "Rounds Per Store",
+          "type": "integer"
+        },
+        "session_idle_minutes": {
+          "default": 120,
+          "maximum": 1440,
+          "minimum": 10,
+          "title": "Session Idle Minutes",
+          "type": "integer"
+        },
+        "poll_interval_s": {
+          "default": 3.0,
+          "maximum": 60,
+          "minimum": 1,
+          "title": "Poll Interval S",
+          "type": "number"
+        },
+        "backfill_interval_s": {
+          "default": 30.0,
+          "maximum": 600,
+          "minimum": 5,
+          "title": "Backfill Interval S",
+          "type": "number"
+        },
+        "max_turn_chars": {
+          "default": 4000,
+          "maximum": 200000,
+          "minimum": 200,
+          "title": "Max Turn Chars",
+          "type": "integer"
+        },
+        "max_session_bytes": {
+          "default": 5242880,
+          "minimum": 65536,
+          "title": "Max Session Bytes",
+          "type": "integer"
+        },
+        "max_inbox_bytes": {
+          "default": 209715200,
+          "minimum": 262144,
+          "title": "Max Inbox Bytes",
+          "type": "integer"
+        }
+      },
+      "title": "ListenerDocument",
+      "type": "object"
+    },
+    "MemoryDocument": {
+      "additionalProperties": false,
+      "properties": {
+        "verify": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Verify"
+        },
+        "evidence_tokens": {
+          "default": 6000,
+          "maximum": 1000000,
+          "minimum": 64,
+          "title": "Evidence Tokens",
+          "type": "integer"
+        },
+        "capacity": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": 400,
+          "title": "Capacity"
+        },
+        "supersede_on_conflict": {
+          "default": true,
+          "title": "Supersede On Conflict",
+          "type": "boolean"
+        },
+        "touch_on_answer": {
+          "default": true,
+          "title": "Touch On Answer",
+          "type": "boolean"
+        },
+        "decay": {
+          "$ref": "#/$defs/DecayDocument"
+        }
+      },
+      "title": "MemoryDocument",
+      "type": "object"
+    },
+    "ProfileDocument": {
+      "additionalProperties": false,
+      "properties": {
+        "base_url": {
+          "default": "",
+          "title": "Base Url",
+          "type": "string"
+        },
+        "model": {
+          "default": "",
+          "title": "Model",
+          "type": "string"
+        },
+        "api_key": {
+          "default": "",
+          "title": "Api Key",
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "protocol": {
+          "default": "openai",
+          "enum": [
+            "mock",
+            "openai",
+            "anthropic"
+          ],
+          "title": "Protocol",
+          "type": "string"
+        },
+        "note": {
+          "default": "",
+          "title": "Note",
+          "type": "string"
+        },
+        "preset": {
+          "default": false,
+          "title": "Preset",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "ProfileDocument",
+      "type": "object"
+    },
+    "ResilienceDocument": {
+      "additionalProperties": false,
+      "properties": {
+        "llm_timeout_s": {
+          "default": 15.0,
+          "exclusiveMinimum": 0,
+          "maximum": 600,
+          "title": "Llm Timeout S",
+          "type": "number"
+        },
+        "llm_cooldown_s": {
+          "default": 300.0,
+          "maximum": 86400,
+          "minimum": 0,
+          "title": "Llm Cooldown S",
+          "type": "number"
+        },
+        "embedding_timeout_s": {
+          "default": 15.0,
+          "exclusiveMinimum": 0,
+          "maximum": 600,
+          "title": "Embedding Timeout S",
+          "type": "number"
+        },
+        "embedding_cooldown_s": {
+          "default": 30.0,
+          "maximum": 86400,
+          "minimum": 0,
+          "title": "Embedding Cooldown S",
+          "type": "number"
+        },
+        "index_wait_s": {
+          "default": 2.0,
+          "maximum": 600,
+          "minimum": 0,
+          "title": "Index Wait S",
+          "type": "number"
+        },
+        "index_retry_min_s": {
+          "default": 5.0,
+          "exclusiveMinimum": 0,
+          "maximum": 86400,
+          "title": "Index Retry Min S",
+          "type": "number"
+        },
+        "index_retry_max_s": {
+          "default": 60.0,
+          "exclusiveMinimum": 0,
+          "maximum": 86400,
+          "title": "Index Retry Max S",
+          "type": "number"
+        }
+      },
+      "title": "ResilienceDocument",
+      "type": "object"
+    },
+    "StorageDocument": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "default": "interactive.sqlite3",
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        }
+      },
+      "title": "StorageDocument",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1,
+      "default": 1,
+      "title": "Version",
+      "type": "integer"
+    },
+    "profiles": {
+      "items": {
+        "$ref": "#/$defs/ProfileDocument"
+      },
+      "title": "Profiles",
+      "type": "array"
+    },
+    "active_profile": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": "离线规则",
+      "title": "Active Profile"
+    },
+    "embedding": {
+      "$ref": "#/$defs/EmbeddingDocument"
+    },
+    "fallback": {
+      "$ref": "#/$defs/FallbackDocument"
+    },
+    "resilience": {
+      "$ref": "#/$defs/ResilienceDocument"
+    },
+    "storage": {
+      "$ref": "#/$defs/StorageDocument"
+    },
+    "memory": {
+      "$ref": "#/$defs/MemoryDocument"
+    },
+    "listener": {
+      "$ref": "#/$defs/ListenerDocument"
+    }
+  },
+  "title": "LMem shared configuration",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Shared desktop/CLI settings. Missing fields receive offline defaults. api_key supports ENV:VARIABLE references. Relative storage.path is resolved against this document's directory. Profile references, URL normalization and retry ordering are additionally checked by lmem config validate."
+}

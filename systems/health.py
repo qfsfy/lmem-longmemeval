@@ -84,50 +84,56 @@ def check_llm(protocol: str, base_url: str | None, api_key: str | None,
     if protocol == "mock":
         return EndpointHealth(status="ok", detail="mock 离线后端（无需 API）",
                               backend="mock", model="mock")
-    if not api_key:
+    if protocol not in {"openai", "anthropic"}:
+        return EndpointHealth(status="not_configured", detail="不支持的连接协议", backend=protocol)
+    if not base_url or not model:
         return EndpointHealth(status="not_configured",
-                              detail="未配置密钥（.env 或 --api-key）", backend=protocol)
+                              detail="请填写 Base URL 并查询或输入模型名后再测试连接", backend=protocol)
 
     import json as _json
     import urllib.request
     import urllib.error
 
-    if api_key.startswith("ENV:"):
-        import os
-        key = os.environ.get(api_key[4:]) or ""
-        if not key:
-            return EndpointHealth(status="not_configured",
-                                  detail=f"环境变量 {api_key[4:]} 为空", backend=protocol)
+    from systems.model_catalog import normalize_base_url, redact_detail, resolve_api_key, _NoRedirect
+    key, key_error = resolve_api_key(api_key)
+    if key_error:
+        return EndpointHealth(status="not_configured", detail=key_error, backend=protocol)
+    try:
+        base = normalize_base_url(protocol, base_url)
+    except ValueError as exc:
+        return EndpointHealth(status="not_configured", detail=str(exc), backend=protocol)
 
     if protocol == "anthropic":
-        url = (base_url or "https://api.anthropic.com").rstrip("/") + "/v1/messages"
-        payload = _json.dumps({"model": model or "claude-sonnet-4-20250514",
+        url = base + "/v1/messages"
+        payload = _json.dumps({"model": model,
                                "max_tokens": 1,
                                "messages": [{"role": "user", "content": "ping"}]}).encode()
-        headers = {"x-api-key": key, "anthropic-version": "2023-06-01",
+        headers = {"anthropic-version": "2023-06-01",
                    "content-type": "application/json"}
-        mname = model or "claude-sonnet-4-20250514"
+        if key:
+            headers["x-api-key"] = key
     else:
-        url = (base_url or "https://api.deepseek.com/v1").rstrip("/") + "/chat/completions"
-        payload = _json.dumps({"model": model or "deepseek-chat",
+        url = base + "/chat/completions"
+        payload = _json.dumps({"model": model,
                                "messages": [{"role": "user", "content": "ping"}],
                                "max_tokens": 1}).encode()
-        headers = {"Authorization": f"Bearer {key}",
-                   "content-type": "application/json"}
-        mname = model or "deepseek-chat"
+        headers = {"content-type": "application/json"}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+    mname = model
 
     import time
     t0 = time.time()
     try:
         req = urllib.request.Request(url, data=payload, headers=headers)
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout) as r:
             return EndpointHealth(status="ok", http_code=r.status,
                                   latency_ms=int((time.time() - t0) * 1000),
                                   model=mname, backend=protocol)
     except urllib.error.HTTPError as e:
         body = ""
         try:
-            body = e.read().decode("utf-8", "replace")[:400]
+            body = redact_detail(e.read(8192).decode("utf-8", "replace"), key)
         except Exception:  # noqa: BLE001
             pass
         lat = int((time.time() - t0) * 1000)
@@ -144,7 +150,7 @@ def check_llm(protocol: str, base_url: str | None, api_key: str | None,
             return EndpointHealth(status="model_error", **common)
         return EndpointHealth(status="network_error", **common)
     except Exception as e:  # noqa: BLE001 - 超时/DNS/连接拒绝
-        return EndpointHealth(status="network_error", detail=str(e)[:120],
+        return EndpointHealth(status="network_error", detail=redact_detail(str(e), key),
                               model=mname, backend=protocol)
 
 
@@ -162,53 +168,47 @@ def check_embed(url: str = "http://127.0.0.1:8322", timeout: float = 2.0) -> End
 
 
 def fallback_available() -> bool:
-    """是否存在可切换的备用供应商（当前：.env 配置了 DEEPSEEK_API_KEY）。"""
+    """Only an explicitly configured fallback counts as available."""
     import os
-    from systems.config import load_env
-    load_env()
-    return bool(os.environ.get("DEEPSEEK_API_KEY"))
+    from systems.model_catalog import normalize_base_url, resolve_api_key
+    url = os.environ.get("LMEM_FALLBACK_URL", "").strip()
+    model = os.environ.get("LMEM_FALLBACK_MODEL", "").strip()
+    if not url or not model:
+        return False
+    try:
+        normalize_base_url("openai", url)
+    except ValueError:
+        return False
+    _, error = resolve_api_key(os.environ.get("LMEM_FALLBACK_API_KEY"))
+    return not error
 
 
 def health_report(protocol: str, base_url: str | None, api_key: str | None,
-                  model: str | None, embed_url: str | None = None) -> dict:
+                  model: str | None, embed_url: str | None = None, *,
+                  fallback: bool | None = None, configuration_error: str = "",
+                  timeout_s: float = 20.0) -> dict:
     """一次生成 LLM + 嵌入 + 降级链可用性报告（CLI probe / MCP api_status / UI 共用）。"""
-    llm = check_llm(protocol, base_url, api_key, model)
+    llm = (EndpointHealth(status="not_configured", detail=configuration_error,
+                          backend=protocol, model=model or "") if configuration_error else
+           check_llm(protocol, base_url, api_key, model, timeout=timeout_s))
     emb = check_embed(embed_url) if embed_url else None
+    fallback = fallback_available() if fallback is None else fallback
     return {
         "llm": llm.as_dict(),
         "llm_summary": llm.summary(),
         "embed": emb.as_dict() if emb else None,
         "embed_summary": emb.summary() if emb else "",
         "fallback": {
-            "available": fallback_available(),
-            "provider": "deepseek" if fallback_available() else "",
+            "available": fallback,
+            "provider": "configured" if fallback else "",
+            "offline_available": True,
         },
     }
 
 
 def list_models(base_url: str, api_key: str | None,
                 timeout: float = 15.0) -> list[str] | None:
-    """查询 OpenAI 兼容端点的可用模型列表（GET /v1/models）。
-
-    返回模型 id 列表（排序）；端点不提供该服务/认证失败/网络失败返回 None
-    ——调用方应降级为让用户手输模型名。
-    """
-    if not api_key:
-        return None
-    import json as _json
-    import urllib.request
-    key = api_key
-    if api_key.startswith("ENV:"):
-        import os
-        key = os.environ.get(api_key[4:]) or ""
-        if not key:
-            return None
-    url = base_url.rstrip("/") .removesuffix("/v1") + "/v1/models"
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = _json.loads(r.read().decode("utf-8", "replace"))
-        ids = [m.get("id", "") for m in data.get("data", []) if m.get("id")]
-        return sorted(set(ids)) or None
-    except Exception:  # noqa: BLE001 - 任何失败都降级为手输
-        return None
+    """Compatibility wrapper; new callers should use structured discovery."""
+    from systems.model_catalog import discover_models
+    result = discover_models("openai", base_url, api_key, timeout)
+    return result["models"] if result["ok"] else None

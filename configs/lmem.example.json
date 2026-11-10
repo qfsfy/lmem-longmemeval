@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "profiles": [
+    {
+      "base_url": "",
+      "model": "",
+      "api_key": "",
+      "name": "离线规则",
+      "protocol": "mock",
+      "note": "",
+      "preset": false
+    }
+  ],
+  "active_profile": "离线规则",
+  "embedding": {
+    "base_url": "",
+    "model": "",
+    "api_key": "",
+    "tier": "none"
+  },
+  "fallback": {
+    "base_url": "",
+    "model": "",
+    "api_key": "",
+    "enabled": false,
+    "protocol": "openai"
+  },
+  "resilience": {
+    "llm_timeout_s": 15.0,
+    "llm_cooldown_s": 300.0,
+    "embedding_timeout_s": 15.0,
+    "embedding_cooldown_s": 30.0,
+    "index_wait_s": 2.0,
+    "index_retry_min_s": 5.0,
+    "index_retry_max_s": 60.0
+  },
+  "storage": {
+    "path": "interactive.sqlite3"
+  },
+  "memory": {
+    "verify": null,
+    "evidence_tokens": 6000,
+    "capacity": 400,
+    "supersede_on_conflict": true,
+    "touch_on_answer": true,
+    "decay": {
+      "enabled": false,
+      "temperature_days": 180.0,
+      "retention_floor": 0.05,
+      "utility_alpha": 0.2
+    }
+  },
+  "listener": {
+    "version": 2,
+    "enabled": false,
+    "require_consumer_alive": true,
+    "sources": {
+      "zcode": false,
+      "claude-code": false,
+      "claude-desktop": false,
+      "cursor": false,
+      "codex": false,
+      "opencode": false,
+      "trae": false,
+      "custom": false
+    },
+    "rounds_per_store": 5,
+    "session_idle_minutes": 120,
+    "poll_interval_s": 3.0,
+    "backfill_interval_s": 30.0,
+    "max_turn_chars": 4000,
+    "max_session_bytes": 5242880,
+    "max_inbox_bytes": 209715200
+  }
+}

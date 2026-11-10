@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import os
+import logging
+import re
 from pathlib import Path
 
 from lmem.config import ModelConfig
@@ -14,13 +16,25 @@ from lmem.config import ModelConfig
 def load_env(env_path: str | Path = ".env") -> None:
     """把 .env 的键值写入环境变量（已存在的环境变量优先，不覆盖）。"""
     p = Path(env_path)
-    if not p.exists():
+    try:
+        contents = p.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
         return
-    for line in p.read_text(encoding="utf-8").splitlines():
+    except (OSError, UnicodeError) as exc:
+        logging.getLogger(__name__).warning(
+            "忽略不可读取的环境配置 %s（%s）；继续使用现有配置或离线默认值",
+            p, type(exc).__name__)
+        return
+    for number, line in enumerate(contents.splitlines(), 1):
         line = line.strip()
         if line and not line.startswith("#") and "=" in line:
             k, v = line.split("=", 1)
-            os.environ.setdefault(k.strip(), v.strip())
+            k, v = k.strip(), v.strip()
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) or "\0" in v:
+                logging.getLogger(__name__).warning(
+                    "忽略环境配置 %s 第 %s 行：格式无效", p, number)
+                continue
+            os.environ.setdefault(k, v)
 
 
 def deepseek_config() -> ModelConfig:

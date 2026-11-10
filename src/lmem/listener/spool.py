@@ -91,14 +91,17 @@ def append_event_result(root: Path, event: dict,
     hook.log、不在锁内 return；成功 info 日志在锁释放之后 best-effort 写出，
     日志失败不改变 accepted/bytes。
     """
-    from lmem.listener.config import ListenConfig, SCHEMA_OK, SCHEMA_UNSUPPORTED
+    from lmem.listener.config import ListenConfig, SCHEMA_OK, shared_document_lock
     root = Path(root)
     agent = str(event.get("agent") or "")
     result = AppendResult(False, R_IO_ERROR)
     log_meta: dict = {}   # 锁内采集、锁外写日志所需的最小元数据
+    lock_started = time.monotonic()
     try:
         try:
-            with fileops.file_lock(root / "policy.lock", timeout_s=wait_budget_s):
+            with fileops.file_lock(root / "policy.lock", timeout_s=wait_budget_s), \
+                    shared_document_lock(root / "config.json", timeout_s=max(
+                        0.0, wait_budget_s - (time.monotonic() - lock_started))):
                 # 锁内重读盘上配置（关闭与追加的线性化语义）
                 cfg, status = ListenConfig.load_with_status(root / "config.json")
                 if status != SCHEMA_OK:

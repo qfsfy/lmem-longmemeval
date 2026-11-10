@@ -90,24 +90,57 @@ def _appdata() -> Path | None:
 
 
 # ---------------------------------------------------------------- 服务器块
-def _listen_env(agent: str) -> dict[str, str]:
+def _listen_env(agent: str, runtime_env: dict | None = None) -> dict[str, str]:
     """MCP 环境里的监听身份与根目录：LMEM_AGENT（归组标签）+
     解析后的绝对 LMEM_LISTEN_DIR（防 Agent 启动 cwd 不同分库）。"""
     from lmem.listener.paths import resolve_listen_root
-    root = resolve_listen_root(env=os.environ)
+    values = dict(os.environ)
+    values.update(runtime_env or {})
+    store_path = None
+    if values.get("LMEM_CONFIG"):
+        from lmem.runtime import RuntimeConfig
+        store_path = RuntimeConfig.load(config_path=values["LMEM_CONFIG"], env=values).store_path
+    root = resolve_listen_root(store_path=store_path, env=values)
     return {"LMEM_AGENT": agent, "LMEM_LISTEN_DIR": str(root)}
 
 
 def server_block(llm: str | None = None, embed: str | None = None,
-                 agent: str = "custom") -> dict:
+                 agent: str = "custom", *, env: dict | None = None) -> dict:
     """写入 AGENT 配置的 MCP 服务器块——与生产写入路径（_std_block+_listen_env）
     同构的别名，避免第二份手拼实现漂移。"""
-    e = _listen_env(agent)
-    if llm:
-        e["LMEM_LLM"] = llm
-    if embed:
-        e["LMEM_EMBED"] = embed
-    return _std_block(e)
+    return _std_block(_env_block(llm, embed, env, agent=agent))
+
+
+_RUNTIME_ENV_KEYS = (
+    "LMEM_CONFIG",
+    "LMEM_LLM", "LMEM_LLM_URL", "LMEM_LLM_MODEL", "LMEM_API_KEY",
+    "LMEM_EMBED", "LMEM_EMBED_URL", "LMEM_EMBED_MODEL", "LMEM_EMBED_API_KEY",
+    "LMEM_FALLBACK_URL", "LMEM_FALLBACK_MODEL", "LMEM_FALLBACK_API_KEY",
+    "LMEM_STORE",
+)
+
+
+def choices_to_env(llm, embed, store_path=None) -> dict[str, str]:
+    """Export requested settings, including blank fields, without resolving keys.
+
+    Runtime status strings describe the effective backend and cannot be used as
+    configuration: an unavailable vector service may currently report BM25.
+    Explicit blanks prevent an inherited LMEM_* setting from selecting a
+    different service in the receiving process.
+    """
+    result = {
+        "LMEM_LLM": str(llm.protocol),
+        "LMEM_LLM_URL": str(llm.base_url or ""),
+        "LMEM_LLM_MODEL": str(llm.model or ""),
+        "LMEM_API_KEY": str(llm.api_key or ""),
+        "LMEM_EMBED": str(embed.tier),
+        "LMEM_EMBED_URL": str(embed.url or ""),
+        "LMEM_EMBED_MODEL": str(getattr(embed, "model", None) or ""),
+        "LMEM_EMBED_API_KEY": str(getattr(embed, "api_key", None) or ""),
+    }
+    if store_path:
+        result["LMEM_STORE"] = str(store_path)
+    return result
 
 
 def _std_block(env_block: dict) -> dict:
@@ -212,16 +245,15 @@ def _backup(path: Path) -> str | None:
 def _env_block(llm, embed, env, agent: str = "custom") -> dict[str, str]:
     """llm/embed 显式参数优先；其余 LMEM_* 键从 env 字典透传（含 LMEM_LLM）。
     v2：恒写入 LMEM_AGENT 与解析后的 LMEM_LISTEN_DIR（agent 侧不写死回退链）。"""
-    e: dict[str, str] = _listen_env(agent)
+    e: dict[str, str] = _listen_env(agent, env)
     if llm:
         e["LMEM_LLM"] = llm
     if embed:
         e["LMEM_EMBED"] = embed
     if env:
-        for k in ("LMEM_LLM", "LMEM_EMBED", "LMEM_LLM_URL", "LMEM_LLM_MODEL",
-                  "LMEM_API_KEY", "LMEM_STORE"):
-            if env.get(k) and k not in e:
-                e[k] = env[k]
+        for k in _RUNTIME_ENV_KEYS:
+            if k in env and env[k] is not None and k not in e:
+                e[k] = str(env[k])
     return e
 
 
@@ -569,11 +601,17 @@ def mcp_listen_status(agent: str, listen_root) -> dict:
 
 
 # ---------------------------------------------------------------- 自检
-def selfcheck_text(llm: str = "mock", embed: str = "none") -> str:
+def selfcheck_text(llm: str | None = None, embed: str | None = None,
+                   *, env: dict | None = None) -> str:
     """以子进程运行 MCP 服务的自检（构造记忆系统 + 列出工具），返回可读报告。"""
     e = dict(os.environ)
-    e["LMEM_LLM"] = llm
-    e["LMEM_EMBED"] = embed
+    if env is not None:
+        # Keep blanks present so .env loading in the child cannot reintroduce
+        # a previous connection while testing the configuration on screen.
+        e.update({key: "" for key in _RUNTIME_ENV_KEYS})
+        e.update(_env_block(llm, embed, env))
+    e["LMEM_LLM"] = llm or (env or {}).get("LMEM_LLM") or "mock"
+    e["LMEM_EMBED"] = embed or (env or {}).get("LMEM_EMBED") or "none"
     # The parent explicitly decodes UTF-8. Windows redirected stdout otherwise
     # uses the active legacy code page, so Chinese diagnostics can break decoding.
     e["PYTHONIOENCODING"] = "utf-8"

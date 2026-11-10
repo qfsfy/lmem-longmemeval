@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import time
 
 from lmem.memory.schema import MemoryCard
 
@@ -15,7 +16,7 @@ def _l2(mat: np.ndarray) -> np.ndarray:
 class DenseIndex:
     """组内稠密索引；index=None 的调用方（V1/V4）不使用本类（纯词法降级）。"""
 
-    def __init__(self, embedder=None) -> None:
+    def __init__(self, embedder=None, *, cooldown_s: float = 30.0) -> None:
         self._owns_embedder = embedder is None
         self._closed = False
         if embedder is None:
@@ -24,6 +25,9 @@ class DenseIndex:
         self.embedder = embedder
         self.ids: list[str] = []
         self.mat: np.ndarray | None = None
+        self.last_error: str = ""
+        self._retry_at = 0.0
+        self.cooldown_s = cooldown_s
 
     def close(self) -> None:
         if self._closed:
@@ -51,6 +55,8 @@ class DenseIndex:
         """
         self.ids = []
         self.mat = None
+        self.last_error = ""
+        self._retry_at = 0.0
 
     def add(self, cards: list[MemoryCard]) -> None:
         if self._closed:
@@ -59,17 +65,34 @@ class DenseIndex:
             return
         texts = [c.content for c in cards]
         vecs = self.embedder.embed(texts)
-        mat = _l2(np.array(vecs, dtype=np.float32))
-        self.ids.extend(c.id for c in cards)
-        self.mat = mat if self.mat is None else np.vstack([self.mat, mat])
+        mat = np.array(vecs, dtype=np.float32)
+        if mat.ndim != 2 or mat.shape[0] != len(cards) or mat.shape[1] == 0 or not np.isfinite(mat).all():
+            raise ValueError("Invalid embedding batch")
+        mat = _l2(mat)
+        combined = mat if self.mat is None else np.vstack([self.mat, mat])
+        self.ids = self.ids + [c.id for c in cards]
+        self.mat = combined
+        self.last_error = ""
 
     def search(self, question: str, allowed: set[str], k: int) -> list[tuple[str, float]]:
         if self._closed:
             raise RuntimeError("Dense index is closed")
         if self.mat is None or not self.ids:
             return []
-        q = _l2(np.array(list(self.embedder.query_embed([question])), dtype=np.float32))[0]
-        sims = self.mat @ q
+        if time.monotonic() < self._retry_at:
+            return []
+        try:
+            vectors = np.array(list(self.embedder.query_embed([question])), dtype=np.float32)
+            if (vectors.shape != (1, self.mat.shape[1]) or not np.isfinite(vectors).all()):
+                raise ValueError("Invalid query embedding")
+            q = _l2(vectors)[0]
+            sims = self.mat @ q
+            self.last_error = ""
+            self._retry_at = 0.0
+        except Exception as exc:
+            self.last_error = type(exc).__name__
+            self._retry_at = time.monotonic() + self.cooldown_s
+            return []
         order = np.argsort(-sims)
         out: list[tuple[str, float]] = []
         for idx in order:

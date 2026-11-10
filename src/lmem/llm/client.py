@@ -38,6 +38,8 @@ class Completion:
 
 
 class BaseBackend:
+    fast_fail_timeout_s: float = 15.0
+
     def complete(
         self,
         *,
@@ -51,7 +53,7 @@ class BaseBackend:
         max_tokens: Optional[int] = None,
         fast_fail: bool = False,
     ) -> Completion:
-        """fast_fail=True → 重试降为 2 次 + 45s 预算（交互路径用，D17）。
+        """fast_fail=True uses one attempt with the instance request budget.
 
         评测路径保持默认（12 次长退避等限流恢复）。
         """
@@ -78,7 +80,7 @@ class _RateLimiter:
     _last = 0.0
 
     @classmethod
-    def wait_turn(cls) -> None:
+    def wait_turn(cls, deadline: float | None = None) -> None:
         import os
         interval = float(os.environ.get("LLM_MIN_INTERVAL", "1.0"))
         if interval <= 0:
@@ -86,11 +88,16 @@ class _RateLimiter:
         while True:
             with cls._lock:
                 now = time.monotonic()
+                if deadline is not None and now >= deadline:
+                    raise TimeoutError("LLM request budget exhausted while waiting for rate limit")
                 wait = cls._last + interval - now
                 if wait <= 0:
                     cls._last = time.monotonic()
                     return
-            time.sleep(min(wait, 0.5))
+            delay = min(wait, 0.5)
+            if deadline is not None:
+                delay = min(delay, max(0, deadline - time.monotonic()))
+            time.sleep(delay)
 
 
 _rate_limiter = _RateLimiter()
@@ -111,7 +118,7 @@ class OpenAICompatBackend(BaseBackend):
         self._closed = False
 
     def _client(self, model_cfg: ModelConfig):
-        key = (model_cfg.base_url, model_cfg.api_key_env)
+        key = (model_cfg.base_url, model_cfg.api_key() or "")
         with self._client_lock:
             if self._closed:
                 raise RuntimeError("LLM backend is closed")
@@ -147,7 +154,7 @@ class OpenAICompatBackend(BaseBackend):
         仅 2 次快速重试即抛出——交给上层降级链切供应商。
 
         max_attempts / total_budget_s 由调用方按场景收窄（D17 修复）：
-        交互路径（MCP/UI）传 max_attempts=2——快速失败交给降级链
+        交互路径（MCP/UI）传 max_attempts=1——快速失败交给降级链
         （原 12 次退避累计 ~10 分钟，MCP 30s 工具时限必超）；评测路径保留长退避。
         total_budget_s>0 时超预算立即抛出。
         """
@@ -155,7 +162,12 @@ class OpenAICompatBackend(BaseBackend):
         conn_fails = 0
         deadline = (time.monotonic() + total_budget_s) if total_budget_s > 0 else None
         for attempt in range(max_attempts):
-            _rate_limiter.wait_turn()
+            _rate_limiter.wait_turn(deadline=deadline)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise last_exc or TimeoutError("LLM request budget exhausted")
+                kwargs["timeout"] = remaining
             try:
                 return client.chat.completions.create(**kwargs)
             except Exception as e:  # noqa: BLE001 - 按异常类名分流
@@ -163,6 +175,8 @@ class OpenAICompatBackend(BaseBackend):
                 if not any(s in name for s in RETRYABLE_EXC_FRAGMENTS):
                     raise
                 last_exc = e
+                if attempt + 1 >= max_attempts:
+                    raise
                 is_conn = any(x in name for x in ("APIConnection", "Timeout",
                                                   "RemoteProtocol"))
                 if is_conn:
@@ -189,8 +203,10 @@ class OpenAICompatBackend(BaseBackend):
     def complete(self, *, task, model_cfg, system="", user="", schema=None,
                  extra=None, temperature=None, max_tokens=None,
                  fast_fail: bool = False) -> Completion:
+        if not model_cfg.base_url or not model_cfg.name:
+            raise ValueError("请配置服务地址并查询选择模型")
         client = self._client(model_cfg)
-        retry_kw = dict(max_attempts=2, total_budget_s=45.0) if fast_fail else {}
+        retry_kw = dict(max_attempts=1, total_budget_s=self.fast_fail_timeout_s) if fast_fail else {}
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         if schema is not None:
             schema_json = json.dumps(_slim_schema(schema), ensure_ascii=False)
@@ -211,7 +227,7 @@ class OpenAICompatBackend(BaseBackend):
             kwargs["response_format"] = {"type": "json_object"}
 
         t0 = time.time()
-        resp = self._create_with_retry(client, kwargs)
+        resp = self._create_with_retry(client, kwargs, **retry_kw)
         text = resp.choices[0].message.content or ""
         usage = {}
         if getattr(resp, "usage", None):
@@ -223,12 +239,12 @@ class OpenAICompatBackend(BaseBackend):
         data = None
         if schema is not None:
             data = _try_parse(schema, text)
-            if data is None:  # 一次重试：把解析错误反馈给模型
+            if data is None and not fast_fail:  # Interactive calls degrade without another request.
                 retry_user = (
                     f"{user}\n\n你上一次的输出无法按 Schema 解析，请严格重新输出 JSON：\n{text[:2000]}"
                 )
                 kwargs["messages"] = messages + [{"role": "user", "content": retry_user}]
-                resp = self._create_with_retry(client, kwargs)
+                resp = self._create_with_retry(client, kwargs, **retry_kw)
                 text = resp.choices[0].message.content or ""
                 data = _try_parse(schema, text)
         return Completion(
@@ -253,27 +269,30 @@ class AnthropicMessagesBackend(BaseBackend):
     def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None,
                  model: Optional[str] = None) -> None:
         import os
-        self.base_url = (base_url or os.environ.get("ANTHROPIC_BASE_URL",
-                          "https://api.anthropic.com")).rstrip("/")
-        self.api_key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
-        self.model = model or os.environ.get("ANTHROPIC_MODEL",
-                                             "claude-sonnet-4-20250514")
+        self.base_url = (base_url if base_url is not None else os.environ.get(
+            "ANTHROPIC_BASE_URL", "https://api.anthropic.com")).rstrip("/")
+        self.api_key = api_key if api_key is not None else os.environ.get("ANTHROPIC_API_KEY", "")
+        self.model = model if model is not None else os.environ.get("ANTHROPIC_MODEL", "")
 
     def _post(self, payload: dict, max_attempts: int = 8,
               total_budget_s: float = 0.0) -> dict:
-        """POST /v1/messages：HTTP 状态类长退避；fast_fail 时 2 次 + 45s 预算
+        """POST /v1/messages：HTTP 状态类长退避；fast_fail 时 1 次 + 15s 预算
         （design §3.2，与 OpenAICompatBackend 的 fast_fail 语义对齐——交互
         路径总是传 fast_fail=True，不支持该形参会直接 TypeError）。"""
         import httpx
-        url = f"{self.base_url}/v1/messages"
+        base = self.base_url.removesuffix("/messages").removesuffix("/v1")
+        url = f"{base}/v1/messages"
         headers = {"x-api-key": self.api_key, "anthropic-version": "2023-06-01",
                    "content-type": "application/json"}
         last = None
         deadline = (time.monotonic() + total_budget_s) if total_budget_s > 0 else None
         for attempt in range(max_attempts):
-            _rate_limiter.wait_turn()
+            _rate_limiter.wait_turn(deadline=deadline)
+            remaining = deadline - time.monotonic() if deadline is not None else 300.0
+            if remaining <= 0:
+                raise last or TimeoutError("LLM request budget exhausted")
             try:
-                with httpx.Client(timeout=300) as cli:
+                with httpx.Client(timeout=remaining if deadline else 300.0) as cli:
                     r = cli.post(url, json=payload, headers=headers)
                 if r.status_code in (429, 500, 502, 503, 529):
                     last = RuntimeError(f"{r.status_code}: {r.text[:200]}")
@@ -289,6 +308,8 @@ class AnthropicMessagesBackend(BaseBackend):
                 if not any(x in name for x in RETRYABLE_EXC_FRAGMENTS + ("Status", "HTTP")):
                     raise
                 last = e
+            if attempt + 1 >= max_attempts:
+                raise last
             wait = min(60.0, (2 ** attempt) * 2.5)
             if deadline is not None and time.monotonic() + wait > deadline:
                 raise last  # type: ignore[misc]
@@ -300,6 +321,8 @@ class AnthropicMessagesBackend(BaseBackend):
     def complete(self, *, task, model_cfg, system="", user="", schema=None,
                  extra=None, temperature=None, max_tokens=None,
                  fast_fail: bool = False) -> Completion:
+        if not self.base_url or not model_cfg.name:
+            raise ValueError("请配置服务地址并查询选择模型")
         t0 = time.time()
         sys_text = system
         if schema is not None:
@@ -313,7 +336,7 @@ class AnthropicMessagesBackend(BaseBackend):
             "system": sys_text,
             "messages": [{"role": "user", "content": user}],
         }
-        retry_kw = dict(max_attempts=2, total_budget_s=45.0) if fast_fail else {}
+        retry_kw = dict(max_attempts=1, total_budget_s=self.fast_fail_timeout_s) if fast_fail else {}
         data = self._post(payload, **retry_kw)
         blocks = data.get("content", [])
         text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
@@ -323,7 +346,7 @@ class AnthropicMessagesBackend(BaseBackend):
         parsed = None
         if schema is not None and text:
             parsed = _try_parse(schema, text)
-            if parsed is None:  # design §3.2：补一次与 OpenAI 对齐的 schema 纠正重试
+            if parsed is None and not fast_fail:
                 retry_user = (
                     f"{user}\n\n你上一次的输出无法按 Schema 解析，请严格重新输出 JSON：\n{text[:2000]}"
                 )

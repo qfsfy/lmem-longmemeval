@@ -4,12 +4,14 @@
     lmem [全局参数] <命令> [命令参数]
 
 全局参数：
-    --llm {mock,openai,anthropic}   LLM 协议（默认自动：有 Key=openai，否则 mock）
-    --llm-model M                   覆盖模型名（openai 默认 glm-5.3-flash/deepseek-chat）
-    --llm-url URL                   覆盖端点（anthropic 默认 api.anthropic.com）
+    --llm {mock,openai,anthropic}   LLM 协议（默认 mock 离线规则）
+    --llm-model M                   指定服务返回的模型名
+    --llm-url URL                   指定服务 Base URL
     --api-key KEY | ENV:NAME        覆盖密钥（可用 ENV:VARNAME 引用环境变量）
-    --embed {none,small,qwen4b,qwen8b,auto,zhipu,onnx,onnx_sub}  嵌入档位（默认 qwen4b）
-    --embed-url URL                 qwen4b 的 llama-server 地址（默认 127.0.0.1:8322）
+    --embed {none,openai,...}        嵌入方式（默认 none；旧档位保留兼容）
+    --embed-url URL                 通用嵌入服务地址
+    --embed-model M                 嵌入模型名
+    --embed-api-key KEY | ENV:NAME   嵌入密钥（无鉴权服务可留空）
     --store PATH                    记忆库文件（优先于 LMEM_STORE 和共享默认路径）
 
 示例：
@@ -49,14 +51,37 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--api-key", default=None,
                    help="密钥明文，或 ENV:VARNAME 引用环境变量")
     p.add_argument("--embed",
-                   choices=["qwen4b", "qwen8b", "small", "auto", "none", "zhipu", "onnx", "onnx_sub"],
+                   choices=["openai", "qwen4b", "qwen8b", "small", "auto", "none", "zhipu", "onnx", "onnx_sub"],
                    default=None,
-                   help="文本嵌入档位（默认 qwen4b=4B GPU；qwen8b=8B GPU(端口8323,显存紧)；small=CPU 降级档；auto=探测降级；none=纯词法）")
-    p.add_argument("--embed-url", default=None, help="qwen4b 的 llama-server 地址")
+                   help="文本嵌入：默认 none=纯词法；openai=兼容嵌入 API；旧档位保留兼容")
+    p.add_argument("--embed-url", default=None, help="嵌入服务 Base URL")
+    p.add_argument("--embed-model", default=None, help="嵌入模型名")
+    p.add_argument("--embed-api-key", default=None, help="嵌入密钥或 ENV:VARNAME")
     p.add_argument("--store", default=None,
                    help="记忆库文件路径（默认锚定仓库根，防 cwd 漂移分库）")
     p.add_argument("--version", action="store_true", help="打印版本")
+    p.add_argument("--config", default=None, help="CLI、桌面与 MCP 共用的 JSON 配置文件")
     sub = p.add_subparsers(dest="cmd")
+
+    cfg = sub.add_parser("config", help="管理共享 JSON 配置（默认隐藏密钥）")
+    cfg.add_argument("--config", default=argparse.SUPPRESS)
+    operations = cfg.add_subparsers(dest="config_action", required=True)
+    operations.add_parser("init", help="创建默认配置或迁移已有桌面配置")
+    repair = operations.add_parser("repair", help="备份损坏配置并恢复离线默认")
+    repair.add_argument("--force", action="store_true", help="确认先备份，再替换损坏的文档")
+    show = operations.add_parser("show", help="显示有效配置")
+    show.add_argument("--show-secrets", action="store_true")
+    operations.add_parser("validate", help="验证配置并报告错误")
+    schema = operations.add_parser("schema", help="输出 JSON Schema")
+    schema.add_argument("--output", type=Path)
+    imp = operations.add_parser("import", help="验证并导入 JSON 文档")
+    imp.add_argument("file", type=Path)
+    exp = operations.add_parser("export", help="导出配置，默认隐藏密钥")
+    exp.add_argument("file", nargs="?", type=Path)
+    exp.add_argument("--show-secrets", action="store_true")
+    setting = operations.add_parser("set", help="设置字段，例如 resilience.llm_timeout_s 10")
+    setting.add_argument("key")
+    setting.add_argument("value", help="JSON 值，字符串需要 JSON 双引号")
 
     sp = sub.add_parser("serve", help="启动 Web GUI（含 REST AGENT 端点）")
     sp.add_argument("--host", default="127.0.0.1")
@@ -112,27 +137,20 @@ def build_parser() -> argparse.ArgumentParser:
 
 # ---------------------------------------------------------------- 组装
 
-def _env_autodetect_llm(args) -> None:
-    if args.llm is None:
-        has_key = any(os.environ.get(k) for k in
-                      ("DEEPSEEK_API_KEY", "ZAI_CODING_KEY", "OPENAI_API_KEY",
-                       "ANTHROPIC_API_KEY"))
-        args.llm = os.environ.get("LMEM_LLM") or ("openai" if has_key else "mock")
-    if args.llm == "anthropic" and not args.api_key and not os.environ.get("ANTHROPIC_API_KEY"):
-        args.api_key = "ENV:ANTHROPIC_API_KEY"
-
-
 def runtime_config(args):
     from lmem.runtime import RuntimeConfig
-    _env_autodetect_llm(args)
-    config = RuntimeConfig.from_env({
+    config = RuntimeConfig.load({
         "protocol": args.llm, "model": args.llm_model,
         "base_url": args.llm_url, "api_key": args.api_key,
-        "embed_tier": args.embed or os.environ.get("LMEM_EMBED") or "qwen4b",
+        "embed_tier": args.embed,
         "embed_url": args.embed_url,
+        "embed_model": getattr(args, "embed_model", None),
+        "embed_api_key": getattr(args, "embed_api_key", None),
         "store_path": args.store,
-    })
+    }, config_path=getattr(args, "config", None))
     args.store, args.embed = config.store_path, config.embed_tier
+    for diagnostic in config.diagnostics:
+        print(f"[lmem config] {diagnostic}", file=sys.stderr)
     return config
 
 
@@ -148,6 +166,76 @@ def _load_env_file() -> None:
 
 
 # ---------------------------------------------------------------- 命令
+
+def cmd_config(args) -> int:
+    """All configuration edits validate the complete document before atomic save."""
+    from lmem import settings
+    try:
+        if args.config_action == "schema":
+            content = json.dumps(settings.schema_document(), ensure_ascii=False, indent=2) + "\n"
+            if args.output:
+                if args.output.resolve() == settings.config_path(args.config).resolve():
+                    raise ValueError("Schema 输出不能覆盖正在使用的配置")
+                args.output.write_text(content, encoding="utf-8")
+            else:
+                print(content, end="")
+            return 0
+        _load_env_file()
+        loaded = settings.load_document(path=args.config)
+        for diagnostic in loaded.diagnostics:
+            print(f"[lmem config] {diagnostic}", file=sys.stderr)
+        if args.config_action == "repair":
+            if not args.force:
+                raise ValueError("修复需显式 --force；操作会备份原文件并恢复离线默认")
+            if loaded.valid:
+                raise ValueError("配置有效，无需修复")
+            repaired = settings.save_document(loaded.document, path=loaded.path,
+                                               expected_revision=loaded.revision, force=True)
+            for diagnostic in repaired.diagnostics:
+                print(f"[lmem config] {diagnostic}", file=sys.stderr)
+            print(f"配置已修复：{loaded.path}")
+            return 0
+        if not loaded.valid:
+            print("配置未通过验证；原文件保持不变。", file=sys.stderr)
+            return 1
+        action = args.config_action
+        if action == "validate":
+            settings.validate_document(loaded.document)
+            print(f"配置有效：{loaded.path} ({loaded.source})")
+            return 0
+        if action in ("show", "export"):
+            document = (loaded.document if args.show_secrets else
+                        settings.redact_document(loaded.document))
+            content = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+            output = getattr(args, "file", None)
+            if output:
+                if output.resolve() == loaded.path.resolve():
+                    raise ValueError("导出文件不能覆盖正在使用的配置，请使用 config set 或 import")
+                output.write_text(content, encoding="utf-8")
+            else:
+                print(content, end="")
+            return 0
+        document = loaded.document
+        if action == "init":
+            if loaded.file_exists:
+                raise ValueError("配置文件已存在；使用 config set 或 import 修改")
+        elif action == "import":
+            document = settings.parse_document(args.file.read_text(encoding="utf-8-sig"))
+            document = settings.merge_redacted(document, loaded.document)
+        elif action == "set":
+            value = json.loads(args.value)
+            parts = args.key.split(".")
+            node = document
+            for part in parts[:-1]:
+                node = node[int(part)] if isinstance(node, list) else node[part]
+            last = int(parts[-1]) if isinstance(node, list) else parts[-1]
+            node[last] = value
+        settings.save_document(document, path=loaded.path, expected_revision=loaded.revision)
+        print(f"配置已保存：{loaded.path}")
+        return 0
+    except (settings.ConfigError, ValueError, OSError, KeyError, IndexError, TypeError) as exc:
+        print(f"配置操作失败：{exc}", file=sys.stderr)
+        return 1
 
 def cmd_serve(args) -> int:
     _load_env_file()
@@ -282,14 +370,17 @@ def cmd_listen(args) -> int:
     _load_env_file()
     from lmem.listener import ListenerService, migration
     from lmem.listener.paths import resolve_listen_root
-    listen_root = resolve_listen_root(store_path=args.store, env=os.environ)
+    config = runtime_config(args)
+    listen_root = resolve_listen_root(store_path=config.store_path, env=os.environ)
+    from lmem.listener.config import bind_shared_config
+    bind_shared_config(listen_root, config.config_path)
     mig = migration.migrate_listen_config(listen_root)
     for note in mig.notices:
         print(f"[lmem listen] {note}")
     if mig.schema_status == "unsupported":
         print("[lmem listen] 配置为未知新版本，拒绝启动消费（未修改文件）。")
         return 1
-    memory = make_memory(args)
+    memory = config.create_memory()
     try:
         service = ListenerService(listen_root, ingest_fn=memory.ingest_session,
                                   memory_ready=lambda: True)
@@ -379,8 +470,20 @@ def cmd_connect(args) -> int:
             print(f"{flag}  {st['name']:<16} {st['config_path']}")
         return 0
     agents = list(autoconfig.AGENT_NAMES) if args.agent == "all" else [args.agent]
+    connection_env = None
+    if not args.remove:
+        from dataclasses import replace
+        from lmem.runtime import connection_env as runtime_connection_env
+        _load_env_file()
+        overridden = any(getattr(args, field, None) is not None for field in (
+            "llm", "llm_model", "llm_url", "api_key", "embed", "embed_url",
+            "embed_model", "embed_api_key", "store", "mcp_llm", "mcp_embed"))
+        config = runtime_config(args)
+        config = replace(config, protocol=args.mcp_llm or config.protocol,
+                         embed_tier=args.mcp_embed or config.embed_tier)
+        connection_env = runtime_connection_env(config, snapshot=overridden)
     for a in agents:
-        out = autoconfig.disconnect(a) if args.remove else autoconfig.connect(a, args.mcp_llm, args.mcp_embed)
+        out = autoconfig.disconnect(a) if args.remove else autoconfig.connect(a, env=connection_env)
         print(f"✅ {out.get('name', a)}: {out.get('note', '')}")
         if out.get("config_path"):
             print(f"   配置文件: {out['config_path']}")
@@ -402,8 +505,8 @@ def cmd_probe(args) -> int:
             print("API 状态:", r["llm_summary"])
             if r.get("embed_summary"):
                 print("嵌入端点:", r["embed_summary"])
-            print("备用供应商:", "✅ DeepSeek 可用（主端点失败时自动切换）"
-                  if r["fallback"]["available"] else "⚪ 未配置（建议 .env 加 DEEPSEEK_API_KEY）")
+            print("备用模型:", "已配置（运行时失败会继续退回离线规则）"
+                  if r["fallback"]["available"] else "未配置；离线规则和词法检索可用")
             if r["llm"]["status"] == "rate_limited":
                 print("⚠ 当前限流中：写入将自动走备用/规则兜底；重置时刻见上")
             elif r["llm"]["status"] == "insufficient_balance":
@@ -430,14 +533,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.version:
-        print("lmem 1.0.0")
+        from lmem import __version__
+        print(f"lmem {__version__}")
         return 0
     if not args.cmd:
         parser.print_help()
         return 0
     handlers = {"serve": cmd_serve, "api": cmd_api, "chat": cmd_chat, "ingest": cmd_ingest, "mcp": cmd_mcp,
                 "demo": cmd_demo, "eval": cmd_eval, "judge": cmd_judge, "probe": cmd_probe,
-                "connect": cmd_connect, "listen": cmd_listen, "purge-session": cmd_purge_session}
+                "connect": cmd_connect, "listen": cmd_listen, "purge-session": cmd_purge_session,
+                "config": cmd_config}
     return handlers[args.cmd](args) or 0
 
 
