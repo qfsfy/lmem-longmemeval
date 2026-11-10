@@ -4,6 +4,7 @@ recursive-include src/lmem *.py
 recursive-include src/lmem/webui *.html *.css *.js *.mjs *.svg
 recursive-include src/lmem/schemas *.json
 include src/lmem/assets/lmem.ico
+include src/lmem/assets/lmem-isla.ico src/lmem/assets/isla-avatar.png
 recursive-include src/lmem/assets/fonts *.ttf OFL-Saira.txt
 recursive-include systems *.py
 recursive-include docs *.md

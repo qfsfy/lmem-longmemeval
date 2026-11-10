@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lmem"
-version = "0.2.0"
+version = "0.2.1"
 description = "Portable long-interaction memory middleware with shared JSON configuration and offline fallback"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -40,7 +40,7 @@ include = ["lmem", "lmem.*", "systems", "systems.*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-lmem = ["webui/*", "webui/**/*", "schemas/*.json", "assets/*.ico", "assets/fonts/*.ttf", "assets/fonts/*.txt"]
+lmem = ["webui/*", "webui/**/*", "schemas/*.json", "assets/*.ico", "assets/*.png", "assets/fonts/*.ttf", "assets/fonts/*.txt"]
 
 [tool.pytest.ini_options]
 # 门禁收集边界：只收集仓库 tests/；deliverables/ 交付树有自己的同名测试模块，

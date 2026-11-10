@@ -47,6 +47,7 @@ for name in ("index.html", "app.js", "dial.js", "fx.js", "endfield.css"):
     assert assets.joinpath(name).is_file(), name
 resources = importlib.resources.files("lmem")
 for name in ("schemas/config.schema.json", "assets/lmem.ico",
+             "assets/isla-avatar.png", "assets/lmem-isla.ico",
              "assets/fonts/Saira-w112-400.ttf", "assets/fonts/OFL-Saira.txt"):
     assert resources.joinpath(name).is_file(), name
 entries = {p.name for p in importlib.metadata.distribution("lmem").entry_points}
@@ -120,6 +121,7 @@ worker.start()
 try:
     base = f"http://127.0.0.1:{server.server_address[1]}"
     for path in ("/", "/app.js", "/endfield.css", "/assets/lmem.ico",
+                 "/assets/isla-avatar.png", "/assets/lmem-isla.ico",
                  "/assets/fonts/Saira-w112-400.ttf"):
         with urllib.request.urlopen(base + path, timeout=10) as response:
             assert response.status == 200 and response.read(), path

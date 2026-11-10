@@ -14,6 +14,14 @@
 /* Component display rules must not reveal inactive pages or hidden fields. */
 [hidden] { display: none !important; }
 
+.ef-cmdbar .brand-avatar {
+  display: block;
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: 0.5rem;
+  object-fit: cover;
+}
+
 /* ---------- 骨架：留足呼吸感的页边距与分区距 ---------- */
 
 main {

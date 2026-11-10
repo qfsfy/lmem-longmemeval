@@ -43,6 +43,7 @@ REQUIRED_FILES = frozenset({
     "src/lmem/__init__.py", "src/lmem/settings.py",
     "src/lmem/schemas/config.schema.json", "configs/lmem.example.json",
     "src/lmem/assets/lmem.ico", "src/lmem/assets/fonts/OFL-Saira.txt",
+    "src/lmem/assets/isla-avatar.png", "src/lmem/assets/lmem-isla.ico",
     "src/lmem/assets/fonts/Saira-w112-400.ttf", "src/lmem/webui/index.html",
     "scripts/build_release.py", "scripts/check_wheel_install.py",
 })
@@ -77,7 +78,9 @@ def allowed_source(path: PurePosixPath) -> bool:
         if len(parts) > 3 and parts[2] == "webui":
             return path.suffix in {".html", ".css", ".js", ".mjs", ".svg"}
         if len(parts) > 3 and parts[2] == "assets":
-            return (str(path) == "src/lmem/assets/lmem.ico" or
+            return (str(path) in {"src/lmem/assets/lmem.ico",
+                                  "src/lmem/assets/isla-avatar.png",
+                                  "src/lmem/assets/lmem-isla.ico"} or
                     len(parts) == 5 and parts[3] == "fonts" and
                     (path.suffix == ".ttf" or path.name == "OFL-Saira.txt"))
     return False
@@ -161,6 +164,7 @@ def audit_archive(path: Path) -> list[str]:
             raise ValueError(f"unexpected source payload: {name}")
         normalized.append(str(relative))
     required = {"lmem/schemas/config.schema.json", "lmem/assets/lmem.ico",
+                "lmem/assets/isla-avatar.png", "lmem/assets/lmem-isla.ico",
                 "lmem/assets/fonts/Saira-w112-400.ttf", "lmem/assets/fonts/OFL-Saira.txt",
                 "lmem/webui/index.html", "lmem/settings.py"} if wheel else REQUIRED_FILES
     missing = required - set(normalized)

@@ -1,199 +1,337 @@
-# 长交互式AI记忆系统（Long-term Interactive AI Memory System）
+<div align="center">
+  <img src="src/lmem/assets/isla-avatar.png" width="144" height="144" alt="《可塑性记忆》艾拉的 Q 版头像，LMem 项目图标" />
+  <h1>LMem · 长交互式 AI 记忆系统</h1>
+  <p><strong>让对话留下可追溯的记忆。</strong></p>
+  <p>本地存储 · 共享 JSON 配置 · CLI / 桌面 / MCP / REST · 离线降级</p>
+  <p>
+    <img src="https://img.shields.io/badge/version-0.2.1-5b78b8" alt="版本 0.2.1" />
+    <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB" alt="Python 3.10 及以上" />
+    <img src="https://img.shields.io/badge/config-JSON-78a18c" alt="JSON 配置" />
+    <img src="https://img.shields.io/badge/license-MIT-a18abb" alt="MIT 许可证" />
+  </p>
+  <p>
+    <a href="#快速安装">快速安装</a> ·
+    <a href="#第一次使用">第一次使用</a> ·
+    <a href="#一份-json多个入口">JSON 配置</a> ·
+    <a href="#接入-ai-助手">Agent 接入</a> ·
+    <a href="docs/安装部署.md">完整部署手册</a>
+  </p>
+</div>
 
-> D.I.V.E.（赛诺菲 × 四川大学）个人赛交付 ｜ LongMemEval Oracle 统一基准评测
-> 立项 2026-09-21 ｜ 当前：多版本迭代评测阶段
+---
 
-一套**与底层 LLM 解耦**的记忆中间层，覆盖记忆五能力（积累 / 更新 / 检索 / 复用 / 遗忘），
-以多个渐进版本实现并通过 **LongMemEval Oracle 500 题**统一基准做可复现评估，
-每次迭代只改一个变量，逐版本归因增益（详见 [ITERATIONS.md](ITERATIONS.md)）。
+LMem 把对话原文和派生记忆保存在本地 SQLite 中，为 AI 助手提供写入、检索、更新、带证据回答和遗忘能力。CLI、桌面版、MCP 和 REST 使用相同的记忆内核；指向同一个 JSON 文件即可共享配置和数据库。
 
-## 版本总览
+**没有模型密钥也能开始。** 默认使用离线规则抽取与 BM25 关键词检索。配置远程模型或独立嵌入服务后可增强效果；服务失败时继续保存来源文本，并按配置降级。生成不可用时会明确提供检索证据。
 
-2026-11-10 · **0.2.0**：CLI、桌面和 MCP 共用版本化 JSON，覆盖连接、嵌入、备用模型、超时与冷却、记忆和监听策略。桌面提供完整 JSON 编辑、校验与导入导出；使用通用服务模板和按钮查询模型。见 [统一 JSON 配置](docs/统一JSON配置.md)、[可用性与降级](docs/可用性与降级.md) 和 [发布说明](docs/发布说明.md)。
+## 选择你的入口
 
-2026-11-03 工程收尾：MCP、CLI、GUI 和公开 Python API 共享记忆内核，补齐来源上下文、安装入口与资源释放。详见 [最新技术栈与交付报告](reports/closure-engineering-report-2026-11-03.md)；[11 月 2 日输入改造报告](reports/input-kernel-tech-stack-2026-11-02.md)保留为历史记录。下表分数为历史版本结果；新版尚未取得新的全量 Oracle 官方裁判得分。
+| 你想做什么 | 建议入口 | 可选依赖 |
+|---|---|---|
+| 管理记忆、模型连接和完整配置 | 桌面版 `lmem-desktop` | `desktop`；窗口不可用时回退浏览器 |
+| 在终端写入、查询与导入文本 | CLI `lmem` | 基础依赖 |
+| 让 AI 助手调用记忆工具 | MCP `lmem-mcp` | `mcp` |
+| 给 bot 或程序提供 HTTP 接口 | REST `lmem api` | `api` |
+| 使用对话式网页界面 | Gradio `lmem serve` | `ui`；并行 REST 另需 `api` |
 
-| 版本 | 一句话 | 写入 | 检索 | 读取 | 状态 |
-|---|---|---|---|---|---|
-| V1 词法笔记 | 零 LLM 的透明基线 | 规则信息句（寒暄过滤/身份归一） | 自研 BM25 + 画像直取 | LLM 短答案 + 计数协议 | 全量 **0.782**ᶻ |
-| V2 稠密语义 | +向量混合检索 | 同 V1 | BM25 ∥ bge-small 余弦 → RRF | 同 V1 | 全量 0.812ᶻ |
-| V3 分层记忆 | 语义原子 + 情景保底 | LLM 记忆原子 + 规则句双层 | 混合 + 原子引文去重 | 时序/聚合读取协议 | 全量 0.840ᶻ |
-| V4 路由+恢复 | 读取端两杠杆 | 同 V1 | 同 V1 | 题型路由旗舰 + 假拒答 two-pass 捞回 | 全量 0.820ᶻ |
-| V5 融合旗舰 | V3 × V4 | 双层原子 | 混合 + 去重 | 路由 + 恢复 | 全量 0.898ᶻ |
-| V7 GPU稠密升级 | V5 + Qwen3-Embedding-4B | 同 V5 | Qwen3-Embedding-4B(GPU) + RRF | 同 V5 | 全量 **0.906**ᶻ |
-| V8.2 时序确定性 | V7 + 条件时间线 + 校准路由 | 同 V5 | 同 V7 | + 确定性时间线(仅temporal/ku) + ku走flash | sub120 0.900（vs V5 同集 0.842） |
-| **V8.2 + 8B 嵌入（最佳交付）** | V8.2 + Qwen3-Embedding-8B | 同 V5 | **Qwen3-Embedding-8B(GPU,8323)** | 同 V8.2 | 全量 **0.922**ᶻ（--embed qwen8b） |
-| V6 优化尝试 | 核验 + 偏好个性化 | 同 V5 | 同 V5（V6.0 曾试 embedding-3） | 路由 + 恢复 + 证据核验 | V6.0 0.838 / V6.1 0.892 / V6.2 0.894ᶻ——未超 V5，**交付 V5** |
+> 当前版本 **0.2.1**。wheel 是 Python 安装包，需要 Python 运行环境。默认安装不下载模型、GPU 工具或评测数据。
 
-ᶻ = 智谱口径（glm-5.3-flash 答题/判分，难题路由 glm-5.3），官方 grader prompt；
-另有口径D（DeepSeek）快照：V1 0.714 / V2 0.696。正式得分由项目组以 GPT-4o judge 统一复跑。
+## 快速安装
 
-## 🧭 小白快速上手（推荐新手，三步接入 + 可选监听）
+准备 **Python 3.10 及以上**，建议使用 Python 3.12。选择 wheel 或源码安装中的一种即可。首次安装依赖需要网络，离线规则模式不需要模型服务。
 
-1. **双击 `LMem桌面版.bat`** —— 首次运行自动安装依赖，打开原生桌面应用（也可以用 `启动记忆系统.bat` 走浏览器版）；
-2. **导入记忆**：启动系统后到「记忆库」页点「载入示例记忆」（也可以粘贴你自己的对话）；首次默认为离线规则 + BM25（`mock` + `none`），无需密钥、GPU 或嵌入模型；
-3. **连接 AGENT**：到「接入」页一键接入 **Claude Code / Claude Desktop / Cursor / Codex CLI / OpenCode / Trae / ZCode**（或任意自定义 mcp.json 路径）——自动检测配置文件、合并写入、写前备份，重启 AGENT 后即可直接说“帮我记住……”“我之前说过什么？”；
-4. **主动监听（可选，两层开关默认全关）**：到「监听」页先**允许来源**、再开**总开关**（有隐私确认），并可给 ZCode / Claude Code **安装监听 hook**（安装不代替你开关）；hook 来源对话全自动被动记录、按设定轮数（默认 5 轮）存入长期记忆，其余 AGENT 走 MCP `listen_turn` 工具或 REST `POST /api/listen/turn` **主动上报**（一律归入 custom 来源，不采纳上报方自填的 Agent 名）。
+### 方式 A：安装干净软件包
 
-自定义 API：桌面版「连接」页选择通用 OpenAI 兼容、Anthropic、Ollama 等模板，填写 Base URL 和可选密钥后点 **查询模型**，无需预先知道模型名。嵌入单独选择通用 API 模板，点 **查询嵌入模型** 后选择支持嵌入的模型。密钥支持 `ENV:变量名`；列表不受本机模型或供应商密钥影响，不支持列表查询的服务可手动输入模型名。保存后重启系统生效。
+把 `lmem-0.2.1-py3-none-any.whl` 放入安装目录。发布产物包括 wheel、源码 ZIP、源码分发包和 SHA-256 清单，见 [发布说明](docs/发布说明.md)。
 
-模型或嵌入服务不可用时，系统保留来源文本、规则记忆与 BM25 检索；生成失败会明确返回检索证据。配置步骤、备用服务和限制见 [可用性与降级](docs/可用性与降级.md)。接入状态可用 `run.bat connect status` 查看。
+**Windows / PowerShell：**
 
-## 快速开始
+~~~powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install "./lmem-0.2.1-py3-none-any.whl[mcp,api,desktop]"
+.\.venv\Scripts\lmem.exe --version
+.\.venv\Scripts\lmem-desktop.exe --config .\state\lmem.json
+~~~
 
-配置一次，多入口共用：
+**Linux / macOS：**
 
-```text
-lmem --config ./my-config/lmem.json config init
-lmem-desktop --config ./my-config/lmem.json
-lmem --config ./my-config/lmem.json chat
-lmem-mcp --config ./my-config/lmem.json
-```
+~~~bash
+python3 -m venv .venv
+.venv/bin/python -m pip install "./lmem-0.2.1-py3-none-any.whl[mcp,api]"
+.venv/bin/lmem --version
+.venv/bin/lmem-desktop --config ./state/lmem.json
+~~~
 
-不指定路径时统一读取数据目录中的 `lmem.json`；源码模式默认为 `runs/lmem.json`。已有 JSON 优先于旧模型环境变量，显式 CLI 参数仅覆盖本次运行。完整示例见 [configs/lmem.example.json](configs/lmem.example.json)。
+Linux/macOS 的上述安装使用系统浏览器打开桌面页面。需要原生窗口时另装 `desktop` 可选依赖及操作系统所需图形组件，见 [部署手册](docs/安装部署.md#桌面窗口与浏览器模式)。
 
-> **环境说明**：评测流水线只依赖轻量 Python 包，**无需 conda**（官方 LongMemEval 的
-> conda 环境仅在复现其 RAG/长上下文基线时需要，本仓库只用其数据集与判分协议）。
-> CUDA 仅在启用本地 llama.cpp 备用后端 / GPU 嵌入时需要。
+下文的 `lmem`、`lmem-mcp`、`lmem-desktop` 均指安装虚拟环境中的命令。可以激活该环境，也可以继续使用完整路径。PowerShell 无法执行激活脚本时，直接使用 `.\.venv\Scripts\lmem.exe` 即可。
 
-### 1️⃣ 一键安装（仓库只含源码，依赖由脚本自动安装）
+### 方式 B：从源码安装
 
-```bash
+克隆仓库，或解压干净源码 ZIP 后进入含 `pyproject.toml` 的目录：
+
+~~~bash
 git clone https://github.com/qfsfy/lmem-longmemeval.git
 cd lmem-longmemeval
-scripts\install.bat --with-web --with-agent --data    # Windows
-./scripts/install.sh --with-web --with-agent --data   # Linux/macOS
-```
+~~~
 
-安装器通过 `pip install -e ".[可选组]"` 安装项目；所有 Python 依赖只在
-`pyproject.toml` 定义。基础安装包含 CLI 与共享内核，不下载 GPU 模型。
-
-| 安装选项 | `pyproject.toml` 可选组 | 用途 |
+| 系统 | 安装命令 | 启动命令 |
 |---|---|---|
-| `--with-web` | `ui,api` | Gradio Web GUI + REST |
-| `--with-agent` | `mcp` | MCP stdio 服务 |
-| `--with-desktop` | `desktop` | pywebview 桌面窗口 |
-| `--with-embeddings` | `embeddings` | CPU 嵌入；首次使用可能下载模型 |
-| `--dev` | `dev` | 测试与构建工具 |
-| `--data` | — | 下载 LongMemEval Oracle 数据集 |
-| `--with-gpu-embed` | — | 显式下载 4B 模型；Windows 同时下载 llama.cpp |
+| Windows | `scripts\install.bat --with-agent --with-desktop --with-web` | 双击 `LMem桌面版.bat` |
+| Linux/macOS | `bash scripts/install.sh --with-agent --with-web` | `.venv/bin/lmem-desktop --config ./state/lmem.json` |
 
-Linux/macOS 的 GPU 服务需另备本平台的 llama.cpp。`--no-gpu-embed` 保留兼容，
-基础安装本就关闭 GPU 下载。无需模型的首次验证：
+Windows 首次双击 `LMem桌面版.bat` 会自动安装 MCP 和桌面依赖；`启动记忆系统.bat` 提供 Gradio 入口。已有虚拟环境时启动器复用它，可重新执行安装脚本补齐可选依赖。
 
-```text
-run.bat --llm mock --embed none demo
-# Linux/macOS: bash run.sh --llm mock --embed none demo
-```
-
-也可以在已有环境直接运行 `python -m pip install -e ".[mcp,api,desktop]"`。
-安装后提供 `lmem`、`lmem-mcp`、`lmem-desktop` 三个命令；它们通过共享工厂构造同一个
-`InteractiveMemory` 内核。`run.bat` / `run.sh` 是源码仓库兼容入口。
-
-### 2️⃣ 启动方式总览（协议 × 嵌入档位矩阵）
-
-```
-run.bat [全局参数] <命令>            # Windows（Linux/macOS: ./run.sh）
-
-全局参数：
-  --llm {mock,openai,anthropic}  LLM 协议（未配置时默认 mock）
-  --llm-model M / --llm-url URL  指定查询得到的模型名与服务地址
-  --api-key KEY 或 ENV:NAME      密钥；无鉴权服务可留空
-  --embed {none,openai,...}      默认 none：纯词法 BM25，无需模型
-  --embed-url URL               通用嵌入服务地址
-  --embed-model M               嵌入模型名
-  --embed-api-key KEY 或 ENV:NAME 嵌入密钥
-       qwen4b/qwen8b/small/zhipu/onnx/onnx_sub/auto 保留显式旧配置兼容
-
-命令：demo / chat / ingest / serve / api / mcp / connect / listen / eval / judge / probe
-```
-
-| 场景 | 命令 |
+| 安装选项 | 用途 |
 |---|---|
-| 无 API、无嵌入模型演示 | `run.bat --llm mock --embed none demo` |
-| OpenAI 兼容协议对话 | `run.bat --llm openai --llm-url https://api.openai.com/v1 --llm-model YOUR_CHAT_MODEL --api-key ENV:MY_LLM_KEY chat` |
-| Anthropic 协议对话 | `run.bat --llm anthropic --llm-url https://api.anthropic.com --llm-model YOUR_CHAT_MODEL --api-key ENV:MY_LLM_KEY chat` |
-| **Web GUI**（+REST AGENT 端点） | `run.bat --llm mock --embed none serve --api` |
-| 保留对话上下文的导入 | `run.bat --llm mock --embed none ingest --file dialogue.txt --conversation-id family` |
-| GPU 嵌入服务 | `scripts\start_embed_server.bat`（Qwen3-Embedding-4B，端口 8322） |
-| LongMemEval 评测 | `run.bat eval -- --system v7 --backend zhipu` |
-| 官方口径判分 | `run.bat judge runs/v5/hyp_v5_full_zh_qe4b.jsonl` |
+| 不加选项 | CLI 与基础内核 |
+| `--with-agent` | MCP |
+| `--with-desktop` | pywebview 原生桌面窗口 |
+| `--with-web` | Gradio 与 REST |
+| `--with-embeddings` | CPU 嵌入依赖，首次启用可能下载模型 |
+| `--dev` | 测试与构建工具 |
 
-### 3️⃣ Web GUI 与 AGENT 接入
+`--data` 和 `--with-gpu-embed` 供评测或本地 GPU 模型使用，普通安装无需选择。全部参数见 [命令手册](docs/命令手册.md)。
 
-`lmem serve` 打开五页 GUI：**💬 对话**（带证据与检索元信息）、**🧠 记忆库**（浏览/搜索/清空）、
-**📥 导入记忆**（含示例数据一键载入）、**🔌 Agent 接入**、**⚙️ 状态**。
+## 第一次使用
 
-电脑 AGENT 的三种标准链接方式（GUI 的「Agent 接入」页有可复制的完整配置）：
+### 桌面版
 
-| 方式 | 说明 |
+1. 启动 `lmem-desktop --config ./state/lmem.json`。
+2. 在「总览」点击 **启动系统**；首次默认是离线规则与 BM25。
+3. 在「记忆库」导入文本或载入示例记忆，再检索关键词。
+4. 在「连接」设置模型，在「接入」连接 AI 助手，在「配置」编辑、校验和导入导出完整 JSON。
+
+「连接」页支持通用 OpenAI 兼容、Anthropic、Ollama 和自托管模板。填写服务地址及其需要的密钥后，点击 **查询模型**，无需先填写模型名。嵌入服务使用独立地址、密钥和 **查询嵌入模型** 按钮；服务不提供列表时可手动输入 ID。
+
+保存配置后，在总览重新启动系统以加载变更；独立 CLI、MCP 或 Agent 进程需要重启。
+
+### 命令行
+
+~~~text
+lmem --config ./state/lmem.json config init
+lmem --config ./state/lmem.json ingest "2026-11-10 | 我喜欢茉莉花茶。" --conversation-id first-run
+lmem --config ./state/lmem.json chat
+~~~
+
+交互终端支持：
+
+~~~text
+你> :记忆 我的猫叫布丁。
+你> 我的猫叫什么？
+你> /stats
+你> /quit
+~~~
+
+`config init` 只用于尚未初始化的配置，已有文件可直接使用。演示会写入示例数据，建议放在独立目录：
+
+~~~text
+lmem --config ./demo-state/lmem.json --llm mock --embed none demo
+~~~
+
+## 一份 JSON，多个入口
+
+统一使用同一个绝对配置路径，避免因启动目录不同而连接到另一份数据库：
+
+~~~text
+lmem --config /absolute/path/lmem.json chat
+lmem-desktop --config /absolute/path/lmem.json
+lmem-mcp --config /absolute/path/lmem.json
+lmem --config /absolute/path/lmem.json api --port 8000
+~~~
+
+配置文件选择优先级为 **`--config` → `LMEM_CONFIG` → 数据目录下的 `lmem.json`**。有效 JSON 存在后，旧模型环境变量不再覆盖它；显式 CLI 模型参数只影响本次运行。
+
+最小离线配置：
+
+~~~json
+{
+  "version": 1,
+  "active_profile": null,
+  "embedding": { "tier": "none" },
+  "storage": { "path": "interactive.sqlite3" }
+}
+~~~
+
+缺失字段补齐默认值。`storage.path` 相对于 **JSON 文件所在目录** 解析，上例数据库保存在配置旁边。全部字段见 [完整模板](configs/lmem.example.json) 和 [配置文档](docs/统一JSON配置.md)。
+
+| 配置节 | 作用 |
 |---|---|
-| **REST API** | `POST /chat` `/memory/add` `/memory/search`，任何能发 HTTP 的 AGENT 可用（`/docs` 有 OpenAPI 文档） |
-| **MCP** | `run.bat mcp` 启动 stdio 服务；Claude Desktop / Cursor 配置见 GUI「Agent 接入」页 |
-| **OpenAI 兼容** | AGENT 侧把 `POST /chat` 作为工具调用，或在系统提示注入检索结果 |
+| `profiles` / `active_profile` | 连接与当前模型，`null` 表示离线 |
+| `embedding` | 独立嵌入服务，`tier: "none"` 使用 BM25 |
+| `fallback` | 显式启用的备用模型 |
+| `resilience` | 超时、故障冷却、索引等待与重试 |
+| `memory` | 容量、证据预算、冲突替换、触达与衰减 |
+| `storage` | 数据库路径 |
+| `listener` | 总开关、来源开关和批量入库策略 |
 
-全局参数须放在子命令前。CLI、直接 MCP 和首次桌面启动在未显式配置时统一使用 `mock` + `none`；
-桌面继续读取用户已保存的配置。不会因本机存在供应商密钥而自动选择模型，也不会默认探测或拉起 GPU 服务。
-`YOUR_CHAT_MODEL` 需替换为查询结果中的模型 ID；密钥变量需在启动进程前设置。
+密钥可以写为 `ENV:MY_LLM_KEY`，从启动环境读取。普通查看和导出默认隐藏密钥。脱敏占位符只适合回填同名、同协议、同端点的原连接；迁移到新机器需重新配置密钥或环境变量。
 
-状态目录：`LMEM_DATA_DIR` 可统一指定可写数据根；源码运行默认仓库 `runs/`，
-wheel 安装默认用户应用数据目录。`LMEM_STORE` 单独覆盖数据库，`LMEM_LISTEN_DIR`
-单独覆盖监听目录。`LMEM_ASSET_ROOT` 指向存有 `.tools/`、`.models/` 的资产根，
-模型资产和运行日志可放在不同磁盘。
+~~~text
+lmem --config ./state/lmem.json config validate
+lmem --config ./state/lmem.json config show
+lmem --config ./state/lmem.json config set resilience.llm_timeout_s 20
+lmem --config ./state/lmem.json config export ./lmem-export.json
+lmem --config ./state/lmem.json config import ./lmem-export.json
+lmem config schema --output ./lmem.schema.json
+~~~
 
-## 架构（共享平台 + 可替换策略）
+桌面配置页提供相同的校验与保存能力，并检测其他进程修改造成的修订冲突。配置 HTTP 接口见 [统一 JSON 配置](docs/统一JSON配置.md)。
 
-```
-src/lmem/                    # 平台层（各版本共享）
-├── runtime.py               # CLI / MCP / GUI 共享配置与内核工厂
-├── memory/input_pipeline.py # 原文保留、结构边界、预算窗口和重叠上下文
-├── memory/sources.py        # 原文版本、抽取尝试、来源引用与待解析输入
-├── memory/schema.py         # 记忆卡：双时间轴 valid_from/to + observed_at，失效不删除
-├── memory/store.py          # SQLite + 进程内 BM25（Okapi，中英混合分词+轻词干化）
-├── llm/client.py            # OpenAI 兼容后端（DeepSeek/GLM/本地 llama-server）+ Mock
-├── evals/                   # Oracle 适配器（按干草堆分组建库）、分层抽样
-systems/
-├── v1_lexical.py            # 规则写入 / BM25 检索 / 计数协议 prompt
-├── v2_dense.py              # fastembed bge-small + RRF 混合
-├── v3_layered.py            # LLM 原子抽取 / 双层写入 / 冲突失效 / 容量遗忘
-├── v4_route.py              # 题型→模型路由 / 假拒答 two-pass 恢复
-├── v5_fusion.py             # V3 写入 × V4 读取
-└── judge_official.py        # 官方 5 模板 grader prompt（vendored，注明出处）
-scripts/ + run.py            # 评测驱动与统一入口
-runs/                        # 各版本 JSONL / records / 判分结果
-```
+## 接入 AI 助手
 
-工程自检：`python -m pytest tests -q`，`python -m build --wheel`，
-`python scripts/check_wheel_install.py --wheel-dir dist`。最后一步会建立干净虚拟环境、
-真正安装 wheel，并在源码目录之外检查 CLI、MCP、共享内核和桌面静态资源；
-需要安装包下载网络，不调用模型 API。CI 在 Windows/Linux 的 Python 3.10、3.12 上运行。
-这些检查不替代 Oracle 全量官方裁判评分。
+### MCP：桌面 AI 与编码助手
 
-## 与 LongMemEval 的关系（诚信声明）
+安装 `mcp` 依赖，在桌面「接入」页选择目标，或执行：
 
-- 数据与判分协议来自官方 [xiaowu0162/LongMemEval](https://github.com/xiaowu0162/LongMemEval)：
-  `evaluate_qa.py` 的 5 类 grader prompt 逐字引用（`systems/judge_official.py` 顶部注明）；
-- 记忆系统本体（写入/存储/检索/更新/遗忘/读取协议）为**独立设计**，未复用任何开源记忆框架代码；
-  参考过的思路（RAG 混合检索、生成式智能体记忆流、TimeAware 查询剪枝）在 ITERATIONS.md 中标注了取舍；
-- 无任何针对题目的硬编码/特判；检索与读写策略对所有题目统一生效（records 含逐题检索证据，可审计）。
+~~~text
+lmem --config ./state/lmem.json connect status
+lmem --config ./state/lmem.json connect claude-code
+~~~
 
-## 文档索引
+支持 Claude Code、Claude Desktop、Cursor、Codex CLI、OpenCode、Trae、ZCode 和自定义 MCP JSON。接入时合并配置并备份原文件，完成后重启目标 Agent。
+
+通用 MCP 手动配置示例，路径替换为本机绝对路径：
+
+~~~json
+{
+  "mcpServers": {
+    "lmem": {
+      "command": "C:/apps/lmem/.venv/Scripts/python.exe",
+      "args": ["-m", "lmem.mcp_server", "--config", "D:/lmem-state/lmem.json"]
+    }
+  }
+}
+~~~
+
+Linux/macOS 的 `command` 改为实际虚拟环境的 Python 绝对路径。使用 `ENV:` 密钥引用时，确保 Agent 启动的子进程可读取对应环境变量。
+
+核心工具包括 `add_memory`、`search_memory`、`answer_question`、`memory_stats`，另有状态、来源、触达和遗忘工具。自检：
+
+~~~text
+lmem-mcp --config ./state/lmem.json --selfcheck
+~~~
+
+### REST：bot 与后台服务
+
+~~~text
+lmem --config ./state/lmem.json api --host 127.0.0.1 --port 8000
+~~~
+
+访问 `http://127.0.0.1:8000/docs` 查看交互接口。设置 `LMEM_API_TOKEN` 后，业务请求需带 `Authorization: Bearer <token>`，`/health` 保留存活检查。
+
+~~~bash
+curl http://127.0.0.1:8000/health
+curl -X POST http://127.0.0.1:8000/memory/add \
+  -H "Content-Type: application/json" \
+  -d '{"text":"I like jasmine tea.","conversation_id":"bot-demo"}'
+curl -X POST http://127.0.0.1:8000/memory/search \
+  -H "Content-Type: application/json" \
+  -d '{"query":"jasmine tea","k":5}'
+~~~
+
+上例在 Bash 中运行；启用鉴权后增加 Bearer 请求头。PowerShell 示例、systemd 常驻部署与 SSH 访问见 [完整部署手册](docs/安装部署.md)。REST 默认校验本机 Host，远程访问可使用 SSH 端口转发。
+
+### 主动监听：默认关闭
+
+「监听」页需要同时打开 **来源开关** 和 **总开关**。安装 hook 不会自动启用捕获。ZCode 与 Claude Code 支持 hook，其他 Agent 通过 MCP 或 REST 主动上报。监听数据、消费进度和日志属于运行数据，备份时需一并考虑，见 [使用说明书](docs/使用说明书.md)。
+
+## 部署、升级与备份
+
+| 场景 | 做法 |
+|---|---|
+| 个人桌面使用 | 安装 wheel，指定固定 `--config`，在界面设置连接 |
+| Linux 后台服务 | 安装 `mcp,api`，使用 systemd 启动 REST |
+| Gradio 网页 | 安装 `ui,api` 后执行 `lmem … serve --host 127.0.0.1 --port 7860` |
+| 多入口共享记忆 | 指向同一份配置与数据库，变更后重启相关进程 |
+| 更换机器 | 停止写入，复制配置、数据库与监听数据，调整绝对路径及密钥 |
+| 版本升级 | 先备份，在原虚拟环境安装新版 wheel，校验配置后重启 |
+
+源码运行默认数据目录是仓库 `runs/`，wheel 安装默认使用用户应用数据目录。部署时建议显式指定 `LMEM_DATA_DIR` 和 `--config`。平台路径、备份边界及恢复步骤见 [部署手册](docs/安装部署.md)。
+
+## 故障与降级
+
+| 情况 | 系统行为或处理 |
+|---|---|
+| 没有模型或密钥 | 离线规则写入与 BM25 检索 |
+| 主模型失败 | 尝试显式备用；仍失败则规则写入、返回证据并注明生成失败 |
+| 嵌入失败 | 使用 BM25，按配置冷却并重试 |
+| 配置校验失败 | 受限离线运行，尽可能保留合法数据库路径，停用监听和容量驱逐 |
+| 已初始化配置被删除 | 保持离线，不重新启用旧监听授权，需显式修复 |
+| 桌面窗口打不开 | 自动回退浏览器，地址见终端输出 |
+| 数据库损坏、磁盘满或无权限 | 如实报错，需要修复存储环境 |
+
+修复操作先备份损坏原文，再写入离线配置：
+
+~~~text
+lmem --config ./state/lmem.json config repair --force
+~~~
+
+修复后检查数据库路径，重新配置服务和监听授权，再重启相关进程。完整行为见 [可用性与降级](docs/可用性与降级.md)。
+
+<details>
+<summary><strong>常见安装问题</strong></summary>
+
+- **找不到命令**：使用虚拟环境里的完整路径，或激活该环境。
+- **缺少 mcp、fastapi 或 gradio**：向同一虚拟环境安装相应可选依赖。
+- **WebView2 / 图形组件不可用**：使用浏览器模式；无桌面的服务器使用 REST 或 MCP。
+- **查询模型返回 401/403**：核对服务地址、密钥和权限，模型名可以先留空。
+- **模型列表中存在多种用途**：聊天和嵌入需分别选择支持对应接口的模型。
+- **配置修改未生效**：检查所有入口的 `--config`，重新启动系统与独立 Agent。
+- **config init 提示文件已存在**：通过配置页、`config set` 或 `config import` 修改。
+
+</details>
+
+## 测试与重新打包
+
+在源码目录执行：
+
+~~~text
+python -m pip install -e ".[dev,mcp,api]"
+python -m pytest tests -q
+python scripts/build_release.py --output dist/release-0.2.1
+python scripts/check_wheel_install.py --wheel-dir dist/release-0.2.1
+~~~
+
+构建按白名单生成四项产物，排除真实配置、密钥、数据库、监听记录、模型、外部 bot 集成及个人音频素材。安装验证会新建虚拟环境，从仓库外运行 CLI、MCP、桌面 HTTP、共享 JSON 与数据库检查。
+
+工程回归使用离线替身和故障模拟；LongMemEval 模型评测需另备数据与模型服务。[历史评测](docs/历史评测.md) 保留各版本结果和裁判口径。
+
+## 项目结构
+
+~~~text
+src/lmem/
+  settings.py        # JSON 配置、校验、迁移、原子保存与锁
+  runtime.py         # 各入口共享运行时与内核装配
+  desktop.py         # 桌面本地 HTTP 服务与原生窗口
+  cli.py             # 配置、导入、交互与服务启动
+  mcp_server.py      # MCP 工具
+  agent_api.py       # REST API
+  memory/            # 来源、记忆、SQLite 和遗忘
+  webui/             # 桌面静态页面
+  schemas/           # JSON Schema
+systems/             # 检索、嵌入、模型适配与历史策略
+configs/             # 配置示例
+docs/                # 使用、部署、配置与架构
+tests/               # 自动化回归
+scripts/             # 安装、构建与安装验证
+~~~
+
+## 文档导航
 
 | 文档 | 内容 |
 |---|---|
-| [docs/架构设计文档.md](docs/架构设计文档.md) | **架构图、记忆数据模型、写入/更新/检索/遗忘流程、选型理由与已知局限**（交付物 #2） |
-| [docs/接口文档.md](docs/接口文档.md) | 当前接口、共享内核、来源数据、REST/MCP 与评测协议 |
-| [docs/使用说明书.md](docs/使用说明书.md) | **详尽使用说明书**：安装/三种入口/桌面版与Web GUI/Agent接入/记忆管理/模型切换/评测复现/FAQ |
-| [docs/可用性与降级.md](docs/可用性与降级.md) | 通用模型模板、按钮查询、独立嵌入配置、备用服务和故障行为矩阵 |
-| [ITERATIONS.md](ITERATIONS.md) | **每次迭代的技术栈选择理由、被否方案、得分与失败模式** |
-| [research/](research/) | 立项调研（基准/开源仓库/论文/幻觉抑制/harness 设计） |
-| [reports/](reports/) | 评估报告（配置、Overall、分题型、成本、失败模式） |
-| runs/ | 评测产物：`hyp_*.jsonl`（交付格式）、逐题 records、判分明细 |
+| [安装部署](docs/安装部署.md) | 各平台安装、常驻服务、鉴权、远程访问、升级、备份与卸载 |
+| [统一 JSON 配置](docs/统一JSON配置.md) | 字段、优先级、迁移、密钥、修复与配置 API |
+| [使用说明书](docs/使用说明书.md) | 桌面、Gradio、记忆管理、监听与 Agent |
+| [命令手册](docs/命令手册.md) | 全部参数与子命令 |
+| [接口文档](docs/接口文档.md) | Python、MCP 和 REST |
+| [可用性与降级](docs/可用性与降级.md) | 服务模板、模型查询与故障矩阵 |
+| [架构设计文档](docs/架构设计文档.md) | 记忆数据模型与各处理流程 |
+| [发布说明](docs/发布说明.md) | 软件包与构建验证 |
+| [图标设计](docs/图标设计.md) | 艾拉头像、图标文件与生成提示词 |
+| [历史评测](docs/历史评测.md) | LongMemEval Oracle 研究记录 |
 
-## 交付物对照（手册 1.5）
+源代码按 [MIT 许可证](LICENSE) 发布。本项目独立设计记忆系统；LongMemEval 数据和裁判提示的来源见历史评测文档与对应代码。
 
-1. **可运行代码**：本仓库，`run.py` 一键评测 + `lmem` CLI/UI 交互入口
-2. **架构设计文档**：ITERATIONS.md（选型理由/取舍）+ 本 README 架构节
-3. **Oracle JSONL**：`deliverables/`（500 题 `question_id` + `hypothesis`）
-4. **评估报告**：`reports/evaluation_report.md`
-5. **答辩材料**：`答辩材料/`（答辩文档.md / 答辩文档.docx / 答辩PPT.pptx，生成脚本在 `答辩材料/build/`）
+项目头像为《可塑性记忆》艾拉的 AI 生成非官方二创，见 [图标设计](docs/图标设计.md)。
