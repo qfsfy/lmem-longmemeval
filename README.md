@@ -42,7 +42,7 @@ LMem 把对话原文和派生记忆保存在本地 SQLite 中，为 AI 助手提
 
 ### 方式 A：安装干净软件包
 
-把 `lmem-0.2.1-py3-none-any.whl` 放入安装目录。发布产物包括 wheel、源码 ZIP、源码分发包和 SHA-256 清单，见 [发布说明](docs/发布说明.md)。
+把 `lmem-0.2.1-py3-none-any.whl` 放入安装目录。发布产物包括 wheel、源码 ZIP、源码分发包和 SHA-256 清单。
 
 **Windows / PowerShell：**
 
@@ -89,9 +89,9 @@ Windows 首次双击 `LMem桌面版.bat` 会自动安装 MCP 和桌面依赖；`
 | `--with-desktop` | pywebview 原生桌面窗口 |
 | `--with-web` | Gradio 与 REST |
 | `--with-embeddings` | CPU 嵌入依赖，首次启用可能下载模型 |
-| `--dev` | 测试与构建工具 |
+| `--dev` | 构建工具 |
 
-`--data` 和 `--with-gpu-embed` 供评测或本地 GPU 模型使用，普通安装无需选择。全部参数见 [命令手册](docs/命令手册.md)。
+`--data` 和 `--with-gpu-embed` 供本地 GPU 模型或数据迁移使用，普通安装无需选择。完整参数可通过安装脚本的 `--help` 查看。
 
 ## 第一次使用
 
@@ -162,7 +162,7 @@ lmem --config /absolute/path/lmem.json api --port 8000
 | `fallback` | 显式启用的备用模型 |
 | `resilience` | 超时、故障冷却、索引等待与重试 |
 | `memory` | 容量、证据预算、冲突替换、触达与衰减 |
-| `storage` | 数据库路径 |
+| `storage` | 基础数据库路径与记忆空间 |
 | `listener` | 总开关、来源开关和批量入库策略 |
 
 密钥可以写为 `ENV:MY_LLM_KEY`，从启动环境读取。普通查看和导出默认隐藏密钥。脱敏占位符只适合回填同名、同协议、同端点的原连接；迁移到新机器需重新配置密钥或环境变量。
@@ -177,6 +177,19 @@ lmem config schema --output ./lmem.schema.json
 ~~~
 
 桌面配置页提供相同的校验与保存能力，并检测其他进程修改造成的修订冲突。配置 HTTP 接口见 [统一 JSON 配置](docs/统一JSON配置.md)。
+
+## 按记忆空间隔离
+
+个人、工作、项目等记忆可以放入独立空间。旧数据库继续属于 `default`；新空间不会自动继承旧记忆。
+
+~~~text
+lmem --config ./state/lmem.json --space personal ingest "我喜欢茉莉花茶。"
+lmem --config ./state/lmem.json --space work ingest "项目 Alpha 周五发布。"
+lmem --config ./state/lmem.json --space personal chat
+lmem --config ./state/lmem.json spaces
+~~~
+
+JSON 的 `storage.space` 保存默认选择，桌面「配置」页可选择已有空间或填写新空间。CLI、桌面、MCP、REST、Gradio 和 Python 内核均在启动时绑定空间；原文、检索、遗忘、清空及监听队列按空间隔离。详见 [调研与使用说明](docs/记忆空间与隔离.md)。
 
 ## 接入 AI 助手
 
@@ -256,7 +269,7 @@ curl -X POST http://127.0.0.1:8000/memory/search \
 | 没有模型或密钥 | 离线规则写入与 BM25 检索 |
 | 主模型失败 | 尝试显式备用；仍失败则规则写入、返回证据并注明生成失败 |
 | 嵌入失败 | 使用 BM25，按配置冷却并重试 |
-| 配置校验失败 | 受限离线运行，尽可能保留合法数据库路径，停用监听和容量驱逐 |
+| 配置校验失败 | 保留可验证的存储路径和空间并离线运行；身份未知时仅使用不持久化的临时内存库 |
 | 已初始化配置被删除 | 保持离线，不重新启用旧监听授权，需显式修复 |
 | 桌面窗口打不开 | 自动回退浏览器，地址见终端输出 |
 | 数据库损坏、磁盘满或无权限 | 如实报错，需要修复存储环境 |
@@ -267,7 +280,7 @@ curl -X POST http://127.0.0.1:8000/memory/search \
 lmem --config ./state/lmem.json config repair --force
 ~~~
 
-修复后检查数据库路径，重新配置服务和监听授权，再重启相关进程。完整行为见 [可用性与降级](docs/可用性与降级.md)。
+修复后检查数据库路径，重新配置服务和监听授权，再重启相关进程。
 
 <details>
 <summary><strong>常见安装问题</strong></summary>
@@ -282,20 +295,17 @@ lmem --config ./state/lmem.json config repair --force
 
 </details>
 
-## 测试与重新打包
+## 重新打包与安装验证
 
 在源码目录执行：
 
 ~~~text
 python -m pip install -e ".[dev,mcp,api]"
-python -m pytest tests -q
 python scripts/build_release.py --output dist/release-0.2.1
 python scripts/check_wheel_install.py --wheel-dir dist/release-0.2.1
 ~~~
 
 构建按白名单生成四项产物，排除真实配置、密钥、数据库、监听记录、模型、外部 bot 集成及个人音频素材。安装验证会新建虚拟环境，从仓库外运行 CLI、MCP、桌面 HTTP、共享 JSON 与数据库检查。
-
-工程回归使用离线替身和故障模拟；LongMemEval 模型评测需另备数据与模型服务。[历史评测](docs/历史评测.md) 保留各版本结果和裁判口径。
 
 ## 项目结构
 
@@ -312,8 +322,7 @@ src/lmem/
   schemas/           # JSON Schema
 systems/             # 检索、嵌入、模型适配与历史策略
 configs/             # 配置示例
-docs/                # 使用、部署、配置与架构
-tests/               # 自动化回归
+docs/                # 使用、部署、配置与隔离
 scripts/             # 安装、构建与安装验证
 ~~~
 
@@ -322,16 +331,11 @@ scripts/             # 安装、构建与安装验证
 | 文档 | 内容 |
 |---|---|
 | [安装部署](docs/安装部署.md) | 各平台安装、常驻服务、鉴权、远程访问、升级、备份与卸载 |
-| [统一 JSON 配置](docs/统一JSON配置.md) | 字段、优先级、迁移、密钥、修复与配置 API |
 | [使用说明书](docs/使用说明书.md) | 桌面、Gradio、记忆管理、监听与 Agent |
-| [命令手册](docs/命令手册.md) | 全部参数与子命令 |
+| [统一 JSON 配置](docs/统一JSON配置.md) | 字段、优先级、迁移、密钥、修复与配置 API |
+| [记忆空间与隔离](docs/记忆空间与隔离.md) | 调研取舍、空间配置、各入口使用与隔离边界 |
 | [接口文档](docs/接口文档.md) | Python、MCP 和 REST |
-| [可用性与降级](docs/可用性与降级.md) | 服务模板、模型查询与故障矩阵 |
-| [架构设计文档](docs/架构设计文档.md) | 记忆数据模型与各处理流程 |
-| [发布说明](docs/发布说明.md) | 软件包与构建验证 |
-| [图标设计](docs/图标设计.md) | 艾拉头像、图标文件与生成提示词 |
-| [历史评测](docs/历史评测.md) | LongMemEval Oracle 研究记录 |
 
-源代码按 [MIT 许可证](LICENSE) 发布。本项目独立设计记忆系统；LongMemEval 数据和裁判提示的来源见历史评测文档与对应代码。
+源代码按 [MIT 许可证](LICENSE) 发布。本项目独立设计记忆系统。
 
-项目头像为《可塑性记忆》艾拉的 AI 生成非官方二创，见 [图标设计](docs/图标设计.md)。
+项目头像为《可塑性记忆》艾拉的 AI 生成非官方二创。

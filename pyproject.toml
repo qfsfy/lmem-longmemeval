@@ -23,7 +23,7 @@ mcp = ["mcp>=1.0,<2"]
 api = ["fastapi>=0.110", "uvicorn>=0.29"]
 desktop = ["pywebview>=5.0"]
 embeddings = ["fastembed>=0.3", "onnxruntime>=1.17", "tokenizers>=0.19"]
-dev = ["pytest>=8.0", "build>=1.2", "tomli>=2.0; python_version < '3.11'"]
+dev = ["build>=1.2", "tomli>=2.0; python_version < '3.11'"]
 
 [project.scripts]
 lmem = "lmem.cli:main"
@@ -41,12 +41,3 @@ namespaces = false
 
 [tool.setuptools.package-data]
 lmem = ["webui/*", "webui/**/*", "schemas/*.json", "assets/*.ico", "assets/*.png", "assets/fonts/*.ttf", "assets/fonts/*.txt"]
-
-[tool.pytest.ini_options]
-# 门禁收集边界：只收集仓库 tests/；deliverables/ 交付树有自己的同名测试模块，
-# 与 tests/*.py 撞名导致 import file mismatch（12 errors during collection）。
-# 注意：这会排除 deliverables/lmem-clean-2026-10-29/tests/ 独有的
-# test_app_distribution / test_core_audit / test_evaluation_audit 三个模块，
-# 它们不属于默认门禁覆盖，需要时在交付树内单独运行。
-testpaths = ["tests"]
-norecursedirs = ["deliverables"]

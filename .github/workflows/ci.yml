@@ -1,14 +1,9 @@
-name: Core checks and installed wheel
+name: Build and install check
 
 on:
   push:
   pull_request:
   workflow_dispatch:
-    inputs:
-      full_regression:
-        description: Run the full offline regression suite
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -31,23 +26,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '22'
-      - name: Install project and test extras
+      - name: Install project and build tools
         run: python -m pip install -e ".[dev,mcp,api]"
-      - name: Small core regression set
-        if: ${{ !inputs.full_regression }}
-        run: >-
-          python -m pytest -q
-          tests/test_smoke.py
-          tests/test_shared_runtime.py
-          tests/test_oracle_source_protocol.py::test_group_uses_chronology_and_retrieval_with_attempts_and_offsets
-          tests/test_oracle_source_protocol.py::test_cache_restores_contexts_and_pending_runs_are_not_cached
-          tests/test_closure_grounding_evidence.py::test_chinese_note_chunks_are_bounded_and_keep_every_character
-      - name: Full offline regression suite (manual)
-        if: ${{ inputs.full_regression }}
-        run: python -m pytest tests -q
       - name: Build distributable
         run: python -m build --wheel
       - name: Install and exercise wheel outside source checkout

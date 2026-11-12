@@ -7,24 +7,24 @@ include src/lmem/assets/lmem.ico
 include src/lmem/assets/lmem-isla.ico src/lmem/assets/isla-avatar.png
 recursive-include src/lmem/assets/fonts *.ttf OFL-Saira.txt
 recursive-include systems *.py
-recursive-include docs *.md
+include docs/安装部署.md docs/使用说明书.md docs/统一JSON配置.md docs/记忆空间与隔离.md docs/接口文档.md
 include configs/default.yaml configs/lmem.example.json
-recursive-include tests *.py
-include tests/fixtures/stop_transcript_zcode.jsonl
 include scripts/build_release.py scripts/check_wheel_install.py scripts/install.bat scripts/install.sh
 include scripts/start_embed_server.bat scripts/start_embed8b_server.bat scripts/start_local_server.bat
-include scripts/audit_input_oracle.py scripts/audit_source_context.py scripts/smoke_input_oracle.py
-include scripts/sanitize_transcript_fixture.py
 prune runs
 prune data
 prune integrations
 prune tmp
+prune output
 prune rules
 prune research
 prune reports
 prune deliverables
+prune tests
+prune .zcode
 prune tts-assets
 prune 艾拉语音包
+prune 答辩材料
 prune .models
 prune .tools
 global-exclude *.py[cod] __pycache__ *.sqlite3 *.sqlite3-wal *.sqlite3-shm *.gguf *.log .env

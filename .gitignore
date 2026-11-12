@@ -35,3 +35,34 @@ skills-lock.json
 # 本地验证临时目录与旧版交付副本
 .test-*/
 deliverables/lmem-clean-*/
+
+# 本地保留但不再发布的资料（评测、回归、答辩与个人素材）
+/tests/
+/reports/
+/research/
+/deliverables/
+/rules/
+/data/
+/答辩材料/
+/ITERATIONS.md
+/skills-lock.json
+/.zcodeignore
+/docs/历史评测.md
+/docs/图标设计.md
+/docs/命令手册.md
+/docs/架构设计文档.md
+/docs/可用性与降级.md
+/docs/发布说明.md
+/scripts/audit_input_oracle.py
+/scripts/audit_source_context.py
+/scripts/benchmark_input_pipeline.py
+/scripts/smoke_input_oracle.py
+/scripts/smoke_local_qwen_generation.py
+/scripts/smoke_local_qwen_kernel.py
+/scripts/sanitize_transcript_fixture.py
+/output/
+/tmp/
+/tts-assets/
+/艾拉语音包/
+/integrations/
+/examples/
