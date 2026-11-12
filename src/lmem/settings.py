@@ -108,6 +108,13 @@ class ResilienceDocument(_StrictModel):
 
 class StorageDocument(_StrictModel):
     path: Annotated[str, Field(min_length=1)] = "interactive.sqlite3"
+    space: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$", max_length=64)] = "default"
+
+    @field_validator("space", mode="before")
+    @classmethod
+    def valid_space(cls, value):
+        from lmem.spaces import validate_space
+        return validate_space(value)
 
     @field_validator("path")
     @classmethod
@@ -425,7 +432,12 @@ def _offline_recovery(raw=None) -> tuple[dict, tuple[str, ...]]:
             return document, ("Offline recovery preserves the validated storage path; automatic capacity eviction is disabled",)
         except ValidationError:
             pass
-    return document, ("Offline recovery uses the default storage path; automatic capacity eviction is disabled",)
+    # The missing identity might belong to any space. Opening the default
+    # persistent database would disclose or modify unrelated memories.
+    document["storage"]["path"] = ":memory:"
+    return document, ("Storage identity is unknown: temporary in-memory recovery only; "
+                      "writes are not persistent. Repair storage.path and storage.space "
+                      "before resuming normal use; automatic capacity eviction is disabled",)
 
 
 def load_document(path: str | os.PathLike | None = None, env: dict | None = None,

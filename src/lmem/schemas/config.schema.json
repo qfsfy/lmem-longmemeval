@@ -363,6 +363,13 @@
           "minLength": 1,
           "title": "Path",
           "type": "string"
+        },
+        "space": {
+          "default": "default",
+          "maxLength": 64,
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+          "title": "Space",
+          "type": "string"
         }
       },
       "title": "StorageDocument",

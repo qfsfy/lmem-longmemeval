@@ -35,7 +35,11 @@ def _connection_env(memory, *, redact_keys: bool = False) -> dict[str, str]:
             databases = conn.execute("PRAGMA database_list").fetchall()
         store_path = next((row[2] for row in databases
                            if row[1] == "main" and row[2]), None)
-    env = autoconfig.choices_to_env(memory.llm_choice, memory.embed_choice, store_path)
+    # Preserve the base path when the library was used without RuntimeConfig;
+    # exporting the resolved database as a base would nest its space twice.
+    base_path = getattr(store, "base_path", None)
+    env = autoconfig.choices_to_env(memory.llm_choice, memory.embed_choice, base_path or store_path)
+    env["LMEM_SPACE"] = getattr(memory, "space", "default")
     if redact_keys:
         for key, placeholder in (("LMEM_API_KEY", "LMEM_LLM_SECRET"),
                                  ("LMEM_EMBED_API_KEY", "LMEM_EMBED_SECRET")):
@@ -72,7 +76,8 @@ def launch(memory, host: str = "127.0.0.1", port: int = 7860,
     def _stats_md() -> str:
         st = memory.stats()
         by_kind = "、".join(f"{k}×{v}" for k, v in st.get("by_kind", {}).items()) or "空"
-        return (f"**记忆卡** {st['cards']} 张（active {st['active']}）｜ 分型：{by_kind}\n\n"
+        return (f"**记忆空间** {st.get('space', 'default')} ｜ "
+                f"**记忆卡** {st['cards']} 张（active {st['active']}）｜ 分型：{by_kind}\n\n"
                 f"**LLM** {st['llm']} ｜ **嵌入** {st['embed']} ｜ 运行 {st.get('uptime_s', 0)}s")
 
     def _memory_table(query: str = "") -> list:

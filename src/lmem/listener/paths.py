@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import sys
+import hashlib
 from pathlib import Path
 
 _CANDIDATE_ROOT = Path(__file__).resolve().parents[3]
@@ -60,21 +61,23 @@ DEFAULT_ROOT = DEFAULT_STORE.parent / "listener"
 def resolve_listen_root(store_path: str | os.PathLike | None = None,
                         explicit: str | os.PathLike | None = None,
                         env: dict | None = None,
-                        default_store: str | os.PathLike | None = None) -> Path:
-    """解析监听根目录；返回绝对规范化路径，不创建任何目录。"""
+                        default_store: str | os.PathLike | None = None,
+                        space: str = "default") -> Path:
+    """Resolve one space's inbox without creating directories.
+
+    ``store_path`` is the effective (already space-resolved) database path.
+    Explicit/environment inbox roots are partitioned for named spaces. A baked
+    final root is idempotent, so exported MCP settings can use the same resolver.
+    Hooks omit ``space`` and use their baked root verbatim.
+    """
+    from lmem.spaces import validate_space
+    space = validate_space(space)
     env = os.environ if env is None else (env or {})
 
     def _get(key: str) -> str:
         v = env.get(key)
         return v.strip() if isinstance(v, str) else ""
 
-    # ① 显式 root（hook 安装时烘焙的 --listen-root / 调用方显式指定）
-    if explicit is not None and str(explicit).strip():
-        return Path(str(explicit)).expanduser().resolve()
-    # ② 环境变量 root
-    env_root = _get("LMEM_LISTEN_DIR")
-    if env_root:
-        return Path(env_root).expanduser().resolve()
     # ③ store 同级：显式 store_path → env.LMEM_STORE → default_store → 内置默认
     store = None
     if store_path is not None and str(store_path).strip():
@@ -85,7 +88,20 @@ def resolve_listen_root(store_path: str | os.PathLike | None = None,
             store = env_store
         elif default_store is not None and str(default_store).strip():
             store = str(default_store)
-    if store:
-        return (Path(store).expanduser().resolve().parent / "listener").resolve()
-    # ④ 内置默认
-    return (default_store_path(env).parent / "listener").resolve()
+    effective_store = (":memory:" if store == ":memory:" else
+                       str(Path(store or default_store_path(env)).expanduser().resolve()))
+    selected_root = (str(explicit).strip() if explicit is not None else "") or _get("LMEM_LISTEN_DIR")
+    if selected_root:
+        root = Path(selected_root).expanduser().resolve()
+        if space == "default":
+            return root
+        identity = hashlib.sha256(os.path.normcase(effective_store).encode("utf-8")).hexdigest()[:20]
+        # Exports contain the final root; do not append a second partition.
+        if root.parts[-3:] == (".spaces", space, identity):
+            return root
+        return root / ".spaces" / space / identity
+    if effective_store == ":memory:":
+        # Ephemeral stores never consume a durable queue. Keep even diagnostic
+        # files away from the working directory and the persistent default root.
+        return data_root(env) / "ephemeral-listener" / space
+    return (Path(effective_store).parent / "listener").resolve()

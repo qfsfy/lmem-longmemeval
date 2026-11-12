@@ -47,10 +47,12 @@ class _ClosableEmbedder:
         if self._closed:
             raise RuntimeError("Embedder is closed")
 
-    def _init_cache(self) -> None:
+    def _init_cache(self, cache_path=None) -> None:
         try:
-            _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            self._db = sqlite3.connect(str(_CACHE_PATH), check_same_thread=False)
+            selected = _CACHE_PATH if cache_path is None else cache_path
+            if str(selected) != ":memory:":
+                Path(selected).parent.mkdir(parents=True, exist_ok=True)
+            self._db = sqlite3.connect(str(selected), check_same_thread=False)
             self._db.execute(
                 "CREATE TABLE IF NOT EXISTS vec(h TEXT PRIMARY KEY, d INTEGER, v BLOB)")
             self._db.commit()
@@ -283,7 +285,7 @@ class ZhipuEmbedder(_ClosableEmbedder):
 
     def __init__(self, api_key: str, base_url: str = "https://open.bigmodel.cn/api/paas/v4",
                  model: str = "embedding-3", dimensions: int = 1024, *,
-                 timeout_s: float = 15.0, max_attempts: int = 2) -> None:
+                 timeout_s: float = 15.0, max_attempts: int = 2, cache_path=None) -> None:
         super().__init__()
         from openai import OpenAI
         self.model = model
@@ -291,7 +293,7 @@ class ZhipuEmbedder(_ClosableEmbedder):
         self.name = f"{model}-{dimensions}d"
         self._max_attempts = max_attempts
         self._client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout_s, max_retries=0)
-        self._init_cache()
+        self._init_cache(cache_path)
 
     def _hash(self, text: str) -> str:
         return hashlib.md5((self.name + "\x00" + text).encode("utf-8")).hexdigest()
@@ -366,7 +368,7 @@ class LlamaCppEmbedder(_ClosableEmbedder):
     )
 
     def __init__(self, base_url: str | None = None, model: str = "qwen3-embedding-4b", *,
-                 timeout_s: float = 15.0, max_attempts: int = 2) -> None:
+                 timeout_s: float = 15.0, max_attempts: int = 2, cache_path=None) -> None:
         super().__init__()
         import os
         from openai import OpenAI
@@ -381,7 +383,7 @@ class LlamaCppEmbedder(_ClosableEmbedder):
         self.name = f"llamacpp-{model}"
         self._max_attempts = max_attempts
         self._client = OpenAI(base_url=self.base_url, api_key="EMPTY", timeout=timeout_s, max_retries=0)
-        self._init_cache()
+        self._init_cache(cache_path)
 
     def _hash(self, side: str, text: str) -> str:
         return hashlib.md5((self.name + "\x00" + side + "\x00" + text)
@@ -462,7 +464,7 @@ def probe_default_tier() -> str:
     return "none"
 
 
-def make_embedder(backend=None, *, url=None, model=None, api_key=None, timeout_s=15.0):
+def make_embedder(backend=None, *, url=None, model=None, api_key=None, timeout_s=15.0, cache_path=None):
     """Build an explicit embedding choice; default is model-free lexical search.
 
     Historical model-specific choices remain accepted for existing deployments.
@@ -482,15 +484,18 @@ def make_embedder(backend=None, *, url=None, model=None, api_key=None, timeout_s
         if not key:
             raise RuntimeError("EMBED_BACKEND=zhipu 需要 ZHIPU_EMBED_KEY")
         return ZhipuEmbedder(api_key=key, base_url=url or "https://open.bigmodel.cn/api/paas/v4",
-                             model=model or "embedding-3", timeout_s=timeout_s, max_attempts=1)
+                             model=model or "embedding-3", timeout_s=timeout_s, max_attempts=1,
+                             **({"cache_path": cache_path} if cache_path is not None else {}))
     if backend in ("llamacpp", "qwen4b"):
         return LlamaCppEmbedder(base_url=url, model=model or "qwen3-embedding-4b",
-                                timeout_s=timeout_s, max_attempts=1)
+                                timeout_s=timeout_s, max_attempts=1,
+                                **({"cache_path": cache_path} if cache_path is not None else {}))
     if backend == "qwen8b":
         # 8B 档：默认独立端口 8323（可与 4B 并存）；向量与 4B 不同分布，缓存键随 model 名隔离
         url = url or os.environ.get("LLAMACPP_EMBED8B_URL", "http://127.0.0.1:8323/v1")
         return LlamaCppEmbedder(base_url=url, model=model or "qwen3-embedding-8b",
-                                timeout_s=timeout_s, max_attempts=1)
+                                timeout_s=timeout_s, max_attempts=1,
+                                **({"cache_path": cache_path} if cache_path is not None else {}))
     if backend == "small":
         return SubprocessEmbedder(worker_embedder="fastembed", timeout_s=timeout_s)
     if backend == "onnx":

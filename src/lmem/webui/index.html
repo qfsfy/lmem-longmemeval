@@ -33,6 +33,7 @@
         <a href="#/config">配置<small>JSON</small></a>
       </nav>
       <div class="util">
+        <a class="ef-field space-field" id="cmdbar-space" href="#/config">空间 default</a>
         <span class="ef-field" id="cmdbar-status">未启动</span>
         <a class="ef-field listen-field" id="cmdbar-listen" href="#/listen">监听 关闭</a>
         <button class="ef-btn small" type="button" data-theme-toggle>深浅</button>
@@ -42,6 +43,7 @@
     <main>
       <!-- ============================================================ 总览 -->
       <section id="page-overview" class="page">
+        <h1 class="sr-only">记忆总览</h1>
         <div class="board">
           <div class="orbit">
             <figure class="hub">
@@ -72,6 +74,7 @@
                 <li><span>嵌入档位</span><span class="ef-field" id="fig-embed">—</span></li>
                 <li id="li-embedsrv" hidden><span>嵌入服务</span><span class="ef-field" id="fig-embedsrv">—</span></li>
                 <li><span>当前连接</span><span class="ef-field" id="fig-profile">—</span></li>
+                <li><span>记忆空间</span><span class="ef-field" id="fig-space">default</span></li>
                 <li><a class="listen-ledger" href="#/listen"><span>主动监听</span><span class="ef-field" id="fig-listen">关闭</span></a></li>
               </ul>
             </section>
@@ -90,13 +93,25 @@
 
       <!-- ============================================================ 记忆库 -->
       <section id="page-records" class="page" hidden>
+        <header class="page-heading">
+          <div>
+            <span class="ef-eyebrow">// MEMORY RECORDS</span>
+            <h1>记忆库</h1>
+            <p>搜索、核验和维护当前空间中的记忆；导入与自然语言遗忘在需要时展开。</p>
+          </div>
+          <span class="page-heading-meta" id="records-space">当前空间：default</span>
+        </header>
         <section class="ef-panel">
-          <h2><span class="ef-pair"><span class="ef-eyebrow">Records</span><span>记忆库</span></span>
+          <h2><span class="ef-pair"><span class="ef-eyebrow">Manage</span><span>搜索与管理</span></span>
             <span class="ef-field" id="records-count">显示 0 │ 共 0 张</span></h2>
+          <p class="records-start-help" id="records-start-help">
+            <span>启动当前空间后即可查看与管理记忆。</span>
+            <button class="ef-btn small" data-act="start" type="button">启动系统</button>
+          </p>
           <form class="askrow" id="form-search">
-            <input id="search-q" placeholder="关键词 / 短语，回车搜索…" autocomplete="off" />
+            <input id="search-q" aria-label="搜索记忆" placeholder="关键词 / 短语，回车搜索…" autocomplete="off" />
             <button class="ef-btn go" type="submit">搜索</button>
-            <select id="sel-kind" class="ef-btn small" style="padding:.35rem .5rem">
+            <select id="sel-kind" class="ef-btn small" aria-label="记忆类型">
               <option value="">全部类型</option>
               <option value="profile">画像</option>
               <option value="atom">原子</option>
@@ -109,10 +124,13 @@
           <ul class="ef-rows" id="records"></ul>
           <p class="ef-empty" id="records-empty">这里会列出你的每一条记忆：导入会话后自动生成编号、日期与内容。</p>
           <div class="record-detail" id="record-detail" hidden></div>
+          <p class="ef-notice" id="records-notice" data-flag="注意" hidden></p>
         </section>
 
-        <section class="ef-panel">
-          <h2><span class="ef-pair"><span class="ef-eyebrow">Import</span><span>导入</span></span></h2>
+        <details class="ef-panel task-disclosure">
+          <summary><span class="ef-pair"><span class="ef-eyebrow">Import</span><span>导入</span></span>
+            <span class="disclosure-hint">粘贴对话或笔记，添加到当前空间</span></summary>
+          <div class="disclosure-content">
           <form class="ef-form" id="form-ingest">
             <label class="field wide"><span>会话文本</span>
               <textarea id="ingest-text" rows="4"
@@ -122,18 +140,20 @@
               <button class="ef-btn go" type="submit" id="btn-ingest">导入</button>
             </p>
           </form>
-          <p class="ef-notice" id="records-notice" data-flag="注意" hidden></p>
-        </section>
+          </div>
+        </details>
 
-        <section class="ef-panel">
-          <h2><span class="ef-pair"><span class="ef-eyebrow">Forget</span><span>自然语言遗忘</span></span></h2>
+        <details class="ef-panel task-disclosure">
+          <summary><span class="ef-pair"><span class="ef-eyebrow">Forget</span><span>自然语言遗忘</span></span>
+            <span class="disclosure-hint">先预览影响范围，再确认遗忘</span></summary>
+          <div class="disclosure-content">
           <form class="ef-form" id="form-forget">
             <label class="field wide"><span>遗忘请求（软失效可恢复；不物理删除卡）</span>
               <textarea id="forget-request" rows="2"
                 placeholder="例如：忘掉我住在上海这件事 / 忘掉我的旧电话号码"></textarea>
             </label>
             <p class="ef-actions">
-              <select id="forget-type" class="ef-btn small" style="padding:.35rem .5rem">
+              <select id="forget-type" class="ef-btn small" aria-label="遗忘请求类型">
                 <option value="factual">事实类</option>
                 <option value="temporal">时间范围类</option>
                 <option value="replacement">替换类</option>
@@ -143,21 +163,29 @@
           </form>
           <div class="record-detail" id="forget-preview" hidden></div>
           <div id="forget-audit"></div>
-        </section>
+          </div>
+        </details>
       </section>
 
       <!-- ============================================================ 连接 -->
       <section id="page-link" class="page" hidden>
+        <header class="page-heading">
+          <div>
+            <span class="ef-eyebrow">// MODEL CONNECTIONS</span>
+            <h1>连接</h1>
+            <p>管理主模型与检索服务；备用模型和故障恢复参数统一在「配置」页维护。</p>
+          </div>
+          <span class="page-heading-meta" id="active-profile">已保存连接 │ —</span>
+        </header>
         <section class="ef-panel">
-          <h2><span class="ef-pair"><span class="ef-eyebrow">Profiles</span><span>连接配置</span></span>
-            <span class="ef-field" id="active-profile">当前连接 │ —</span></h2>
+          <h2><span class="ef-pair"><span class="ef-eyebrow">Profiles</span><span>模型连接</span></span></h2>
           <p class="ef-actions">
             <button class="ef-btn go" id="btn-new-profile" data-act="new-profile" type="button">新建连接</button>
             <button class="ef-btn" id="btn-start-link" data-act="start" type="button">启动系统</button>
-            <button class="ef-btn" id="btn-test" data-act="test" type="button">测试连接（当前激活）</button>
-            <button class="ef-btn" id="btn-api-status" data-act="api-status" type="button">API 状态</button>
+            <button class="ef-btn" id="btn-test" data-act="test" type="button">测试当前连接</button>
+            <button class="ef-btn" id="btn-api-status" data-act="api-status" type="button">查看降级链状态</button>
           </p>
-          <pre class="log" id="apistatus-log" hidden></pre>
+          <div class="api-report" id="apistatus-log" role="status" aria-live="polite" hidden></div>
           <ul class="ef-rows" id="profiles"></ul>
           <p class="ef-notice" id="link-notice" data-flag="注意" hidden></p>
         </section>
@@ -225,16 +253,125 @@
       </section>
 
       <section id="page-config" class="page" hidden>
+        <header class="page-heading">
+          <div>
+            <span class="ef-eyebrow">// SYSTEM SETTINGS</span>
+            <h1>配置</h1>
+            <p>管理记忆空间、备用模型与故障恢复策略；高级 JSON 仍可用于完整迁移和精细编辑。</p>
+          </div>
+        </header>
+        <section class="ef-panel">
+          <h2><span class="ef-pair"><span class="ef-eyebrow">Memory spaces</span><span>记忆空间</span></span></h2>
+          <p class="intro">按个人、工作或项目分开记忆。CLI、桌面和 MCP 可共享同一空间；原有数据保留在 default。</p>
+          <p class="ef-field space-summary" id="space-status" role="status" aria-live="polite">正在读取记忆空间…</p>
+          <div class="space-controls">
+            <label class="field" for="space-name"><span>选择已有空间，或输入新空间名</span>
+              <input id="space-name" list="space-options" maxlength="64" pattern="[a-z0-9][a-z0-9_\-]{0,63}" placeholder="例如 work 或 project-a" autocomplete="off" aria-describedby="space-help" />
+            </label>
+            <datalist id="space-options"></datalist>
+            <button class="ef-btn go" type="button" id="btn-space-save">保存空间选择</button>
+            <button class="ef-btn" type="button" id="btn-start-config" data-act="start">启动系统</button>
+          </div>
+          <p id="space-help">使用小写字母、数字、下划线或短横线，首位为字母或数字。保存后启动或重启系统应用；新空间首次启动时创建。</p>
+          <p class="ef-field config-path" id="space-store"></p>
+          <p class="ef-notice" id="space-notice" role="status" aria-live="polite" hidden></p>
+        </section>
+
+        <section class="ef-panel" id="fallback-panel">
+          <h2><span class="ef-pair"><span class="ef-eyebrow">Fallback</span><span>备用模型与本地兜底</span></span>
+            <span class="ef-state" id="fallback-config-state">读取中</span></h2>
+          <p class="intro">主模型失败时先尝试备用模型；备用也不可用时，写入继续使用本地规则，回答只返回检索证据。</p>
+          <ol class="resilience-chain" id="fallback-chain" aria-label="模型降级顺序">
+            <li data-chain-step="primary">
+              <span class="chain-number">01</span>
+              <div><b>主模型</b><small id="chain-primary-detail">读取运行状态后显示</small></div>
+              <span class="ef-state" id="chain-primary-state">待检查</span>
+            </li>
+            <li data-chain-step="fallback">
+              <span class="chain-number">02</span>
+              <div><b>备用模型</b><small id="chain-fallback-detail">读取共享配置后显示</small></div>
+              <span class="ef-state" id="chain-fallback-state">未配置</span>
+            </li>
+            <li data-chain-step="local">
+              <span class="chain-number">03</span>
+              <div><b>本地兜底</b><small>规则写入 / 证据返回，不依赖远程模型</small></div>
+              <span class="ef-state" id="chain-local-state">始终可用</span>
+            </li>
+          </ol>
+          <p class="ef-field" id="fallback-runtime-note">嵌入服务不可用时，检索自动退回 BM25。</p>
+          <form class="ef-form structured-config" id="form-fallback">
+            <div class="ef-setting">
+              <label class="switch-row" for="fallback-enabled">
+                <input type="checkbox" role="switch" class="ef-switch" id="fallback-enabled" />
+                <span class="ef-setting-text"><b>启用备用模型</b>
+                  <small>仅在主模型调用失败时切换；成功恢复主模型后自动回到主链路。</small></span>
+              </label>
+            </div>
+            <div class="form-grid two-columns">
+              <label class="field"><span>备用协议</span>
+                <select id="fb-protocol">
+                  <option value="openai">OpenAI 兼容</option>
+                  <option value="anthropic">Anthropic Messages</option>
+                </select>
+              </label>
+              <label class="field"><span>备用模型名</span><input id="fb-model" placeholder="例如 backup-chat" autocomplete="off" /></label>
+            </div>
+            <label class="field"><span>备用 Base URL</span><input id="fb-url" placeholder="https://备用服务地址/v1" autocomplete="off" /></label>
+            <div class="form-grid two-columns">
+              <label class="field"><span>备用密钥</span><input id="fb-key" type="password" placeholder="留空保留原密钥，或使用 ENV:变量名" autocomplete="off" />
+                <small>保存到同一共享 JSON；界面不会回显已保存的明文密钥。</small></label>
+              <label class="check-field"><input id="fb-clear-key" type="checkbox" /><span>清除已保存的备用密钥</span></label>
+            </div>
+            <p class="ef-actions"><button class="ef-btn go" id="btn-fallback-save" type="submit">保存备用模型</button></p>
+          </form>
+          <p class="ef-notice" id="fallback-notice" role="status" aria-live="polite" hidden></p>
+        </section>
+
+        <section class="ef-panel">
+          <h2><span class="ef-pair"><span class="ef-eyebrow">Resilience</span><span>故障恢复参数</span></span></h2>
+          <p class="intro">控制调用超时、失败后的冷却时间，以及向量索引的等待与重试。保存后重新启动系统生效。</p>
+          <form class="ef-form structured-config" id="form-resilience">
+            <div class="form-subsection">
+              <h3><span class="ef-eyebrow">01 / LLM</span> 主模型与备用模型</h3>
+              <div class="form-grid two-columns">
+                <label class="field"><span>调用超时（秒）</span><input id="rs-llm-timeout" type="number" min="0.1" max="600" step="0.1" required /></label>
+                <label class="field"><span>失败冷却（秒）</span><input id="rs-llm-cooldown" type="number" min="0" max="86400" step="1" required /></label>
+              </div>
+            </div>
+            <div class="form-subsection">
+              <h3><span class="ef-eyebrow">02 / EMBEDDING</span> 嵌入与词法检索</h3>
+              <div class="form-grid two-columns">
+                <label class="field"><span>嵌入超时（秒）</span><input id="rs-embedding-timeout" type="number" min="0.1" max="600" step="0.1" required /></label>
+                <label class="field"><span>嵌入失败冷却（秒）</span><input id="rs-embedding-cooldown" type="number" min="0" max="86400" step="1" required /></label>
+              </div>
+            </div>
+            <div class="form-subsection">
+              <h3><span class="ef-eyebrow">03 / INDEX</span> 向量索引</h3>
+              <div class="form-grid three-columns">
+                <label class="field"><span>索引等待（秒）</span><input id="rs-index-wait" type="number" min="0" max="600" step="0.1" required /></label>
+                <label class="field"><span>最短重试间隔（秒）</span><input id="rs-index-retry-min" type="number" min="0.1" max="86400" step="0.1" required /></label>
+                <label class="field"><span>最长重试间隔（秒）</span><input id="rs-index-retry-max" type="number" min="0.1" max="86400" step="0.1" required /></label>
+              </div>
+            </div>
+            <p class="ef-actions"><button class="ef-btn go" id="btn-resilience-save" type="submit">保存恢复参数</button></p>
+          </form>
+          <p class="ef-notice" id="resilience-notice" role="status" aria-live="polite" hidden></p>
+        </section>
+
         <section class="ef-panel">
           <h2><span class="ef-pair"><span class="ef-eyebrow">Shared JSON</span><span>统一配置文件</span></span></h2>
-          <p class="intro">CLI、桌面和 MCP 共用此文件。可编辑连接、嵌入、备用模型、超时与冷却、记忆策略、存储路径及监听策略。模型、记忆与存储配置保存后需重新启动系统；监听开关立即生效。</p>
+          <p class="intro">CLI、桌面和 MCP 共用此文件。日常使用表单即可，完整 JSON 可在高级配置中编辑。</p>
           <p class="ef-field config-path" id="config-path">正在读取配置路径…</p>
           <p class="ef-field" id="config-meta"></p>
+          <details class="task-disclosure config-advanced" id="config-advanced">
+            <summary><span class="ef-pair"><span class="ef-eyebrow">Advanced</span><span>高级配置</span></span>
+              <span class="disclosure-hint">编辑、导入或导出 JSON</span></summary>
+            <div class="disclosure-content">
           <p>已保存的明文密钥以占位符显示，原样保存会保留密钥；填写空字符串会清除。推荐使用 <code>ENV:变量名</code>，这样导出的配置可直接复用。</p>
           <div class="ef-actions">
             <button class="ef-btn" type="button" id="btn-config-reload">重新读取</button>
-            <label class="ef-btn" for="config-import">导入 JSON</label>
-            <input type="file" id="config-import" accept=".json,application/json" hidden />
+            <button class="ef-btn" type="button" id="btn-config-import">导入 JSON</button>
+            <input type="file" id="config-import" accept=".json,application/json" hidden tabindex="-1" aria-hidden="true" />
             <button class="ef-btn" type="button" id="btn-config-export">导出脱敏 JSON</button>
             <button class="ef-btn" type="button" id="btn-config-schema">下载 JSON Schema</button>
           </div>
@@ -244,17 +381,25 @@
           <div class="ef-actions">
             <button class="ef-btn" type="button" id="btn-config-validate">校验文档</button>
             <button class="ef-btn go" type="button" id="btn-config-save">保存配置</button>
-            <button class="ef-btn" type="button" data-act="start">启动 / 重新启动系统</button>
           </div>
+            </div>
+          </details>
           <p class="ef-notice" id="config-notice" role="status" aria-live="polite" hidden></p>
         </section>
       </section>
 
       <!-- ============================================================ 接入 -->
       <section id="page-agents" class="page" hidden>
+        <header class="page-heading">
+          <div>
+            <span class="ef-eyebrow">// AGENT INTEGRATIONS</span>
+            <h1>接入</h1>
+            <p>把当前记忆空间接入常用 Agent，或指定任意标准 MCP 配置文件。</p>
+          </div>
+          <span class="page-heading-meta" id="agents-count">已接入 0 / 7</span>
+        </header>
         <section class="ef-panel">
-          <h2><span class="ef-pair"><span class="ef-eyebrow">Agents</span><span>一键接入</span></span>
-            <span class="ef-field" id="agents-count">已接入 0 / 7</span></h2>
+          <h2><span class="ef-pair"><span class="ef-eyebrow">Agents</span><span>Agent 列表</span></span></h2>
           <p class="intro">接入后可以直接对 Agent 说：「帮我记住我下周三看牙医」「我之前说过养什么宠物吗？」。
             写入前自动备份原配置，只增删 lmem-memory 一项；完成后<b>完全退出并重开</b>该 Agent 生效。
             「未接入（配置文件存在）」= 找到该 Agent 的配置文件但没有我们的条目（可能是曾安装过留下的），
@@ -266,7 +411,7 @@
         <section class="ef-panel">
           <h2><span class="ef-pair"><span class="ef-eyebrow">Custom</span><span>自定义路径</span></span></h2>
           <form class="askrow" id="form-custom">
-            <input id="custom-path" placeholder="任意标准 mcp.json 的完整路径（顶层 mcpServers）" autocomplete="off" />
+            <input id="custom-path" aria-label="MCP 配置文件完整路径" placeholder="任意标准 mcp.json 的完整路径（顶层 mcpServers）" autocomplete="off" />
             <button class="ef-btn go" type="submit">接入</button>
           </form>
           <p class="ef-actions custom-actions">
@@ -279,11 +424,18 @@
 
       <!-- ============================================================ 监听 -->
       <section id="page-listen" class="page" hidden>
+        <header class="page-heading">
+          <div>
+            <span class="ef-eyebrow">// ACTIVE LISTENING</span>
+            <h1>监听</h1>
+            <p>选择对话来源、设置自动入库频率，并检查当前空间的暂存与入库历史。</p>
+          </div>
+          <span class="page-heading-meta" id="listen-state">未开启</span>
+        </header>
         <section class="ef-panel" id="listen-head">
-          <h2><span class="ef-pair"><span class="ef-eyebrow">// Listen</span><span>主动监听</span></span>
-            <span class="ef-field" id="listen-state">未开启</span></h2>
+          <h2><span class="ef-pair"><span class="ef-eyebrow">Privacy</span><span>隐私与数据边界</span></span></h2>
           <p class="ef-facts privacy">
-            <span>原文仅暂存在本机 <code>runs/listener/</code>；达到入库条件时，对话内容会发送给当前连接的模型服务用于抽取记忆。</span>
+            <span>原文仅暂存在当前空间的本机监听目录；达到入库条件时，对话内容会发送给当前连接的模型服务用于抽取记忆。</span>
             <span>归档原文目前会保留，删除监听暂存不等于删除已生成的记忆卡。</span>
             <span>REST 上报一律归入 custom，不采纳调用方填写的 Agent 名称。</span>
             <span>来源开关只是记录偏好，不是调用方认证或安全边界；本机进程可请求本地接口，Host/Origin 校验不等于进程鉴权。</span>
@@ -337,7 +489,7 @@
     </main>
 
     <footer class="statusline">
-      <span id="status-text">选择连接与嵌入档位后点「启动系统」</span>
+      <span id="status-text">正在连接本地服务…</span>
       <span class="ef-field" id="status-date"></span>
     </footer>
 
@@ -356,7 +508,7 @@
     <!-- 新批次完成 toast（P3）：body 级瞬态通知，role=status 不抢焦点 -->
     <div class="ingest-toast" id="ingest-toast" role="status" aria-live="polite" hidden>
       <span class="ingest-toast-flag" id="ingest-toast-flag">入库</span>
-      <span class="ingest-toast-body" id="ingest-toast-body"></span>
+      <button class="ingest-toast-body" id="ingest-toast-body" type="button" aria-label="查看入库历史"></button>
       <span class="ingest-toast-tag" id="ingest-toast-tag" hidden>MOCK</span>
       <button class="ingest-toast-close" id="ingest-toast-close" type="button"
               aria-label="关闭通知">×</button>

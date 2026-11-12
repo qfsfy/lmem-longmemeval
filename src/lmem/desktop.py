@@ -13,10 +13,12 @@ apiprofiles / autoconfig。
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import threading
 import time
 import webbrowser
+from uuid import uuid4
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -58,16 +60,21 @@ class HTTPError(Exception):
 class State:
     """单实例桌面会话：记忆系统 + 配置档。所有请求经一把锁串行。"""
 
-    def __init__(self, store_path: str | None = None, *, config_path=None) -> None:
+    def __init__(self, store_path: str | None = None, *, config_path=None, space=None) -> None:
         self.lock = threading.RLock()
         self._lifecycle_lock = threading.Lock()
         self.memory = None
+        self.memory_revision = uuid4().hex
         # .env 统一走 load_env：CWD 相对与仓库根各读一次（setdefault，不覆盖已有）
         from systems.config import load_env
         load_env()
         load_env(_ROOT / ".env")
         from lmem.runtime import resolve_store_path
+        from lmem.spaces import validate_space
         self._store_override = store_path
+        self._space_override = space if space is not None else os.environ.get("LMEM_SPACE")
+        if self._space_override is not None:
+            self._space_override = validate_space(self._space_override)
         self._legacy_state = apiprofiles._STATE is not None and config_path is None
         self.config_result = None
         self._config_path = config_path
@@ -75,7 +82,9 @@ class State:
         self.store_path = resolve_store_path(store_path)
         self._reload_config()
         if not self._legacy_state:
-            self.store_path = self._runtime_config().store_path
+            self.store_path = self._runtime_config().effective_store_path
+        elif self._space_override not in (None, "default"):
+            raise ValueError("命名记忆空间需要通过 --config 使用共享 JSON 配置")
         if self._legacy_state and not self.profiles:
             p = apiprofiles.default_profile()
             self.profiles = [p]
@@ -88,12 +97,15 @@ class State:
         # 入库经 State 锁委托给当前 memory 实例（依赖注入，listener 不依赖门面）
         from lmem.listener import ListenerService, migration
         from lmem.listener.paths import resolve_listen_root
-        listen_root = resolve_listen_root(store_path=self.store_path,
-                                          env=os.environ)
+        config = None if self._legacy_state else self._runtime_config()
+        listen_root = (config.listen_root() if config is not None else
+                       resolve_listen_root(store_path=self.store_path, env=os.environ))
         self.listen_root = listen_root
         if not self._legacy_state:
             from lmem.listener.config import bind_shared_config
-            bind_shared_config(listen_root, self._config_path)
+            bind_shared_config(listen_root, self._config_path, space=config.space,
+                               store_path=config.effective_store_path,
+                               store_override=config.store_path if self._store_override is not None else None)
             self._reload_config()
         self.migration_result = migration.migrate_listen_config(listen_root)
         self.listener = ListenerService(
@@ -121,7 +133,56 @@ class State:
         from lmem.runtime import RuntimeConfig
         return RuntimeConfig.from_document(
             self.config_result.document, config_path=self.config_result.path,
-            overrides={"store_path": self._store_override})
+            overrides={"store_path": self._store_override, "space": self._space_override})
+
+    def view_revision(self, config=None) -> str:
+        """Bind a browser action to its displayed kernel or unopened target."""
+        with self.lock:
+            if self.memory is not None:
+                return self.memory_revision
+            if config is None and not self._legacy_state:
+                self._reload_config()
+                config = self._runtime_config()
+            target = self.store_path if self._legacy_state else config.effective_store_path
+            selected = "default" if self._legacy_state else config.space
+            return hashlib.sha256(f"{self.memory_revision}\0{selected}\0{target}".encode()).hexdigest()
+
+    def assert_view(self, expected: str | None) -> None:
+        """Call while holding State.lock to keep validation and use atomic."""
+        if expected is not None and expected != self.view_revision():
+            raise HTTPError(409, "记忆空间或运行实例已切换，请刷新后重新操作")
+
+    def spaces_snapshot(self) -> dict:
+        """Describe saved and running space identities without opening databases."""
+        from lmem.spaces import list_spaces
+        with self.lock:
+            self._reload_config()
+            if self._legacy_state:
+                raise HTTPError(409, "记忆空间需要通过 --config 使用共享 JSON 配置")
+            config = self._runtime_config()
+            selected = self.config_result.document["storage"]["space"]
+            running = getattr(self.memory, "space", "default") if self.memory is not None else None
+            return {"spaces": sorted(set(list_spaces(config.store_path)) | {selected, config.space}),
+                    "selected": selected, "effective": config.space, "running": running,
+                    "override": self._space_override, "store_path": config.effective_store_path,
+                    "revision": self.config_result.revision,
+                    "restart_required": bool(running is not None and running != config.space)}
+
+    def select_space(self, body: dict) -> dict:
+        from lmem import settings
+        from lmem.spaces import validate_space
+        selected = validate_space(body.get("space"))
+        revision = body.get("revision")
+        if not isinstance(revision, str) or not revision:
+            raise HTTPError(409, "请先读取记忆空间及配置版本，再保存")
+        with self.lock:
+            if self._legacy_state:
+                raise HTTPError(409, "记忆空间需要通过 --config 使用共享 JSON 配置")
+            if self._space_override is not None and selected != self._space_override:
+                raise HTTPError(409, "本次启动已固定记忆空间，请调整 --space 或 LMEM_SPACE 后重新启动桌面")
+            settings.patch_document({"storage": {"space": selected}}, self._config_path,
+                                    expected_revision=revision)
+            return self.spaces_snapshot()
 
     def config_snapshot(self) -> dict:
         from lmem import settings
@@ -184,6 +245,9 @@ class State:
             active_name = self.active_name
             embed_tier = self.embed_tier
             qa, ingest = self.qa, self.ingest_sessions
+            config = None if self._legacy_state else self._runtime_config()
+            configured_space = config.space if config is not None else "default"
+            memory_revision = self.view_revision(config)
         running = mem is not None
         cards = active = sessions = 0
         by_kind: dict = {}
@@ -201,21 +265,32 @@ class State:
                 pass
         notice = ""
         if not running:
-            notice = "系统未启动：「连接」页选好连接与嵌入档位后，点右上「启动系统」。"
+            notice = "系统未启动：在「连接」页选好连接与嵌入档位后，到「总览」页点击「启动系统」。"
         elif llm == "mock":
             # P2-8（design §3.10 第 1 条）：配置状态，不是入库失败
             notice = "正在使用离线规则（Mock）：可保存和检索记忆；回答以已有证据为准。"
         degradation = []
         if st.get("degraded_to"):
-            degradation.append(f"模型已降级为 {st['degraded_to']}")
+            degraded_label = {"fallback": "备用模型", "rules": "本地规则写入",
+                              "evidence": "仅返回检索证据"}.get(st["degraded_to"], st["degraded_to"])
+            degradation.append(f"模型已降级为{degraded_label}")
         if st.get("embed_status") and st["embed_status"] != "ok":
             degradation.append(f"嵌入暂不可用，已使用 BM25（{st['embed_status']}）")
         if degradation:
             notice = "；".join(filter(None, [notice, *degradation]))
         if self.config_result and self.config_result.diagnostics:
             notice = "；".join(filter(None, [notice, *self.config_result.diagnostics]))
+        persistent = st.get("persistent", self.store_path != ":memory:") if running else (
+            config.effective_store_path != ":memory:" if config is not None else self.store_path != ":memory:")
+        if not persistent:
+            notice = "；".join(filter(None, [notice, "当前为临时内存模式，退出后记忆不会保留，请修复配置后重新启动"]))
         out = {
             "running": running, "cards": cards, "active": active,
+            "memory_revision": memory_revision,
+            "space": getattr(mem, "space", "default") if running else configured_space,
+            "configured_space": configured_space,
+            "space_override": self._space_override,
+            "persistent": persistent,
             "sessions": sessions, "by_kind": by_kind,
             "llm": llm, "embed": embed_running, "embed_tier": embed_tier,
             "embedding": {"base_url": self.embedding.get("base_url", ""),
@@ -337,11 +412,13 @@ class State:
                 st = mem.stats()
                 if self.config_result:
                     from lmem.listener import ListenerService, migration
-                    from lmem.listener.paths import resolve_listen_root
                     from lmem.listener.config import bind_shared_config
-                    store_path = self._runtime_config().store_path
-                    root = resolve_listen_root(store_path=store_path, env=os.environ)
-                    bind_shared_config(root, self._config_path)
+                    config = self._runtime_config()
+                    store_path = config.effective_store_path
+                    root = config.listen_root()
+                    bind_shared_config(root, self._config_path, space=config.space,
+                                       store_path=store_path,
+                                       store_override=config.store_path if self._store_override is not None else None)
                     if root != self.listen_root:
                         migrated = migration.migrate_listen_config(root)
                         listener = ListenerService(
@@ -356,12 +433,16 @@ class State:
                 mem.close()
                 raise
             self.memory = mem
+            self.memory_revision = uuid4().hex
+            if old is not None and getattr(old, "space", "default") != getattr(mem, "space", "default"):
+                self.qa = self.ingest_sessions = 0
             if old is not None:   # 重启：释放旧库连接
                 try:
                     old.close()
                 except Exception:  # noqa: BLE001
                     pass
-            return {"llm": st["llm"], "embed": st["embed"], "cards": st["cards"]}
+            return {"llm": st["llm"], "embed": st["embed"], "cards": st["cards"],
+                    "space": getattr(mem, "space", "default")}
 
     def close(self) -> None:
         # Stop intake before detaching the kernel. The state lock waits for an
@@ -401,11 +482,28 @@ class State:
             self.ingest_sessions += out.get("sessions", 0)
             return out
 
-    def demo(self) -> dict:
+    def demo(self, *, expected_view: str | None = None) -> dict:
         """载入示例记忆：系统未启动时自动用当前连接与档位启动（含嵌入服务）。"""
-        if self.memory is None:
-            self.start()
-        return self.ingest(DEMO_TEXT)
+        # The caller may refer to an unopened target. Validate that identity
+        # before starting, then keep lifecycle ownership through ingestion.
+        # Never stop/join a listener while holding State.lock.
+        with self._lifecycle_lock:
+            with self.lock:
+                self.assert_view(expected_view)
+                needs_start = self.memory is None
+            if not needs_start:
+                with self.lock:
+                    self.assert_view(expected_view)
+                    return self.ingest(DEMO_TEXT)
+            if not self.listener.stop_background():
+                raise HTTPError(409, "监听入库尚未结束，请稍后重试启动")
+            try:
+                with self.lock:
+                    self.assert_view(expected_view)
+                    self._start_locked()
+                    return self.ingest(DEMO_TEXT)
+            finally:
+                self.listener.start_background()
 
     def records(self, query: str = "", kind: str = "") -> dict:
         """管理视图（design §8.3）：显式 include_invalid=True（MANAGE 池，
@@ -413,7 +511,7 @@ class State:
         with self.lock:
             mem = self.memory
             if mem is None:
-                return {"rows": [], "total": 0}
+                return {"rows": [], "total": 0, "memory_revision": self.view_revision()}
             total = mem.store.counts()["cards"]
             if query:
                 hits = mem.search(query, 50, include_invalid=True)
@@ -432,7 +530,8 @@ class State:
                         for c in mem.store.all_cards()[-50:]][::-1]
             if kind:
                 rows = [r for r in rows if r["kind"] == kind]
-            return {"rows": rows, "total": total}
+            return {"rows": rows, "total": total, "space": getattr(mem, "space", "default"),
+                    "memory_revision": self.view_revision()}
 
     def delete_card(self, card_id: str) -> dict:
         """删除派生卡及证据链接；原始会话保留，可另行预览会话清除。"""
@@ -478,13 +577,26 @@ class State:
         with self.lock:
             if self.memory is not None:
                 self.memory.reset()
+                space = getattr(self.memory, "space", "default")
             else:
-                # 未启动也允许清库：直接对持久化文件操作（导入才必须启动）
-                from lmem.memory.store import MemoryStore
-                store = MemoryStore(self.store_path)
-                store.reset()
-                store.close()
-            return {"ok": True}
+                self._reload_config()
+                if not self._legacy_state:
+                    config = self._runtime_config()
+                    memory = config.create_memory(embed_tier="none")
+                    try:
+                        memory.reset()
+                        space = config.space
+                    finally:
+                        memory.close()
+                else:
+                    from lmem.memory.store import MemoryStore
+                    store = MemoryStore(self.store_path)
+                    try:
+                        store.reset()
+                        space = "default"
+                    finally:
+                        store.close()
+            return {"ok": True, "space": space}
 
     # ------------------------------------------------------------ 主动监听
     def _ingest_listened_session(self, session) -> dict:
@@ -950,7 +1062,9 @@ class State:
         with self.lock:
             from systems.health import health_report
             profile = self.active_profile()
-            extra = {} if self._legacy_state else {"fallback": self._runtime_config().fallback}
+            fallback = None if self._legacy_state else self._runtime_config().fallback
+            extra = {} if fallback is None else {
+                "fallback": bool(fallback.enabled and fallback.base_url and fallback.model)}
             r = health_report(profile.protocol, profile.base_url,
                               profile.api_key, profile.model, **extra)
             mem = self.memory.stats() if self.memory else {}
@@ -958,6 +1072,14 @@ class State:
             r["llm_status"] = mem.get("llm_status", "")
             r["embed_summary"] = (f"{mem.get('embed', self.embed_tier)} · "
                                   f"{mem.get('embed_status', '启动后按实际检索报告状态')}")
+            if fallback is not None:
+                # Configuration availability is not a second network probe. Keep
+                # that distinction explicit while returning only JSON primitives.
+                r["fallback"].update({
+                    "enabled": fallback.enabled, "protocol": fallback.protocol,
+                    "base_url": fallback.base_url, "model": fallback.model,
+                    "has_key": bool(fallback.api_key), "probed": False,
+                })
             return r
 
     def test_connection(self) -> dict:
@@ -1070,19 +1192,31 @@ def make_handler() -> type:
                     self._json(STATE.snapshot())
                 elif u.path == "/api/config":
                     self._json(STATE.config_snapshot())
+                elif u.path == "/api/spaces":
+                    self._json(STATE.spaces_snapshot())
                 elif u.path == "/api/config/schema":
                     from lmem.settings import schema_document
                     self._json(schema_document())
                 elif u.path == "/api/records":
                     qs = parse_qs(u.query)
-                    self._json(STATE.records((qs.get("q") or [""])[0],
-                                             (qs.get("kind") or [""])[0]))
+                    with STATE.lock:
+                        STATE.assert_view(self.headers.get("X-LMem-View"))
+                        self._json(STATE.records((qs.get("q") or [""])[0],
+                                                 (qs.get("kind") or [""])[0]))
                 elif u.path == "/api/agents":
                     sts = autoconfig.detect_all()
                     self._json({"agents": sts,
                                 "configured": sum(1 for s in sts if s["configured"])})
                 elif u.path == "/api/listen":
-                    self._json(STATE.listen_overview())
+                    # Lifecycle prevents the queue root changing, without
+                    # keeping State.lock while reading listener diagnostics.
+                    with STATE._lifecycle_lock:
+                        with STATE.lock:
+                            STATE.assert_view(self.headers.get("X-LMem-View"))
+                            revision = STATE.view_revision()
+                        out = STATE.listen_overview()
+                        out["memory_revision"] = revision
+                        self._json(out)
                 elif u.path == "/" or not u.path.startswith("/api/"):
                     rel = "index.html" if u.path in ("", "/") else u.path
                     if rel.startswith("/assets/"):
@@ -1091,6 +1225,8 @@ def make_handler() -> type:
                         self._static(_WEBUI, rel)
                 else:
                     self._error("not found", 404)
+            except HTTPError as e:
+                self._error(str(e), e.code)
             except Exception as e:  # noqa: BLE001
                 self._error(e, 500)
 
@@ -1099,12 +1235,25 @@ def make_handler() -> type:
             if not self._trusted():
                 self._error("forbidden", 403)
                 return
+            memory_lock = None
             try:
                 body = self._body()
+                # Keep the displayed target stable from validation through the
+                # mutation. An old tab/dialog must not act on a replacement kernel.
+                memory_routes = {"/api/ask", "/api/ingest", "/api/reset",
+                                 "/api/records/delete", "/api/records/validity", "/api/session/purge",
+                                 "/api/forget/preview", "/api/forget/confirm", "/api/forget/restore",
+                                 "/api/forget/audit"}
+                if u.path in memory_routes:
+                    memory_lock = STATE.lock
+                    memory_lock.acquire()
+                    STATE.assert_view(self.headers.get("X-LMem-View"))
                 if u.path == "/api/start":
                     self._json(STATE.start())
                 elif u.path == "/api/config":
                     self._json(STATE.save_config(body))
+                elif u.path == "/api/spaces":
+                    self._json(STATE.select_space(body))
                 elif u.path == "/api/config/validate":
                     self._json(STATE.validate_config(body))
                 elif u.path == "/api/ask":
@@ -1120,7 +1269,7 @@ def make_handler() -> type:
                     self._json(STATE.ingest(text, conversation_id=conversation_id)
                                if conversation_id else STATE.ingest(text))
                 elif u.path == "/api/demo":
-                    out = STATE.demo()
+                    out = STATE.demo(expected_view=self.headers.get("X-LMem-View"))
                     self._json(out)
                 elif u.path == "/api/reset":
                     self._json(STATE.reset())
@@ -1209,6 +1358,9 @@ def make_handler() -> type:
                     self._error("配置已被其他进程修改，请重新读取并合并后保存", 409)
                 else:
                     self._error(e, 400)
+            finally:
+                if memory_lock is not None:
+                    memory_lock.release()
 
     return Handler
 
@@ -1235,11 +1387,12 @@ def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="LMem 桌面版 · CLI 共用 JSON 配置")
     parser.add_argument("--config", help="共享 JSON 配置文件路径（也可设 LMEM_CONFIG）")
     parser.add_argument("--store", help="本次运行使用的记忆数据库路径")
+    parser.add_argument("--space", help="固定本次运行的记忆空间（也可设 LMEM_SPACE）")
     args = parser.parse_args(argv)
     global STATE
     if STATE is not None:
         STATE.close()
-    STATE = State(store_path=args.store, config_path=args.config)
+    STATE = State(store_path=args.store, config_path=args.config, space=args.space)
     server = _serve()
     _bound_port[0] = server.server_address[1]
     url = f"http://127.0.0.1:{_bound_port[0]}/"

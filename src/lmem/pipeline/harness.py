@@ -47,6 +47,7 @@ class MemoryHarness:
                 embed=EmbedChoice(tier="none"),
                 backend=backend, owns_backend=True,
                 store_path=self.cfg.store_path or ":memory:",
+                space=self.cfg.space,
                 model_config=self.cfg.flash, harness_config=self.cfg,
                 decay_cfg=load_decay_config(base=self.cfg.retriever.decay),
             )

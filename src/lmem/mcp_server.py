@@ -169,10 +169,11 @@ def main(argv: list[str] | None = None, *, config=None) -> None:
     import argparse
     parser = argparse.ArgumentParser(prog="lmem-mcp")
     parser.add_argument("--config", help="Shared JSON configuration file")
+    parser.add_argument("--space", help="Memory space bound to this MCP process")
     parser.add_argument("--selfcheck", action="store_true")
     args = parser.parse_args(argv)
     _load_repo_env()
-    config = config or RuntimeConfig.load(config_path=args.config)
+    config = config or RuntimeConfig.load({"space": args.space}, config_path=args.config)
     for diagnostic in getattr(config, "diagnostics", ()):
         print(f"[lmem config] {diagnostic}", file=sys.stderr)
     if args.selfcheck:
@@ -199,6 +200,7 @@ def main(argv: list[str] | None = None, *, config=None) -> None:
                 except Exception as e:  # noqa: BLE001
                     health = {"status": "probe_failed", "detail": str(e)[:80]}
             print(_json.dumps({"ok": True, "tools": tools, "cards": st["cards"],
+                               "space": getattr(config, "space", "default"),
                                "llm": st["llm"], "embed": st["embed"],
                                "requested_embed": config.embed_tier,
                                "llm_health": health}, ensure_ascii=False))
@@ -212,7 +214,7 @@ def main(argv: list[str] | None = None, *, config=None) -> None:
 
     # 记忆库默认落在仓库 runs/ 下（与桌面版/CLI 共享同一份记忆），
     # 不依赖 agent 启动时的当前目录；可用 LMEM_STORE 覆盖。
-    default_store = config.store_path
+    default_store = getattr(config, "effective_store_path", config.store_path)
     embed_tier = config.embed_tier
     # Shared kernel handles unavailable embedding services with lexical retrieval.
     # Starting MCP never launches a GPU process or downloads an optional model.
@@ -318,14 +320,16 @@ def _serve_mcp(memory, config, default_store, FastMCP) -> None:
 
     # 主动监听：MCP 侧上报通道（与 hook 写同一个 spool；消费在桌面版/lmem listen）。
     # 根目录与身份都经唯一 resolver / 归一化：LMEM_AGENT 只是归组标签，不是认证。
-    from lmem.listener.paths import resolve_listen_root
     from lmem.listener.config import bind_shared_config, normalize_agent
-    _listen_root = resolve_listen_root(store_path=config.store_path, env=os.environ,
-                                      default_store=default_store)
+    from lmem.listener.paths import resolve_listen_root
+    _listen_root = (config.listen_root() if hasattr(config, "listen_root") else
+                    resolve_listen_root(store_path=config.store_path))
     _listener_binding_error = ""
     if getattr(config, "config_path", None):
         try:
-            bind_shared_config(_listen_root, config.config_path)
+            bind_shared_config(_listen_root, config.config_path, space=config.space,
+                               store_path=config.effective_store_path,
+                               store_override=config.store_path if config.store_overridden else None)
         except Exception as exc:
             # Capture must not fall back to an unrelated legacy authorization.
             # Memory tools remain usable when the listener directory is locked
@@ -395,6 +399,7 @@ def _serve_mcp(memory, config, default_store, FastMCP) -> None:
     def add_memory(text: str, date: str = "", conversation_id: str = "") -> str:
         """写入一条或多条长期记忆；可用 "YYYY-MM-DD | 内容" 指定会话日期。
 
+        仅写入本服务启动时绑定的记忆空间，memory_stats 可查看空间名。
         同一对话的多次写入可传相同 conversation_id，以补全此前的指代；不同对话使用不同值。
 
         返回本次**落库**原子数（atoms_added）与提示；抽取条数（atoms_extracted）
@@ -407,7 +412,7 @@ def _serve_mcp(memory, config, default_store, FastMCP) -> None:
                    if conversation_id else memory.ingest_text(text, date or None))
         except Exception as exc:  # noqa: BLE001 - 暴露给 agent
             return _api_error_text(exc, "写入")
-        msg = (f"已写入 {out['sessions']} 个会话，"
+        msg = (f"空间 {getattr(config, 'space', 'default')}：已写入 {out['sessions']} 个会话，"
                f"落库 {out.get('atoms_added', 0)} 条记忆原子"
                f"（抽取 {out.get('atoms', 0)} 条），"
                f"记忆库现有 {out['cards']} 张卡片。")
@@ -437,7 +442,7 @@ def _serve_mcp(memory, config, default_store, FastMCP) -> None:
         if not rows:
             return "记忆库中没有匹配的记忆。"
         sid = _whitelist.put([r["id"] for r in rows])
-        return _json.dumps({"search_id": sid, "results": [
+        return _json.dumps({"space": getattr(config, "space", "default"), "search_id": sid, "results": [
             {"id": r["id"], "kind": r["kind"], "date": r["date"],
              "content": r["content"], "score": r["score"]} for r in rows
         ]}, ensure_ascii=False)
@@ -521,9 +526,11 @@ def _serve_mcp(memory, config, default_store, FastMCP) -> None:
 
     @mcp.tool()
     def memory_stats() -> str:
-        """返回记忆库统计（卡片数/分型/后端/嵌入档位/LLM 降级状态）。"""
+        """返回当前固定记忆空间及统计；工具调用不能切换空间。"""
         st = memory.stats()
-        out = (f"卡片 {st['cards']} 张（active {st['active']}），"
+        out = (f"空间 {st.get('space', 'default')} · "
+               f"{'持久存储' if st.get('persistent', True) else '临时内存，退出即丢失'}；"
+               f"卡片 {st['cards']} 张（active {st['active']}），"
                f"llm={st['llm']}，embed={st['embed']}")
         if st.get("llm_status") and st["llm_status"] != "ok":
             out += f"，llm_status={st['llm_status'][:80]}"

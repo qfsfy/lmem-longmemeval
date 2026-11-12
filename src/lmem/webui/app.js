@@ -17,6 +17,8 @@ const el = (tag, cls, text) => {
 
 const KIND_CN = { profile: '画像', atom: '原子', fact: '事实', note: '笔记' };
 const PAGE_KEYS = ['overview', 'records', 'link', 'agents', 'listen', 'config'];
+const PAGE_LABELS = { overview: '总览', records: '记忆库', link: '连接',
+  agents: '接入', listen: '监听', config: '配置' };
 const SOURCE_CN = {
   'zcode': 'ZCode（智谱）', 'claude-code': 'Claude Code',
   'claude-desktop': 'Claude 桌面版', 'cursor': 'Cursor', 'codex': 'Codex CLI',
@@ -43,16 +45,58 @@ let lastConnectionOptions = '';
 const modelRequests = { pf: null, em: null };
 let configView = null;
 let configDirty = false;
+let fallbackDirty = false;
+let resilienceDirty = false;
 let configBusy = false;
+let spacesView = null;
+let spaceViewGeneration = 0;
+let activePage = null;
+let statusUntil = 0;
+
+function currentSpace() { return state?.space || 'default'; }
+
+function clearSpaceViews() {
+  spaceViewGeneration += 1;
+  lastRecordsKey = lastRecordsRender = '';
+  lastRecordsCache = { rows: [] };
+  forgetPlan = null;
+  listenData = null;
+  lastListenAgentsKey = lastListenSessionsKey = lastListenHistoryKey = '';
+  lastSeenBatchId = null;
+  for (const selector of ['#records', '#record-detail', '#forget-preview', '#forget-audit',
+                          '#listen-sessions', '#listen-history', '#ingest-toast-body']) {
+    const node = $(selector);
+    if (node) node.replaceChildren();
+  }
+  $('#record-detail').hidden = $('#forget-preview').hidden = true;
+  $('#records-count').textContent = '显示 0 │ 共 0 张';
+  $('#records-empty').hidden = false;
+  $('#listen-sessions-empty').hidden = $('#listen-history-empty').hidden = false;
+  for (const selector of ['#search-q', '#ingest-text', '#forget-request']) $(selector).value = '';
+  notice('#records-notice', '');
+  hideIngestToast();
+}
 
 // ---------------------------------------------------------------- 请求
-async function api(path, body, signal) {
+async function api(path, body, signal, expectedView = state?.memory_revision) {
+  const generation = spaceViewGeneration;
+  const memoryRequest = /^\/api\/(records|session|forget|ask|ingest|demo|reset)(?:\/|\?|$)/.test(path);
+  if (memoryRequest && body !== undefined && !expectedView) {
+    throw new Error('请等待系统状态读取后再操作');
+  }
   const opt = body === undefined
     ? {}
     : { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body) };
+  if ((memoryRequest || path === '/api/listen') && expectedView) {
+    opt.headers = { ...(opt.headers || {}), 'X-LMem-View': expectedView };
+  }
   const r = await fetch(path, { ...opt, signal });
   const data = await r.json().catch(() => ({}));
+  if (generation !== spaceViewGeneration &&
+      /^\/api\/(records|session|forget|ask|ingest|demo|reset|listen)(?:\/|\?|$)/.test(path)) {
+    throw new Error('记忆空间已切换，请重新操作');
+  }
   if (!r.ok || data.error) {
     throw new Error(data.error || `${r.status} ${r.statusText}`);
   }
@@ -60,8 +104,17 @@ async function api(path, body, signal) {
 }
 
 function setStatus(text, busy = false) {
+  document.body.dataset.busy = busy ? '1' : '0';
+  statusUntil = Date.now() + 8000;
   $('#status-text').textContent = text + (busy ? ' …' : '');
   $('#cmdbar-status').textContent = busy ? '忙碌' : (state?.running ? '运行中' : '未启动');
+}
+
+function renderPageStatus() {
+  if (!state || document.body.dataset.busy === '1' || Date.now() < statusUntil) return;
+  $('#status-text').textContent = activePage === 'overview' && state.running
+    ? `记忆卡 ${state.cards} 张 · ${state.active} 活跃 · 就绪`
+    : `${PAGE_LABELS[activePage] || 'LMem'} · ${state.running ? '就绪' : '系统未启动'}`;
 }
 
 function notice(id, text) {
@@ -101,7 +154,7 @@ function uiConfirm(text, { danger = false, title = '确认' } = {}) {
     // Esc（cancel 事件由 fx.js 拦截转 closeDialog）/ 遮罩点击都会走到这里
     dlg.onclose = () => done(value);
     dlg.showModal();
-    okBtn.focus();
+    (danger ? cancelBtn : okBtn).focus();
   });
 }
 
@@ -109,44 +162,172 @@ function uiConfirm(text, { danger = false, title = '确认' } = {}) {
 function route() {
   const key = (location.hash || '#/overview').replace('#/', '');
   const page = PAGE_KEYS.includes(key) ? key : 'overview';
-  for (const k of PAGE_KEYS) $(`#page-${k}`).hidden = k !== page;
+  const changed = activePage !== page;
+  activePage = page;
+  for (const k of PAGE_KEYS) {
+    const section = $(`#page-${k}`);
+    section.hidden = k !== page;
+    section.inert = k !== page;
+  }
   document.querySelectorAll('.ef-cmdbar nav a').forEach((a) => {
-    a.toggleAttribute('aria-current', a.getAttribute('href') === `#/${page}`);
+    if (a.getAttribute('href') === `#/${page}`) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
   });
+  document.title = `${PAGE_LABELS[page]} · LMem`;
+  if (changed) {
+    statusUntil = 0;
+    window.scrollTo(0, 0);
+  }
+  renderPageStatus();
+  if (page === 'overview' && state) renderOverview(state);
   if (page === 'agents') refreshAgents();
   if (page === 'records') loadRecords();
   if (page === 'listen') refreshListen();
-  if (page === 'config' && !configView && !configBusy) readConfig();
+  if (page === 'config' && !configBusy) {
+    if (!configView) readConfig();
+    else readSpaces();
+  }
 }
 window.addEventListener('hashchange', route);
+
+function renderConfigMeta(out) {
+  $('#config-path').textContent = out.path;
+  $('#config-meta').textContent = `来源 ${out.source} │ ${out.valid ? '配置有效' : '配置无效，已离线降级'}${out.restart_required ? ' │ 重新启动系统后应用新配置' : ''}`;
+}
+
+const RESILIENCE_INPUTS = {
+  llm_timeout_s: '#rs-llm-timeout', llm_cooldown_s: '#rs-llm-cooldown',
+  embedding_timeout_s: '#rs-embedding-timeout', embedding_cooldown_s: '#rs-embedding-cooldown',
+  index_wait_s: '#rs-index-wait', index_retry_min_s: '#rs-index-retry-min',
+  index_retry_max_s: '#rs-index-retry-max',
+};
+
+function configHasDraft() { return configDirty || fallbackDirty || resilienceDirty; }
+
+function renderConfigForms(out) {
+  const doc = out.document || {};
+  if (!fallbackDirty) {
+    const fallback = doc.fallback || {};
+    $('#fallback-enabled').checked = fallback.enabled === true;
+    $('#fb-protocol').value = fallback.protocol || 'openai';
+    $('#fb-url').value = fallback.base_url || '';
+    $('#fb-model').value = fallback.model || '';
+    $('#fb-key').value = '';
+    $('#fb-clear-key').checked = false;
+  }
+  if (!resilienceDirty) {
+    const resilience = doc.resilience || {};
+    for (const [key, selector] of Object.entries(RESILIENCE_INPUTS)) {
+      $(selector).value = resilience[key] ?? '';
+    }
+  }
+}
 
 function showConfig(out) {
   configView = out;
   configDirty = false;
   $('#config-document').value = JSON.stringify(out.document, null, 2);
-  $('#config-path').textContent = out.path;
-  $('#config-meta').textContent = `来源 ${out.source} · ${out.valid ? '配置有效' : '配置无效，已离线降级'}${out.restart_required ? ' · 重新启动系统后应用新配置' : ''}`;
+  renderConfigMeta(out);
+  renderConfigForms(out);
   $('#config-repair-field').hidden = out.valid;
   $('#config-repair').checked = false;
+  if (!out.valid) $('#config-advanced').open = true;
   notice('#config-notice', (out.diagnostics || []).join('\n'));
+  if (state) renderFallbackChain(state);
 }
 
-async function configAction(action) {
+async function configAction(action, target = '#config-notice') {
   if (configBusy) return;
   configBusy = true;
-  const controls = [...$('#page-config').querySelectorAll('button, input, textarea')];
+  const controls = [...$('#page-config').querySelectorAll('button, input, select, textarea')];
+  const previouslyDisabled = controls.map(control => control.disabled);
   controls.forEach(control => { control.disabled = true; });
   try { await action(); }
-  catch (err) { notice('#config-notice', err.message); }
+  catch (err) { notice(target, err.message); }
   finally {
-    controls.forEach(control => { control.disabled = false; });
+    controls.forEach((control, index) => { control.disabled = previouslyDisabled[index]; });
     configBusy = false;
   }
 }
 
 async function readConfig() {
-  if (configDirty && !(await uiConfirm('重新读取会放弃编辑器中尚未保存的修改，继续？'))) return;
-  await configAction(async () => showConfig(await api('/api/config')));
+  if (configHasDraft() && !(await uiConfirm('重新读取会放弃表单和 JSON 编辑器中尚未保存的修改，继续？'))) return;
+  fallbackDirty = resilienceDirty = false;
+  await configAction(async () => {
+    showConfig(await api('/api/config'));
+    await readSpaces();
+  });
+}
+
+function structuredDocument(update) {
+  if (!configView) throw new Error('请先读取共享配置');
+  if (!configView.valid) throw new Error('共享配置无效，请先在高级 JSON 中修复');
+  if (configDirty) throw new Error('JSON 编辑器有未保存修改，请先保存或重新读取');
+  const draft = JSON.parse(JSON.stringify(configView.document));
+  update(draft);
+  return draft;
+}
+
+async function saveStructuredConfig(kind, document, successText) {
+  const target = kind === 'fallback' ? '#fallback-notice' : '#resilience-notice';
+  await configAction(async () => {
+    const out = await api('/api/config', { document, revision: configView.revision });
+    if (kind === 'fallback') fallbackDirty = false;
+    else resilienceDirty = false;
+    showConfig(out);
+    await readSpaces({ preserveNotice: true });
+    notice(target, successText);
+    await refresh();
+  }, target);
+}
+
+function renderFallbackChain(st) {
+  const fallback = configView?.document?.fallback || {};
+  const configured = !!(fallback.enabled && fallback.base_url && fallback.model);
+  const degraded = st?.degraded_to || '';
+  $('#chain-primary-detail').textContent = st?.running
+    ? `${st.active_profile || '未选择连接'} │ ${st.llm || '—'}` : '系统尚未启动';
+  $('#chain-primary-state').textContent = !st?.running ? '未启动'
+    : degraded ? '已降级' : st.llm === 'mock' ? '离线规则' : '主链路';
+  $('#chain-fallback-detail').textContent = fallback.model
+    ? `${fallback.protocol || 'openai'} │ ${fallback.model}` : '尚未填写备用连接';
+  $('#chain-fallback-state').textContent = degraded === 'fallback' ? '使用中'
+    : configured ? '已配置' : fallback.enabled ? '待补充' : '未启用';
+  $('#chain-local-state').textContent = degraded === 'rules' ? '规则写入中'
+    : degraded === 'evidence' ? '证据返回中' : '始终可用';
+  $('#fallback-config-state').textContent = configured ? '已启用' : fallback.enabled ? '配置不完整' : '未启用';
+  document.querySelectorAll('[data-chain-step]').forEach(step => {
+    const name = step.dataset.chainStep;
+    const current = (name === 'primary' && st?.running && !degraded) ||
+      (name === 'fallback' && degraded === 'fallback') ||
+      (name === 'local' && ['rules', 'evidence'].includes(degraded));
+    step.classList.toggle('is-current', current);
+  });
+  const degradationText = {
+    fallback: '当前正在使用备用模型。', rules: '当前写入已降级为本地规则。',
+    evidence: '当前回答仅返回检索证据。',
+  }[degraded] || '主链路可用时不会调用备用模型。';
+  const embedText = st?.embed_status && st.embed_status !== 'ok'
+    ? ` 嵌入当前退回 BM25（${st.embed_status}）。` : ' 嵌入不可用时自动退回 BM25。';
+  $('#fallback-runtime-note').textContent = degradationText + embedText;
+}
+
+async function readSpaces({ preserveNotice = false } = {}) {
+  try {
+    const out = await api('/api/spaces');
+    spacesView = out;
+    $('#space-name').value = out.selected;
+    $('#space-options').replaceChildren(...out.spaces.map(name => {
+      const option = el('option'); option.value = name; return option;
+    }));
+    $('#space-status').textContent = `当前运行：${out.running || '未启动'} · 配置选中：${out.selected}` +
+      (out.override ? ` · 本次启动固定：${out.override}` : '') +
+      (out.restart_required ? ' · 重启系统后切换' : '');
+    $('#space-store').textContent = out.store_path === ':memory:'
+      ? '临时内存模式：配置身份无法确认或显式使用临时库，退出后数据不保留。'
+      : `下次启动使用的数据库：${out.store_path}`;
+    if (!preserveNotice) notice('#space-notice', '');
+  } catch (err) { notice('#space-notice', err.message); }
 }
 
 function downloadJson(name, document) {
@@ -160,8 +341,38 @@ function downloadJson(name, document) {
 }
 
 function bindConfig() {
+  $('#space-name').addEventListener('input', event => {
+    event.currentTarget.removeAttribute('aria-invalid');
+    notice('#space-notice', '');
+  });
+  $('#btn-space-save').onclick = async () => {
+    if (configHasDraft()) {
+      notice('#space-notice', '配置表单或 JSON 有未保存修改，请先保存或重新读取，再选择空间。'); return;
+    }
+    const button = $('#btn-space-save');
+    button.disabled = true;
+    try {
+      if (!spacesView) throw new Error('请先重新读取配置');
+      const input = $('#space-name');
+      const selectedSpace = input.value.trim();
+      if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(selectedSpace)) {
+        input.setAttribute('aria-invalid', 'true');
+        input.focus();
+        throw new Error('空间名需以小写字母或数字开头，只能包含小写字母、数字、下划线或短横线，长度 1–64 位');
+      }
+      input.removeAttribute('aria-invalid');
+      const out = await api('/api/spaces', { space: selectedSpace,
+                                            revision: spacesView.revision });
+      showConfig(await api('/api/config'));
+      await readSpaces();
+      notice('#space-notice', `已保存空间 ${out.selected}。点击旁边的「启动系统」或「重启并应用」生效。`);
+      await refresh();
+    } catch (err) { notice('#space-notice', err.message); }
+    finally { button.disabled = false; }
+  };
   $('#config-document').addEventListener('input', () => { configDirty = true; });
   $('#btn-config-reload').onclick = readConfig;
+  $('#btn-config-import').onclick = () => $('#config-import').click();
   $('#config-import').onchange = async (event) => {
     const file = event.target.files[0];
     if (!file) return;
@@ -173,6 +384,7 @@ function bindConfig() {
       const documentText = (await file.text()).replace(/^\uFEFF/, '');
       await api('/api/config/validate', { document_text: documentText });
       $('#config-document').value = documentText;
+      $('#config-advanced').open = true;
       configDirty = true;
       notice('#config-notice', '已导入并校验，通过「保存配置」写入共享文件。');
     });
@@ -189,6 +401,7 @@ function bindConfig() {
       replace_invalid: $('#config-repair').checked,
     });
     showConfig(out);
+    await readSpaces();
     notice('#config-notice', '已保存共享 JSON。模型与存储配置在重新启动系统后生效；CLI / MCP 在下次启动时读取。');
     await refresh();
   });
@@ -200,6 +413,56 @@ function bindConfig() {
   $('#btn-config-schema').onclick = () => configAction(async () => {
     downloadJson('lmem.schema.json', await api('/api/config/schema'));
   });
+
+  for (const selector of ['#fallback-enabled', '#fb-protocol', '#fb-url', '#fb-model', '#fb-key', '#fb-clear-key']) {
+    $(selector).addEventListener('input', () => { fallbackDirty = true; notice('#fallback-notice', ''); });
+    $(selector).addEventListener('change', () => { fallbackDirty = true; });
+  }
+  $('#form-fallback').onsubmit = async (event) => {
+    event.preventDefault();
+    const enabled = $('#fallback-enabled').checked;
+    const baseUrl = $('#fb-url').value.trim();
+    const model = $('#fb-model').value.trim();
+    if (enabled && (!baseUrl || !model)) {
+      notice('#fallback-notice', '启用备用模型前，请填写备用 Base URL 和模型名。'); return;
+    }
+    const apiKey = $('#fb-key').value.trim();
+    if (apiKey && $('#fb-clear-key').checked) {
+      notice('#fallback-notice', '填写新密钥与清除已存密钥不能同时选择。'); return;
+    }
+    let document;
+    try {
+      document = structuredDocument(draft => {
+        draft.fallback = {
+          ...draft.fallback, enabled, protocol: $('#fb-protocol').value,
+          base_url: baseUrl, model,
+          api_key: $('#fb-clear-key').checked ? '' : apiKey || draft.fallback.api_key || '',
+        };
+      });
+    } catch (error) { notice('#fallback-notice', error.message); return; }
+    await saveStructuredConfig('fallback', document,
+      '备用模型配置已保存。重新启动系统后生效；此处的“已配置”不代表备用端点已通过网络探测。');
+  };
+
+  for (const selector of Object.values(RESILIENCE_INPUTS)) {
+    $(selector).addEventListener('input', () => { resilienceDirty = true; notice('#resilience-notice', ''); });
+  }
+  $('#form-resilience').onsubmit = async (event) => {
+    event.preventDefault();
+    if (!event.currentTarget.reportValidity()) return;
+    const values = Object.fromEntries(Object.entries(RESILIENCE_INPUTS)
+      .map(([key, selector]) => [key, Number($(selector).value)]));
+    if (values.index_retry_max_s < values.index_retry_min_s) {
+      notice('#resilience-notice', '最长重试间隔不能小于最短重试间隔。');
+      $('#rs-index-retry-max').focus(); return;
+    }
+    let document;
+    try {
+      document = structuredDocument(draft => { draft.resilience = values; });
+    } catch (error) { notice('#resilience-notice', error.message); return; }
+    await saveStructuredConfig('resilience', document,
+      '故障恢复参数已保存。重新启动系统后生效；监听策略不受影响。');
+  };
 }
 
 // ---------------------------------------------------------------- 渲染
@@ -281,8 +544,59 @@ function warnText(w) {
   return s ? `⚠ ${s}` : '';
 }
 
-function renderState(st) {
-  state = st;
+function renderApiReport(r) {
+  const box = $('#apistatus-log');
+  const grid = el('div', 'api-report-grid');
+  const addRow = (number, title, detail, status, attention = false) => {
+    const row = el('section', `api-status-row${attention ? ' is-attention' : ''}`);
+    row.append(el('span', 'chain-number', number));
+    const content = el('div');
+    content.append(el('b', '', title), el('p', '', detail || '—'));
+    row.append(content, el('span', 'ef-state', status));
+    grid.append(row);
+  };
+  const fallback = r.fallback || {};
+  const degraded = r.degraded_to || '';
+  const healthLabel = {
+    ok: '可用', rate_limited: '限流中', insufficient_balance: '余额不足',
+    auth_error: '密钥无效', model_error: '模型或参数错误',
+    network_error: '网络不通', not_configured: '未配置',
+  }[r.llm?.status] || '需检查';
+  const mainConnection = [r.llm?.backend, r.llm?.model]
+    .filter((value, index, values) => value && values.indexOf(value) === index).join(' │ ');
+  const llmAttention = !!degraded || !['ok', 'not_configured'].includes(r.llm?.status || 'ok');
+  addRow('01', '主模型', `${healthLabel}${mainConnection ? ` │ ${mainConnection}` : ''}`,
+    degraded ? '已降级' : r.llm?.status === 'ok' ? '可用' : '需检查', llmAttention);
+  const fallbackDetail = fallback.enabled
+    ? `${fallback.protocol || 'openai'} │ ${fallback.model || '未填写模型'}${fallback.available ? ' │ 已配置，未单独探测' : ' │ 配置不完整'}`
+    : '未启用；主模型失败后直接进入本地兜底';
+  addRow('02', '备用模型', fallbackDetail,
+    degraded === 'fallback' ? '使用中' : fallback.available ? '已配置' : '未启用', degraded === 'fallback');
+  const localText = degraded === 'rules' ? '当前使用本地规则写入记忆'
+    : degraded === 'evidence' ? '当前仅返回检索证据，不声称模型生成成功'
+      : '主模型与备用模型不可用时，规则写入 / 证据返回';
+  addRow('03', '本地兜底', localText,
+    ['rules', 'evidence'].includes(degraded) ? '使用中' : '始终可用', ['rules', 'evidence'].includes(degraded));
+  addRow('04', '检索降级', r.embed_summary || 'BM25 词法检索始终可用',
+    r.embed_summary?.includes('ok') ? '可用' : 'BM25 可用');
+  const notes = el('div', 'api-report-notes');
+  if (degraded) {
+    const label = { fallback: '备用模型', rules: '本地规则', evidence: '检索证据' }[degraded] || degraded;
+    notes.append(el('p', 'ef-notice', `当前降级：${label}${r.llm_status ? ` │ ${String(r.llm_status).slice(0, 100)}` : ''}`));
+  }
+  const tip = {
+    rate_limited: '限流中：等待重置；期间写入自动走备用模型或本地规则。',
+    insufficient_balance: '余额不足：请充值或更换密钥。',
+    auth_error: '密钥无效：请检查连接配置中的密钥。',
+    network_error: '网络不通：检查代理或防火墙；写入会自动降级。',
+    model_error: '模型名错误：在编辑连接中查询并选择模型。',
+    not_configured: '配置不完整：填写服务地址与模型，或选择离线规则。',
+  }[r.llm?.status];
+  if (tip) notes.append(el('p', 'api-report-tip', tip));
+  box.replaceChildren(grid, notes);
+}
+
+function renderOverview(st) {
   fig('#fig-cards', st.cards);
   fig('#fig-active', st.active);
   fig('#fig-sessions', st.sessions);
@@ -291,6 +605,7 @@ function renderState(st) {
   $('#fig-llm').textContent = st.running ? st.llm : '未启动';
   $('#fig-embed').textContent = st.running ? st.embed : '未启动';
   $('#fig-profile').textContent = st.active_profile;
+  $('#fig-space').textContent = currentSpace();
   const srv = document.getElementById('li-embedsrv');
   if (st.embed_server === null || st.embed_server === undefined) {
     srv.hidden = true;
@@ -300,22 +615,38 @@ function renderState(st) {
       ? '在线' : '离线（启动时自动拉起）';
   }
   $('#fig-start-hint').textContent = `连接 ${st.active_profile} │ 档位 ${st.embed_tier}`;
-  $('#active-profile').textContent = `当前连接 │ ${st.active_profile}`;
+  notice('#overview-notice', st.notice_overview || '');
+  drawDialIfNeeded(st);
+}
+
+function renderState(st) {
+  if (state && (currentSpace() !== (st.space || 'default') ||
+      state.memory_revision !== st.memory_revision)) clearSpaceViews();
+  state = st;
+  if (activePage === 'overview') renderOverview(st);
+  const pendingSpace = st.running && st.configured_space !== currentSpace();
+  $('#cmdbar-space').textContent = `空间 ${currentSpace()}`;
+  $('#cmdbar-space').title = pendingSpace
+    ? `当前运行 ${currentSpace()}；已保存 ${st.configured_space}，重启后切换`
+    : `当前空间：${currentSpace()}。点击管理空间。`;
+  $('#records-space').textContent = `当前空间：${currentSpace()}` +
+    (pendingSpace ? ` · 已保存 ${st.configured_space}，重启后切换` : '');
+  $('#records-start-help').hidden = st.running;
+  $('#active-profile').textContent = `已保存连接 │ ${st.active_profile || '未选择'}`;
   renderConnectionOptions(st);
+  renderFallbackChain(st);
   $('#btn-start').textContent = st.running ? '重启系统' : '启动系统';
   $('#btn-start-link').textContent = st.running ? '重启系统' : '启动系统';
-  const dataKey = JSON.stringify([st.running, st.cards, st.active, st.sessions]);
+  $('#btn-start-config').textContent = st.running ? '重启并应用' : '启动系统';
+  const dataKey = JSON.stringify([st.space, st.running, st.cards, st.active, st.sessions]);
   if (dataKey !== lastRecordsKey) {
     lastRecordsKey = dataKey;
     if (location.hash === '#/records') loadRecords($('#search-q').value.trim());
   }
-  $('#cmdbar-status').textContent = st.running ? '运行中' : '未启动';
-  if (st.running && document.body.dataset.busy !== '1')
-    $('#status-text').textContent = `记忆卡 ${st.cards} 张 · ${st.active} 活跃 · 就绪`;
-  notice('#overview-notice', st.notice_overview || '');
+  $('#cmdbar-status').textContent = document.body.dataset.busy === '1' ? '忙碌' : (st.running ? '运行中' : '未启动');
+  renderPageStatus();
   renderListenBrief(st.listen);
   if (st.listen && st.listen.latest_batch) noticeIngestBatch(st.listen.latest_batch);
-  drawDialIfNeeded(st);
   renderProfiles(st);
 }
 
@@ -509,35 +840,56 @@ async function queryModels(kind) {
 
 // ---------------------------------------------------------------- 动作
 async function refresh() {
+  const generation = spaceViewGeneration;
   try {
-    renderState(await api('/api/state'));
+    const snapshot = await api('/api/state');
+    if (generation !== spaceViewGeneration) return;
+    renderState(snapshot);
     lastListenOkAt = Date.now();
   } catch (e) { /* 轮询失败静默，下一轮重试 */ }
 }
 
 async function startSystem() {
   if (startingInFlight) return;
-  if (state?.running &&
-      !(await uiConfirm('系统已在运行，重启以应用新配置？'))) return;
   startingInFlight = true;
-  const buttons = [$('#btn-start'), $('#btn-start-link')];
+  const buttons = [...document.querySelectorAll('[data-act="start"]')];
   buttons.forEach(button => { button.disabled = true; button.setAttribute('aria-busy', 'true'); });
-  setStatus('启动中', true);
   try {
+    if (configHasDraft()) {
+      if (configDirty) $('#config-advanced').open = true;
+      notice('#config-notice', '配置表单或 JSON 编辑器有未保存的修改。请先保存或重新读取，再启动系统。');
+      setStatus('配置有未保存修改，请先到配置页保存或重新读取');
+      return;
+    }
+    if (state?.running &&
+        !(await uiConfirm(`当前空间 ${currentSpace()}，重启后使用 ${state.configured_space || currentSpace()}。确认应用新配置？`))) return;
+    clearSpaceViews();
+    setStatus('启动中', true);
     const out = await api('/api/start', {});
     notice('#overview-notice',
-      `系统就绪（${out.llm} / ${out.embed}，记忆卡 ${out.cards} 张）。` +
+      `空间 ${out.space || 'default'} 已就绪（${out.llm} / ${out.embed}，记忆卡 ${out.cards} 张）。` +
       '到「记忆库」页导入记忆；对话请通过接入的 Agent 进行（「接入」页）。');
-    setStatus(`记忆卡 ${out.cards} 张 · 就绪`);
+    setStatus(`空间 ${out.space || 'default'} 已就绪`);
     notice('#link-notice', `系统已启动：${out.llm} / ${out.embed}。`);
+    notice('#space-notice', `空间 ${out.space || 'default'} 已启动。`);
   } catch (e) {
     notice('#overview-notice', `启动失败：${e.message}`);
     notice('#link-notice', `启动失败：${e.message}`);
+    notice('#space-notice', `启动失败：${e.message}`);
     setStatus('启动失败');
   } finally {
     startingInFlight = false;
     buttons.forEach(button => { button.disabled = false; button.removeAttribute('aria-busy'); });
-    refresh();
+    await refresh();
+    if (configView) {
+      try {
+        const out = await api('/api/config');
+        // A draft keeps its original revision for conflict detection.
+        if (configDirty) renderConfigMeta(out);
+        else showConfig(out);
+      } catch (e) { notice('#config-notice', `配置状态读取失败：${e.message}`); }
+      await readSpaces({ preserveNotice: true });
+    }
   }
 }
 
@@ -549,6 +901,7 @@ async function loadRecords(query, force) {
     if (query) params.set('q', query);
     if (kind) params.set('kind', kind);
     const out = await api(`/api/records${params.toString() ? '?' + params : ''}`);
+    if (out.space && out.space !== currentSpace()) return;
     const rk = JSON.stringify([query, out.total, out.rows.length,
       out.rows[0] && out.rows[0].id,
       out.rows[out.rows.length - 1] && out.rows[out.rows.length - 1].id]);
@@ -649,7 +1002,7 @@ function renderForgetPreview(out) {
   if (out.status === 'dry_run' || out.status === 'needs_confirmation') {
     forgetPlan = out;
     const head = el('div', 'ef-field',
-      `匹配 ${out.selected.length} 张卡（候选 ${out.n_candidates || '—'}，置信度 ${out.confidence ?? '—'}）。确认后软失效，可随时恢复：`);
+      `空间 ${currentSpace()}：匹配 ${out.selected.length} 张卡（候选 ${out.n_candidates || '—'}，置信度 ${out.confidence ?? '—'}）。确认后软失效，可随时恢复：`);
     const list = el('div');
     (out.selected || []).forEach(s => {
       const row = el('div');
@@ -680,13 +1033,15 @@ function renderForgetPreview(out) {
 
 async function confirmForget() {
   if (!forgetPlan) return;
+  const plan = forgetPlan;
+  const view = state?.memory_revision;
   const ids = [...document.querySelectorAll('#forget-preview input[data-fid]')]
     .filter(cb => cb.checked).map(cb => cb.dataset.fid);
   if (!ids.length) { notice('#records-notice', '请至少勾选一张卡。'); return; }
-  if (!(await uiConfirm(`软失效 ${ids.length} 张记忆卡？（可从记忆库列表恢复）`, { danger: true }))) return;
+  if (!(await uiConfirm(`在空间 ${currentSpace()} 中软失效 ${ids.length} 张记忆卡？（可从记忆库列表恢复）`, { danger: true }))) return;
   try {
     const out = await api('/api/forget/confirm',
-      { token: forgetPlan.token, approved_ids: ids, approval_hash: forgetPlan.approval_hash });
+      { token: plan.token, approved_ids: ids, approval_hash: plan.approval_hash }, undefined, view);
     const box = $('#forget-preview');
     box.hidden = false;
     box.replaceChildren(el('div', '',
@@ -701,7 +1056,7 @@ async function loadForgetAudit() {
   const box = $('#forget-audit');
   if (!box) return;
   try {
-    const out = await api('/api/forget/audit');
+    const out = await api('/api/forget/audit', {});
     const rows = out.rows || [];
     if (!rows.length) { box.replaceChildren(); return; }
     const head = el('p', 'ef-field', '最近遗忘审计（#hash8 · 类型 · 状态 · N）：');
@@ -846,7 +1201,7 @@ function renderListenAttention(items) {
 }
 
 const PRIVACY_CONFIRM = [
-  '开启后，被允许来源的 Agent 对话原文会暂存到本机 runs/listener/；',
+  '开启后，被允许来源的 Agent 对话原文会暂存到当前空间的本机监听目录；',
   '达到入库条件时，对话内容会发送给当前连接的模型服务用于抽取记忆。',
   '默认所有来源关闭；关闭总开关立即停止新增原文（已有缓冲保留）。',
   '来源开关只是记录偏好，不是调用方认证。确定开启？',
@@ -1220,6 +1575,8 @@ function bind() {
     async demo(btn) {
       btn.setAttribute('aria-busy', 'true');
       try {
+        if (!state?.running) await startSystem();
+        if (!state?.running) return;
         const out = await api('/api/demo', {});
         notice('#records-notice', `示例记忆已载入（共 ${out.cards} 张卡）。可搜索查看，或通过「接入」页的 Agent 直接提问。`);
         loadRecords(); refresh();
@@ -1227,10 +1584,11 @@ function bind() {
       finally { btn.removeAttribute('aria-busy'); }
     },
     async reset() {
-      if (!(await uiConfirm('将删除全部记忆卡与会话，无法恢复。确定清空？',
+      const view = state?.memory_revision;
+      if (!(await uiConfirm(`将删除空间 ${currentSpace()} 的全部记忆卡与会话，无法恢复。确定清空？`,
                             { danger: true, title: '清空记忆库' }))) return;
       try {
-        await api('/api/reset', {});
+        await api('/api/reset', {}, undefined, view);
         notice('#records-notice', '记忆库已清空。');
         loadRecords(); refresh();
       } catch (e) { notice('#records-notice', e.message); }
@@ -1304,23 +1662,8 @@ function bind() {
       setStatus('探测 API 状态…', true);
       try {
         const r = await api('/api/status', {});
-        const lines = [
-          `LLM    ：${r.llm_summary}`,
-          `降级   ：模型不可用时保存规则记忆；嵌入不可用时使用 BM25`,
-        ];
-        if (r.embed_summary) lines.push(`嵌入   ：${r.embed_summary}`);
-        if (r.degraded_to) lines.push(`⚠ 降级中：${r.degraded_to}（${(r.llm_status || '').slice(0, 60)}）`);
-        const tip = {
-          rate_limited: '限流中：等待重置时刻；期间写入自动走备用/规则兜底。',
-          insufficient_balance: '余额不足：请充值或更换 Key。',
-          auth_error: '密钥无效：请检查连接配置中的密钥。',
-          network_error: '网络不通：检查代理/防火墙；写入会自动降级。',
-          model_error: '模型名错误：在编辑连接里点击「查询模型」后选择。',
-          not_configured: '配置不完整：填写服务地址并查询模型；也可以使用离线规则。',
-        }[r.llm?.status];
-        if (tip) lines.push(`建议   ：${tip}`);
-        log.textContent = lines.join('\n');
-        setStatus(`API：${r.llm_summary}`);
+        renderApiReport(r);
+        setStatus(r.llm?.status === 'ok' ? 'API：主连接可用' : 'API：请检查主连接');
       } catch (e) {
         log.textContent = `探测失败：${e.message || e}`;
         setStatus('API 状态探测失败');
@@ -1340,16 +1683,17 @@ function bind() {
     },
     async 'session-purge'(btn) {
       const session_id = btn.dataset.sessionId;
+      const view = state?.memory_revision;
       try {
-        const preview = await api('/api/session/purge', { session_id });
+        const preview = await api('/api/session/purge', { session_id }, undefined, view);
         const counts = preview.counts || {};
         const confirmed = await uiConfirm(
-          `清除会话 ${session_id}？将移除 ${counts.source_messages || 0} 条原始消息、` +
+          `在空间 ${currentSpace()} 清除会话 ${session_id}？将移除 ${counts.source_messages || 0} 条原始消息、` +
           `${counts.source_spans || 0} 个来源片段、${counts.cards || 0} 张依赖记忆卡` +
           `（包含引用该来源的跨会话卡）。此操作不可恢复；现有备份不会同步删除。`,
           { danger: true });
         if (!confirmed) return;
-        const result = await api('/api/session/purge', { session_id, execute: true });
+        const result = await api('/api/session/purge', { session_id, execute: true }, undefined, view);
         notice('#records-notice', `已清除来源会话 ${session_id}，移除 ${result.count || 0} 张依赖卡。`);
         loadRecords($('#search-q').value.trim(), true); refresh();
         $('#record-detail').hidden = true;
@@ -1357,9 +1701,10 @@ function bind() {
     },
     async 'record-delete'(btn) {
       const id = btn.dataset.id;
-      if (!(await uiConfirm(`删除记忆卡 ${id}？这会删除派生卡及其证据链接，原始会话仍保留。`, { danger: true }))) return;
+      const view = state?.memory_revision;
+      if (!(await uiConfirm(`删除空间 ${currentSpace()} 的记忆卡 ${id}？这会删除派生卡及其证据链接，原始会话仍保留。`, { danger: true }))) return;
       try {
-        const out = await api('/api/records/delete', { id });
+        const out = await api('/api/records/delete', { id }, undefined, view);
         if (out.ok) {
           notice('#records-notice', `已删除 ${id}；原始会话仍保留`);
           loadRecords($('#search-q').value.trim(), true); refresh();

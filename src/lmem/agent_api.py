@@ -50,7 +50,22 @@ def create_app(memory, *, owns_memory: bool = False) -> "FastAPI":  # noqa: F821
         if host not in (f"127.0.0.1:{port}", f"localhost:{port}",
                         f"[::1]:{port}", "testserver"):
             return JSONResponse(status_code=403, content={"detail": "forbidden host"})
-        return await call_next(request)
+        scope_fields = {"space", "namespace", "tenant_id"}
+        selectors = scope_fields.intersection(request.query_params)
+        if request.method in {"POST", "PUT", "PATCH"}:
+            try:
+                payload = await request.json()
+            except ValueError:
+                payload = None  # Normal request validation reports invalid JSON.
+            if isinstance(payload, dict):
+                selectors |= scope_fields.intersection(payload)
+        if selectors:
+            return JSONResponse(status_code=422, content={
+                "detail": "This service is bound to one memory space. Select a space at startup, "
+                          "not in individual requests."})
+        response = await call_next(request)
+        response.headers["X-LMem-Space"] = getattr(memory, "space", "default")
+        return response
 
     def _auth(authorization: str) -> None:
         if token and authorization != f"Bearer {token}":
@@ -60,6 +75,8 @@ def create_app(memory, *, owns_memory: bool = False) -> "FastAPI":  # noqa: F821
     def health():
         out = {"status": "ok", "service": "lmem-memory"}
         st = memory.stats()
+        out["space"] = st.get("space", "default")
+        out["persistent"] = st.get("persistent", True)
         if st.get("llm_status") and st["llm_status"] != "ok":
             out["llm_status"] = st["llm_status"]
         if st.get("degraded_to"):

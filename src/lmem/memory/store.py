@@ -177,7 +177,11 @@ def _retry_on_locked(fn, budget_s: float = _WRITE_RETRY_BUDGET_S):
 
 
 class MemoryStore:
-    def __init__(self, path: str | Path = ":memory:") -> None:
+    def __init__(self, path: str | Path = ":memory:", *, space: str = "default") -> None:
+        from lmem.spaces import validate_space, resolve_space_store
+        self.space = validate_space(space)
+        self.base_path = str(path) if str(path) == ":memory:" else str(Path(path).expanduser().resolve())
+        self.path = path = resolve_space_store(self.base_path, self.space)
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         # check_same_thread=False：并行评测时建库在主线程、答题在工作线程。

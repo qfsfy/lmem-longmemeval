@@ -48,7 +48,7 @@ def connection_env(config, *, snapshot: bool = False) -> dict[str, str]:
         if not loaded.file_exists and loaded.valid:
             settings.save_document(loaded.document, path=loaded.path,
                                    expected_revision=loaded.revision)
-        return {"LMEM_CONFIG": str(loaded.path)}
+        return {"LMEM_CONFIG": str(loaded.path), "LMEM_SPACE": config.space}
     document = loaded.document
     document["profiles"] = [{"name": "connection", "protocol": config.protocol,
                               "base_url": config.base_url or "", "model": config.model or "",
@@ -61,12 +61,13 @@ def connection_env(config, *, snapshot: bool = False) -> dict[str, str]:
     document["memory"] = asdict(config.memory)
     document["storage"]["path"] = config.store_path or str(
         settings.resolve_storage_path(document, loaded.path))
+    document["storage"]["space"] = config.space
     document = settings.validate_document(document)
     signature = hashlib.sha256(json.dumps(document, sort_keys=True).encode("utf-8")).hexdigest()[:20]
     path = loaded.path.parent / "connections" / f"{signature}.json"
     existing = settings.load_document(path=path)
     settings.save_document(document, path=path, expected_revision=existing.revision)
-    return {"LMEM_CONFIG": str(path)}
+    return {"LMEM_CONFIG": str(path), "LMEM_SPACE": config.space}
 
 
 @dataclass(frozen=True)
@@ -151,6 +152,7 @@ class RuntimeConfig:
     embed_model: str | None = None
     embed_api_key: str | None = field(default=None, repr=False)
     store_path: str | None = None
+    space: str = "default"
     fallback: FallbackConfig = field(default_factory=FallbackConfig)
     resilience: ResilienceConfig = field(default_factory=ResilienceConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
@@ -158,6 +160,20 @@ class RuntimeConfig:
     source: str = field(default="default", compare=False)
     diagnostics: tuple[str, ...] = field(default=(), compare=False)
     overrides_applied: bool = field(default=False, compare=False)
+    store_overridden: bool = field(default=False, compare=False)
+
+    def __post_init__(self):
+        from lmem.spaces import validate_space
+        validate_space(self.space)
+
+    @property
+    def effective_store_path(self) -> str:
+        from lmem.spaces import resolve_space_store
+        return resolve_space_store(resolve_store_path(self.store_path), self.space)
+
+    def listen_root(self, env=None):
+        from lmem.listener.paths import resolve_listen_root
+        return resolve_listen_root(store_path=self.effective_store_path, space=self.space, env=env)
 
     @classmethod
     def from_env(cls, overrides: Mapping | None = None, *, env=None):
@@ -168,7 +184,7 @@ class RuntimeConfig:
             "base_url": "LMEM_LLM_URL", "api_key": "LMEM_API_KEY",
             "embed_tier": "LMEM_EMBED", "embed_url": "LMEM_EMBED_URL",
             "embed_model": "LMEM_EMBED_MODEL", "embed_api_key": "LMEM_EMBED_API_KEY",
-            "store_path": "LMEM_STORE",
+            "store_path": "LMEM_STORE", "space": "LMEM_SPACE",
         }
         result = {}
         for key, env_name in names.items():
@@ -178,6 +194,7 @@ class RuntimeConfig:
             if value is not None and value != "":
                 result[key] = value
         result["store_path"] = resolve_store_path(result.get("store_path"), env=values)
+        result["store_overridden"] = overrides.get("store_path") is not None
         result["fallback"] = FallbackConfig.from_env(values)
         result["resilience"] = ResilienceConfig.from_env(values)
         from lmem.memory.strength import load_decay_config
@@ -200,8 +217,15 @@ class RuntimeConfig:
                       fallback=FallbackConfig(**document["fallback"]),
                       resilience=ResilienceConfig(**document["resilience"]),
                       memory=MemoryConfig.from_document(document.get("memory", {})),
+                      space=document["storage"]["space"],
                       config_path=str(config_path) if config_path else None, source="file",
-                      overrides_applied=any(value is not None for value in (overrides or {}).values()))
+                      overrides_applied=any(value is not None for value in (overrides or {}).values()),
+                      store_overridden=(overrides or {}).get("store_path") is not None)
+        values = os.environ if env is None else env
+        # Space is a process binding, explicitly propagated to connected clients.
+        # Unlike legacy model variables, this pin also applies to a valid JSON.
+        if values.get("LMEM_SPACE") is not None:
+            result["space"] = values["LMEM_SPACE"]
         stored = document["storage"]["path"]
         result["store_path"] = (":memory:" if stored == ":memory:" else
                                 str(resolve_storage_path(document, path=config_path, env=env)))
@@ -230,6 +254,7 @@ class RuntimeConfig:
             embed=EmbedChoice(tier=embed_tier or self.embed_tier, url=self.embed_url,
                               model=self.embed_model, api_key=self.embed_api_key),
             store_path=self.store_path,
+            space=self.space,
             fallback=self.fallback,
             resilience=self.resilience,
             verify=self.memory.verify,

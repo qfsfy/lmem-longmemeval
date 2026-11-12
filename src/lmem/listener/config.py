@@ -40,12 +40,8 @@ SCHEMA_UNSUPPORTED = "unsupported"
 SCHEMA_CORRUPT = "corrupt"
 
 
-def shared_config_path(path: Path) -> Path | None:
-    """Resolve the shared document for a legacy listener config path.
-
-    A present but unreadable reference is an error, never permission to fall
-    back to an older local policy.
-    """
+def _shared_reference(path: Path) -> dict | None:
+    """Read ownership metadata; a corrupt reference never permits fallback."""
     reference = Path(path).parent / CONFIG_SOURCE_NAME
     if not reference.exists():
         return None
@@ -57,10 +53,47 @@ def shared_config_path(path: Path) -> Path | None:
     target = Path(raw["config_path"])
     if not target.is_absolute():
         raise ValueError("shared listener configuration path must be absolute")
-    return target.resolve()
+    if "space" in raw or "store_path" in raw:
+        from lmem.spaces import validate_space
+        validate_space(raw.get("space"))
+        store = raw.get("store_path")
+        if not isinstance(store, str) or not store or (store != ":memory:" and not Path(store).is_absolute()):
+            raise ValueError("invalid shared listener storage identity")
+        override = raw.get("store_override")
+        if override is not None and (not isinstance(override, str) or not override or
+                                     (override != ":memory:" and not Path(override).is_absolute())):
+            raise ValueError("invalid shared listener storage override")
+    return raw
 
 
-def bind_shared_config(root: Path, config_path: Path | str) -> Path:
+def shared_config_path(path: Path) -> Path | None:
+    """Resolve the shared document without changing the inbox's ownership."""
+    reference = _shared_reference(path)
+    return Path(reference["config_path"]).resolve() if reference else None
+
+
+def _canonical_store(path) -> str:
+    return ":memory:" if str(path) == ":memory:" else str(Path(path).expanduser().resolve())
+
+
+def _reference_matches(reference: dict, document: dict, target: Path) -> bool:
+    """The selected UI space may change; a queue always keeps its pinned space."""
+    if (reference.get("store_path") == ":memory:" or
+            not reference.get("store_override") and document.get("storage", {}).get("path") == ":memory:"):
+        # A durable queue cannot target a process-local ephemeral database.
+        return False
+    if "space" not in reference:
+        # Old roots can only represent the historical default space.
+        return document.get("storage", {}).get("space", "default") == "default"
+    from lmem import settings
+    from lmem.spaces import resolve_space_store
+    base = reference.get("store_override") or settings.resolve_storage_path(document, target)
+    expected = resolve_space_store(base, reference["space"])
+    return _canonical_store(expected) == _canonical_store(reference["store_path"])
+
+
+def bind_shared_config(root: Path, config_path: Path | str, *, space: str = "default",
+                       store_path=None, store_override=None) -> Path:
     """Bind consumers and hooks to one JSON document before migration/start.
 
     Only a first binding can migrate a valid legacy v2 policy. Once bound,
@@ -68,21 +101,38 @@ def bind_shared_config(root: Path, config_path: Path | str) -> Path:
     repair; restarting must never restore stale recording authorization.
     """
     from lmem import settings
+    from lmem.spaces import resolve_space_store, validate_space
 
+    space = validate_space(space)
     root, target = Path(root), Path(config_path).expanduser().resolve()
     with fileops.file_lock(root / "policy.lock", timeout_s=5.0):
         reference_exists = (root / CONFIG_SOURCE_NAME).exists()
-        try:
-            previous = shared_config_path(root / "config.json")
-        except (ValueError, OSError, fileops.LockTimeout):
-            # Unknown previous ownership cannot authorize migration of a
-            # missing target. A valid explicit document can repair the link.
-            if not target.exists():
-                settings.mark_bound(target)
-                return target
-            previous = None
+        previous_ref = _shared_reference(root / "config.json")
+        previous = Path(previous_ref["config_path"]).resolve() if previous_ref else None
+        loaded = settings.load_document(target)
+        if (previous == target and not loaded.valid
+                and previous_ref.get("space", "default") == space):
+            # Recovery may use an ephemeral store. Keep this queue's original
+            # identity untouched; its invalid document already disables intake.
+            settings.mark_bound(target)
+            return target
+        base = store_override if store_override is not None else settings.resolve_storage_path(loaded.document, target)
+        effective = _canonical_store(store_path if store_path is not None else resolve_space_store(base, space))
+        if store_override is not None and effective != _canonical_store(resolve_space_store(store_override, space)):
+            raise ValueError("listener storage override does not match its space")
+        if previous_ref:
+            if "space" in previous_ref:
+                if previous_ref["space"] != space or _canonical_store(previous_ref["store_path"]) != effective:
+                    raise ValueError("listener directory belongs to another memory space or database")
+            elif space != "default":
+                raise ValueError("legacy listener directory belongs to the default memory space")
+        elif space != "default" and any((root / name).exists() for name in
+                                          ("config.json", "state.json", "inbox", "history.jsonl")):
+            raise ValueError("unbound legacy listener data cannot be assigned to a named memory space")
+        if loaded.valid and effective != _canonical_store(resolve_space_store(base, space)):
+            raise ValueError("listener database does not match the shared configuration; declare a store override")
         marker = settings.binding_marker_path(target)
-        if previous == target:
+        if previous == target and not target.exists():
             settings.mark_bound(target)
             return target
         if not target.exists() and not marker.exists():
@@ -90,7 +140,7 @@ def bind_shared_config(root: Path, config_path: Path | str) -> Path:
                 # update_document re-reads under its own lock. A competing
                 # initializer's saved document always takes precedence.
                 if not target.exists():
-                    if reference_exists:
+                    if reference_exists or space != "default":
                         # A new explicitly selected document may initialize,
                         # but this root's retired policy is never reused.
                         document["listener"] = settings.default_document()["listener"]
@@ -101,8 +151,11 @@ def bind_shared_config(root: Path, config_path: Path | str) -> Path:
                 return document
             settings.update_document(initialize, path=target)
         settings.mark_bound(target)
-        fileops.atomic_write_json(root / CONFIG_SOURCE_NAME,
-                                  {"version": 1, "config_path": str(target)}, indent=2)
+        reference = {"version": 1, "config_path": str(target),
+                     "space": space, "store_path": effective}
+        if store_override is not None:
+            reference["store_override"] = _canonical_store(store_override)
+        fileops.atomic_write_json(root / CONFIG_SOURCE_NAME, reference, indent=2)
     return target
 
 
@@ -225,6 +278,9 @@ class ListenConfig:
                 result = settings.load_document(target)
                 if not result.valid:
                     return cls(schema_status=SCHEMA_CORRUPT), SCHEMA_CORRUPT
+                reference = _shared_reference(path)
+                if reference is None or not _reference_matches(reference, result.document, target):
+                    return cls(schema_status=SCHEMA_CORRUPT), SCHEMA_CORRUPT
                 return cls.from_dict(result.document["listener"])
             raw = fileops.read_json_with_retry(Path(path))
         except (fileops.LockTimeout, OSError, ValueError, KeyError):
@@ -301,8 +357,12 @@ class ListenConfig:
         from lmem import settings
         if not target.is_file():
             raise RuntimeError("config_invalid: 请先修复共享配置")
-        settings.update_document(lambda document: {**document, "listener": self.to_dict()},
-                                 path=target)
+        def edit(document):
+            reference = _shared_reference(path)
+            if reference is None or not _reference_matches(reference, document, target):
+                raise RuntimeError("config_invalid: 监听目录与记忆空间不匹配")
+            return {**document, "listener": self.to_dict()}
+        settings.update_document(edit, path=target)
 
     @classmethod
     def mutate(cls, path: Path, change: Callable[["ListenConfig"], None]) -> "ListenConfig":
@@ -324,6 +384,9 @@ class ListenConfig:
 
         def edit(document):
             nonlocal updated
+            reference = _shared_reference(path)
+            if reference is None or not _reference_matches(reference, document, target):
+                raise RuntimeError("config_invalid: 监听目录与记忆空间不匹配")
             updated, status = cls.from_dict(document["listener"])
             if status != SCHEMA_OK:
                 raise RuntimeError("config_invalid: 请先修复共享配置")

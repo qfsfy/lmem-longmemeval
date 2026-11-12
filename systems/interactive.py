@@ -105,6 +105,7 @@ class EmbedChoice:
     model: Optional[str] = None
     api_key: Optional[str] = field(default=None, repr=False)
     timeout_s: float = 15.0
+    cache_path: Optional[str] = None
 
 
 def resolve_embedder(choice: EmbedChoice):
@@ -116,8 +117,9 @@ def resolve_embedder(choice: EmbedChoice):
     key, error = resolve_api_key(choice.api_key)
     if error and choice.tier not in ("none",):
         raise ValueError(error)
+    kwargs = {"cache_path": choice.cache_path} if choice.cache_path is not None else {}
     return make_embedder(choice.tier, url=choice.url, model=choice.model, api_key=key,
-                         timeout_s=choice.timeout_s)
+                         timeout_s=choice.timeout_s, **kwargs)
 
 
 def resolve_openai_endpoint(c: "LLMChoice") -> tuple[str, str, str]:
@@ -153,7 +155,11 @@ class InteractiveMemory:
                  model_config=None, owns_store=None, owns_backend=None,
                  harness_config=None, evidence_tokens: int = DEFAULT_EVIDENCE_TOKENS,
                  supersede_on_conflict: bool = True, capacity: int | None = 400,
-                 fallback=None, resilience=None) -> None:
+                 fallback=None, resilience=None, space: str = "default") -> None:
+        from lmem.spaces import validate_space
+        self.space = validate_space(space)
+        if store is not None and getattr(store, "space", "default") != self.space:
+            raise ValueError("Injected store belongs to a different memory space")
         self._closed = False
         self._close_lock = threading.RLock()
         self._resources_released = False
@@ -181,7 +187,12 @@ class InteractiveMemory:
                                     timeout_s=self.resilience.embedding_timeout_s)
         self.backend: BaseBackend = backend if backend is not None else self._make_backend()
         self.backend.fast_fail_timeout_s = self.resilience.llm_timeout_s
-        self.store = store if store is not None else MemoryStore(store_path or ":memory:")
+        self.store = store if store is not None else MemoryStore(store_path or ":memory:", space=self.space)
+        if self.space != "default":
+            from pathlib import Path
+            cache_path = (":memory:" if self.store.path == ":memory:" else
+                          str(Path(self.store.path).parent / "emb_cache.sqlite3"))
+            self.embed_choice = replace(self.embed_choice, cache_path=cache_path)
         # design §4.1：InteractiveMemory 构造时 loader 并传 store（桌面 State.start
         # 与 MCP 共用）；优先级 代码默认 < 显式入参 < LMEM_DECAY_* 环境变量
         self.store.decay_cfg = decay_cfg if decay_cfg is not None \
@@ -518,7 +529,8 @@ class InteractiveMemory:
             if stat.get("llm_status") and stat["llm_status"] != "ok":
                 llm_status = stat["llm_status"]
         self._refresh_index_if_built()
-        out = {"sessions": n_sessions, "atoms": n_atoms,
+        out = {"space": self.space, "persistent": self.store.path != ":memory:",
+               "sessions": n_sessions, "atoms": n_atoms,
                "atoms_added": n_atoms_added,
                "cards_added": cards_added, "superseded": superseded,
                "superseded_ids": list(dict.fromkeys(superseded_ids)),
@@ -533,6 +545,10 @@ class InteractiveMemory:
             out["llm_status"] = llm_status
         if warnings:
             out["warning"] = "；".join(dict.fromkeys(warnings))
+        if self.store.path == ":memory:":
+            out["warning"] = "；".join(filter(None, [out.get("warning"),
+                "当前为临时内存库，数据未持久化，进程退出后丢失"]))
+            out["notice_level"] = "warning"
         return out
 
     @_tracked_operation
@@ -707,6 +723,8 @@ class InteractiveMemory:
                 f"索引更新失败（{type(exc).__name__}），本批卡已入库但暂不可语义检索"
             level = "warning"
         return {
+            "space": self.space,
+            "persistent": self.store.path != ":memory:",
             "input": raw_detail,
             "pending_inputs": len(pending),
             "atoms": atoms_extracted,
@@ -929,8 +947,10 @@ class InteractiveMemory:
         if not preview:
             from systems.write import invalidate_session_cache
             try:
-                result["managed_eval_cache_files_removed"] = invalidate_session_cache(session_id)
-                result["managed_eval_cache_cleanup"] = "best_effort_completed"
+                result["managed_eval_cache_files_removed"] = (
+                    invalidate_session_cache(session_id) if self.space == "default" else 0)
+                result["managed_eval_cache_cleanup"] = (
+                    "best_effort_completed" if self.space == "default" else "outside_memory_space")
             except OSError as exc:
                 # Source deletion already committed; do not imply file-system
                 # failure rolled back the SQLite transaction.
@@ -1163,6 +1183,8 @@ class InteractiveMemory:
     @_tracked_operation
     def stats(self) -> dict:
         st = self.store.stats()
+        st["space"] = self.space
+        st["persistent"] = getattr(self.store, "path", ":memory:") != ":memory:"
         st["llm"] = self.llm_choice.protocol
         st["embed"] = (self.embed_choice.tier if self.embedder is not None
                        else "none(纯词法)")

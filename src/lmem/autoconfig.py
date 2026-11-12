@@ -96,12 +96,17 @@ def _listen_env(agent: str, runtime_env: dict | None = None) -> dict[str, str]:
     from lmem.listener.paths import resolve_listen_root
     values = dict(os.environ)
     values.update(runtime_env or {})
-    store_path = None
-    if values.get("LMEM_CONFIG"):
+    config = None
+    if values.get("LMEM_CONFIG") or values.get("LMEM_SPACE"):
         from lmem.runtime import RuntimeConfig
-        store_path = RuntimeConfig.load(config_path=values["LMEM_CONFIG"], env=values).store_path
-    root = resolve_listen_root(store_path=store_path, env=values)
-    return {"LMEM_AGENT": agent, "LMEM_LISTEN_DIR": str(root)}
+        config = (RuntimeConfig.load(config_path=values["LMEM_CONFIG"], env=values)
+                  if values.get("LMEM_CONFIG") else RuntimeConfig.from_env(env=values))
+    root = config.listen_root(env=values) if config else resolve_listen_root(env=values)
+    result = {"LMEM_AGENT": agent, "LMEM_LISTEN_DIR": str(root)}
+    if config is not None:
+        # A connection retains its chosen space after the desktop selects another.
+        result["LMEM_SPACE"] = config.space
+    return result
 
 
 def server_block(llm: str | None = None, embed: str | None = None,
@@ -112,7 +117,7 @@ def server_block(llm: str | None = None, embed: str | None = None,
 
 
 _RUNTIME_ENV_KEYS = (
-    "LMEM_CONFIG",
+    "LMEM_CONFIG", "LMEM_SPACE",
     "LMEM_LLM", "LMEM_LLM_URL", "LMEM_LLM_MODEL", "LMEM_API_KEY",
     "LMEM_EMBED", "LMEM_EMBED_URL", "LMEM_EMBED_MODEL", "LMEM_EMBED_API_KEY",
     "LMEM_FALLBACK_URL", "LMEM_FALLBACK_MODEL", "LMEM_FALLBACK_API_KEY",
@@ -574,7 +579,13 @@ def mcp_listen_status(agent: str, listen_root) -> dict:
     if not env and isinstance(entry.get("environment"), dict):   # opencode
         env = entry.get("environment")
     try:
-        effective = resolve_listen_root(env=env, default_store=str(default_store_path()))
+        if env.get("LMEM_CONFIG") or env.get("LMEM_SPACE"):
+            from lmem.runtime import RuntimeConfig
+            config = (RuntimeConfig.load(config_path=env["LMEM_CONFIG"], env=env)
+                      if env.get("LMEM_CONFIG") else RuntimeConfig.from_env(env=env))
+            effective = config.listen_root(env=env)
+        else:
+            effective = resolve_listen_root(env=env, default_store=str(default_store_path()))
     except Exception:  # noqa: BLE001
         out["mcp_root_status"] = "malformed"
         out["mcp_needs_reconnect"] = True
@@ -609,6 +620,9 @@ def selfcheck_text(llm: str | None = None, embed: str | None = None,
         # Keep blanks present so .env loading in the child cannot reintroduce
         # a previous connection while testing the configuration on screen.
         e.update({key: "" for key in _RUNTIME_ENV_KEYS})
+        # Unlike credentials, an empty space is invalid. Explicitly clear an
+        # inherited selection to the legacy space before applying the export.
+        e["LMEM_SPACE"] = "default"
         e.update(_env_block(llm, embed, env))
     e["LMEM_LLM"] = llm or (env or {}).get("LMEM_LLM") or "mock"
     e["LMEM_EMBED"] = embed or (env or {}).get("LMEM_EMBED") or "none"

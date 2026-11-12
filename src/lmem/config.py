@@ -125,6 +125,7 @@ class HarnessConfig:
     gate: GateConfig = field(default_factory=GateConfig)
     retriever: RetrieverConfig = field(default_factory=RetrieverConfig)
     writer: WriterConfig = field(default_factory=WriterConfig)
+    space: str = "default"
 
     def effective_backend(self) -> str:
         """auto：任一模型配了 Key 就走真实 API，否则 Mock 演示模式。"""
@@ -134,7 +135,7 @@ class HarnessConfig:
 
     def apply(self, d: dict) -> "HarnessConfig":
         c = self
-        for key in ("backend", "store_path"):
+        for key in ("backend", "store_path", "space"):
             if key in d:
                 c = replace(c, **{key: d[key]})
         for key, cls in (

@@ -61,6 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="记忆库文件路径（默认锚定仓库根，防 cwd 漂移分库）")
     p.add_argument("--version", action="store_true", help="打印版本")
     p.add_argument("--config", default=None, help="CLI、桌面与 MCP 共用的 JSON 配置文件")
+    p.add_argument("--space", default=None, help="本次运行绑定的记忆空间，例如 personal 或 work")
     sub = p.add_subparsers(dest="cmd")
 
     cfg = sub.add_parser("config", help="管理共享 JSON 配置（默认隐藏密钥）")
@@ -124,6 +125,7 @@ def build_parser() -> argparse.ArgumentParser:
     jp.add_argument("--ref", default="data/longmemeval/longmemeval_oracle.json")
 
     sub.add_parser("probe", help="探测 LLM/嵌入端点连通性")
+    sub.add_parser("spaces", help="列出本地记忆空间与本次运行绑定的空间")
     cp = sub.add_parser("connect", help="一键把记忆系统接入电脑 AGENT（Claude Code / Codex / Cursor 等 7 种）")
     cp.add_argument("agent",
                     choices=["claude-code", "claude-desktop", "cursor", "codex",
@@ -147,6 +149,7 @@ def runtime_config(args):
         "embed_model": getattr(args, "embed_model", None),
         "embed_api_key": getattr(args, "embed_api_key", None),
         "store_path": args.store,
+        "space": getattr(args, "space", None),
     }, config_path=getattr(args, "config", None))
     args.store, args.embed = config.store_path, config.embed_tier
     for diagnostic in config.diagnostics:
@@ -243,7 +246,7 @@ def cmd_serve(args) -> int:
     server = thread = None
     try:
         st = memory.stats()
-        print(f"[lmem] llm={st['llm']}  embed={st['embed']}  store={args.store}")
+        print(f"[lmem] space={memory.space} llm={st['llm']}  embed={st['embed']}  store={memory.store.path}")
         if args.api:
             import threading
             from lmem.agent_api import create_server
@@ -279,7 +282,7 @@ def cmd_api(args) -> int:
     memory = make_memory(args)
     try:
         from lmem.agent_api import run_api
-        print(f"[lmem] REST AGENT 端点: http://{args.host}:{args.port}/docs")
+        print(f"[lmem] space={memory.space} REST 端点: http://{args.host}:{args.port}/docs")
         run_api(memory, args.host, args.port)
         return 0
     finally:
@@ -291,7 +294,7 @@ def cmd_chat(args) -> int:
     memory = make_memory(args)
     try:
         st = memory.stats()
-        print(f"[lmem chat] llm={st['llm']} embed={st['embed']}（/help 查看指令，/quit 退出）")
+        print(f"[lmem chat] space={memory.space} llm={st['llm']} embed={st['embed']}（/help 查看指令，/quit 退出）")
         while True:
             try:
                 line = input("你> ").strip()
@@ -369,11 +372,12 @@ def cmd_listen(args) -> int:
     """
     _load_env_file()
     from lmem.listener import ListenerService, migration
-    from lmem.listener.paths import resolve_listen_root
     config = runtime_config(args)
-    listen_root = resolve_listen_root(store_path=config.store_path, env=os.environ)
+    listen_root = config.listen_root()
     from lmem.listener.config import bind_shared_config
-    bind_shared_config(listen_root, config.config_path)
+    bind_shared_config(listen_root, config.config_path, space=config.space,
+                       store_path=config.effective_store_path,
+                       store_override=config.store_path if config.store_overridden else None)
     mig = migration.migrate_listen_config(listen_root)
     for note in mig.notices:
         print(f"[lmem listen] {note}")
@@ -399,7 +403,7 @@ def cmd_listen(args) -> int:
                   "请到桌面版「监听」页选择允许的来源。")
         st = memory.stats()
         print(f"[lmem listen] 守护启动：llm={st['llm']} embed={st['embed']} "
-              f"store={args.store}｜root={listen_root}｜"
+              f"space={config.space} store={config.effective_store_path}｜root={listen_root}｜"
               f"每 {cfg.rounds_per_store} 轮自动入库（Ctrl+C 退出）")
         from lmem.listener import alive
         try:
@@ -529,6 +533,15 @@ def cmd_probe(args) -> int:
         memory.close()
 
 
+def cmd_spaces(args) -> int:
+    from lmem.spaces import list_spaces
+    _load_env_file()
+    config = runtime_config(args)
+    print(json.dumps({"space": config.space, "store_path": config.effective_store_path,
+                      "spaces": list_spaces(config.store_path)}, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -542,7 +555,7 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {"serve": cmd_serve, "api": cmd_api, "chat": cmd_chat, "ingest": cmd_ingest, "mcp": cmd_mcp,
                 "demo": cmd_demo, "eval": cmd_eval, "judge": cmd_judge, "probe": cmd_probe,
                 "connect": cmd_connect, "listen": cmd_listen, "purge-session": cmd_purge_session,
-                "config": cmd_config}
+                "config": cmd_config, "spaces": cmd_spaces}
     return handlers[args.cmd](args) or 0
 
 
