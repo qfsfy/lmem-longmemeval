@@ -7,7 +7,7 @@ include src/lmem/assets/lmem.ico
 include src/lmem/assets/lmem-isla.ico src/lmem/assets/isla-avatar.png
 recursive-include src/lmem/assets/fonts *.ttf OFL-Saira.txt
 recursive-include systems *.py
-include docs/安装部署.md docs/使用说明书.md docs/统一JSON配置.md docs/记忆空间与隔离.md docs/接口文档.md
+include docs/安装部署.md docs/使用说明书.md docs/统一JSON配置.md docs/记忆空间与隔离.md docs/架构设计文档.md docs/接口文档.md
 include configs/default.yaml configs/lmem.example.json
 include scripts/build_release.py scripts/check_wheel_install.py scripts/install.bat scripts/install.sh
 include scripts/start_embed_server.bat scripts/start_embed8b_server.bat scripts/start_local_server.bat

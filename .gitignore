@@ -50,7 +50,6 @@ deliverables/lmem-clean-*/
 /docs/历史评测.md
 /docs/图标设计.md
 /docs/命令手册.md
-/docs/架构设计文档.md
 /docs/可用性与降级.md
 /docs/发布说明.md
 /scripts/audit_input_oracle.py
