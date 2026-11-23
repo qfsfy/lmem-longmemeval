@@ -403,12 +403,16 @@ class ListenConfig:
 
     # ------------------------------------------------------------ 修改入口
     def update(self, enabled: bool | None = None,
-               rounds: int | None = None) -> "ListenConfig":
-        """UI 修改入口：只改全局开关与轮数；来源经 set_source 单独改。"""
+               rounds: int | None = None,
+               require_consumer_alive: bool | None = None) -> "ListenConfig":
         if enabled is not None:
             self.enabled = bool(enabled)
         if rounds is not None:
             self.rounds_per_store = int(rounds)
+        if require_consumer_alive is not None:
+            if not isinstance(require_consumer_alive, bool):
+                raise ValueError("require_consumer_alive 必须是布尔值")
+            self.require_consumer_alive = require_consumer_alive
         return self.clamp()
 
     def set_source(self, agent: str, enabled: bool) -> "ListenConfig":

@@ -29,6 +29,7 @@ ROOT_FILES = frozenset({
 SCRIPTS = frozenset({
     "build_release.py", "check_wheel_install.py", "install.bat", "install.sh",
     "start_embed_server.bat", "start_embed8b_server.bat", "start_local_server.bat",
+    "benchmark_semantic_updates.py", "benchmark_glm_updates.py",
     "audit_input_oracle.py", "audit_source_context.py", "smoke_input_oracle.py",
     "sanitize_transcript_fixture.py",
 })
@@ -65,7 +66,8 @@ def allowed_source(path: PurePosixPath) -> bool:
     if parts[0] == "configs":
         return len(parts) == 2 and path.name in {"default.yaml", "lmem.example.json"}
     if parts[0] == "docs":
-        return path.suffix == ".md"
+        return path.suffix == ".md" or path in (
+            PurePosixPath("docs/项目架构总览.svg"), PurePosixPath("docs/信息更新链路.svg"))
     if parts[0] == "tests":
         return path.suffix == ".py" or str(path) == "tests/fixtures/stop_transcript_zcode.jsonl"
     if parts[0] == "systems":

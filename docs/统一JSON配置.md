@@ -46,6 +46,7 @@ lmem-mcp --config ./my-settings/lmem.json
 | 字段 | 默认秒数 | 行为 |
 |---|---:|---|
 | `resilience.llm_timeout_s` | 15 | 单次模型请求预算，含限流等待；主服务与备用分别使用 |
+| `resilience.operation_timeout_s` | 30 | 整次操作共享的 LLM 预算，覆盖分段抽取、主备切换、生成和核验 |
 | `resilience.llm_cooldown_s` | 300 | 模型失败后冷却，主服务与备用分别计时 |
 | `resilience.embedding_timeout_s` | 15 | 通用嵌入请求超时 |
 | `resilience.embedding_cooldown_s` | 30 | 查询嵌入失败后暂用 BM25 |
@@ -53,9 +54,11 @@ lmem-mcp --config ./my-settings/lmem.json
 | `resilience.index_retry_min_s` | 5 | 后台索引重建失败后的初始等待 |
 | `resilience.index_retry_max_s` | 60 | 后台索引重建失败后的最大等待 |
 
-请求预算不是整个长会话入库或多阶段回答的总耗时保证。一个操作可能包含多个片段、主备用切换、生成和核验。各项范围见 Schema，最大重试间隔不能小于最小间隔。
+单次模型请求使用单次预算和整次操作剩余预算中的较小值。数据库锁等待、本地索引和已在进行的 I/O 也会影响操作总耗时。各项范围见 Schema，最大重试间隔不能小于最小间隔。
 
 主模型失败时尝试显式备用；备用也不可用时保存原文并使用规则记忆，回答返回检索证据。嵌入失败、索引未就绪时使用 BM25。故障恢复在冷却结束后的实际请求中判断，不宣称自动验证全部服务已恢复。
+
+收到明确的否定核验时，问答返回检索记录。持久化空间中的失败抽取从当前来源修订进入恢复队列，内核运行时按窗口补抽取。
 
 ### 记忆策略
 

@@ -81,7 +81,8 @@ def infer_channel(event: dict) -> str:
 
 
 def append_event_result(root: Path, event: dict,
-                        wait_budget_s: float = CHANNEL_BUDGET_S) -> AppendResult:
+                        wait_budget_s: float = CHANNEL_BUDGET_S, *,
+                        from_hook: bool = False) -> AppendResult:
     """生产者唯一追加入口：policy.lock 内重读配置、复查授权、容量检查、追加。
 
     任何失败都不抛出（生产者绝不能因监听阻塞/报错 Agent 侧）；
@@ -92,6 +93,7 @@ def append_event_result(root: Path, event: dict,
     日志失败不改变 accepted/bytes。
     """
     from lmem.listener.config import ListenConfig, SCHEMA_OK, shared_document_lock
+    from lmem.listener import alive
     root = Path(root)
     agent = str(event.get("agent") or "")
     result = AppendResult(False, R_IO_ERROR)
@@ -113,6 +115,8 @@ def append_event_result(root: Path, event: dict,
                     result = AppendResult(False, R_DISABLED)
                 elif not cfg.capture_allowed(agent):
                     result = AppendResult(False, R_SOURCE_DISABLED)
+                elif from_hook and cfg.require_consumer_alive and not alive.is_fresh(root):
+                    result = AppendResult(False, "service_down")
                 else:
                     inbox = root / "inbox"
                     f = session_file(inbox, agent,
@@ -159,7 +163,7 @@ def append_event_result(root: Path, event: dict,
     return result
 
 
-def read_events(path: Path, offset: int) -> tuple[list[dict], int]:
+def read_events(path: Path, offset: int, *, limit: int | None = None) -> tuple[list[dict], int]:
     """从第 offset 行（0 起）读事件，返回 (事件列表, 新完整行数)。
 
     只有以换行结束的完整行才计入 consumed；生产者尚未写完的半行尾部停在
@@ -174,7 +178,7 @@ def read_events(path: Path, offset: int) -> tuple[list[dict], int]:
             for i, line in enumerate(fh):
                 if i < offset:
                     continue
-                if not line.endswith("\n"):
+                if (limit is not None and n >= limit) or not line.endswith("\n"):
                     break           # 半行：本行及之后都不消费
                 n += 1
                 line = line.strip()

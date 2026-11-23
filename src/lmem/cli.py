@@ -406,22 +406,22 @@ def cmd_listen(args) -> int:
               f"space={config.space} store={config.effective_store_path}｜root={listen_root}｜"
               f"每 {cfg.rounds_per_store} 轮自动入库（Ctrl+C 退出）")
         from lmem.listener import alive
-        try:
-            if args.once:
+        if args.once:
+            try:
                 service.poll()
                 print(json.dumps(service.status(), ensure_ascii=False)[:600])
                 return 0
-            try:
-                while True:
-                    time.sleep(service.effective_poll_interval())
-                    service.poll()
-            except KeyboardInterrupt:
-                print("\n[lmem listen] 已退出")
-            return 0
+            finally:
+                alive.clear(listen_root)
+        service.start_background()
+        try:
+            while True:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            print("\n[lmem listen] 已退出")
         finally:
-            # 优雅退出：删除消费者心跳 → hook 从这一刻起停止捕获（零残余窗口）。
-            # 守护被强杀时心跳残留，由 alive.HEARTBEAT_TTL_S 兜底。
-            alive.clear(listen_root)
+            service.stop_background()
+        return 0
     finally:
         memory.close()
 

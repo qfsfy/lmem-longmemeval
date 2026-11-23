@@ -58,12 +58,26 @@ assertion_type, time_precision, condition, source_ids, supporting_quotes, action
   identify the spans containing that quote. Adding an unrelated active ID never makes an
   old context quote current. The primary quote determines the speaker: an assistant quote
   remains assistant_statement even when a nearby user message asks about it.
+  Copy the quote as written, keeping its language and punctuation. If you cannot copy a
+  source ID confidently, omit source_ids for the primary quote.
 - Antecedents and earlier facts need their own supporting_quotes entries with source_id
   and exact quote. When a new user reply resolves an older pending statement, quote the
   NEW reply as primary and include the older statement as supporting evidence. Never
   resolve an old fact merely because a new question mentions it; preserve uncertainty.
 - subject identifies the actual entity: user, assistant, or a specific relative/person/project.
   Never assign a relative's facts to the user. Resolve pronouns only when evidence is clear.
+- For user states include update_intent. Use statement for a plain assertion, change for a real
+  transition, correction when the speaker retracts an erroneous earlier assertion, confirmation
+  for explicit reaffirmation, and uncertain for hesitation or unresolved intent. A plan, quotation,
+  or hypothetical example is not a completed change. For change, correction, or confirmation,
+  intent_quote must quote the actual words expressing that intent from the same new user span.
+  For a correction, give previous_value only if explicitly named in the new or supporting quote.
+  If it refers to an earlier statement, include its previous_source_id and a verbatim supporting
+  quote from that source. If you need missing earlier context to identify the target, use retrieve.
+  A correction replaces an inaccurate record; a change preserves the previous state as history.
+  Read the final intent of the whole turn and omit text that the speaker retracts in that turn.
+  For a confirmed state change or correction use assertion_type=fact. Put the type of update
+  in update_intent, the state field in predicate, and the new state value in object.
 - action=record for supported facts; retrieve when older context is needed; defer when a
   future reply is needed. For retrieve/defer retain the unresolved original text in object,
   use assertion_type=unresolved, and quote the ambiguous source. Do not guess.
@@ -74,7 +88,13 @@ assertion_type, time_precision, condition, source_ids, supporting_quotes, action
   Resolve relative time against that SOURCE's date, not another batch's date. Do not turn
   an unspecified month into an invented day or an unknown event time into today's date.
 - scope is personal or project:<name>. A project constraint is not a universal preference.
-- Use short snake_case predicates. kind is profile/event/preference/opinion/other.
+- Reuse these canonical state predicates: lives_in (where the person actually makes their home,
+  including colloquial or multilingual mentions of settling or having one's home base), job
+  (the person's job), salary, weight, followers_count, subscribers_count. Use a different
+  predicate for a workplace, trip destination, visit, or planned move. A completed state
+  transition may be inferred from a stated end of the old state and a confirmed new state,
+  even when the speaker never uses the word “changed”. Otherwise use short snake_case predicates.
+  kind is profile/event/preference/opinion/other.
 - Preserve each distinct useful fact; there is no arbitrary 12-atom cap. Consolidate repeated
   mentions, but do not merge different entities, dates, conditions or events. Skip greetings.
 - importance is 0..1; this is retention priority, not a probability that the fact is true.

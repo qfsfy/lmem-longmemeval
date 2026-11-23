@@ -810,7 +810,8 @@ class State:
     def listen_config(self, body: dict) -> dict:
         with self._lifecycle_lock:
             cfg = self.listener.set_config(enabled=body.get("enabled"),
-                                           rounds=body.get("rounds"))
+                                           rounds=body.get("rounds"),
+                                           require_consumer_alive=body.get("require_consumer_alive"))
             if cfg["enabled"]:
                 self.listener.start_background()
             return cfg

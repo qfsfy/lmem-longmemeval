@@ -35,6 +35,7 @@ from lmem.memory.schema import Session, Turn
 
 STORE_FAIL_COOLDOWN_S = 60.0     # 入库失败后的重试冷却
 _MAX_BUFFERED_ROUNDS = 200       # 单会话轮次缓冲上限（超出丢最旧）
+_MAX_EVENTS_PER_POLL = 256
 HISTORY_KEEP = 200               # state.history 保留条数
 STALE_HEARTBEAT_S = 30.0         # 心跳超过该秒数 → 预约可被接管
 HEARTBEAT_INTERVAL_S = 5.0       # 入库期间心跳写盘间隔
@@ -157,6 +158,8 @@ class ListenerService:
         self._poll_interval_override: Optional[float] = None
         self._lock = threading.RLock()          # 仅串行本实例的规划/折叠
         self._thread: Optional[threading.Thread] = None
+        self._heartbeat: Optional[alive.ConsumerHeartbeat] = None
+        self._lifecycle_lock = threading.Lock()
         self._stop_flag = threading.Event()
         # 本进程 runtime（不落盘；共享部分在 state.activity）
         self._local_last_poll = 0.0
@@ -186,8 +189,10 @@ class ListenerService:
             return self.config_brief()
 
     def set_config(self, enabled: bool | None = None,
-                   rounds: int | None = None) -> dict:
-        return self._config_tx(lambda cfg: cfg.update(enabled=enabled, rounds=rounds))
+                   rounds: int | None = None,
+                   require_consumer_alive: bool | None = None) -> dict:
+        return self._config_tx(lambda cfg: cfg.update(
+            enabled=enabled, rounds=rounds, require_consumer_alive=require_consumer_alive))
 
     def set_source(self, agent: str, enabled: bool) -> dict:
         """只改一个来源：先在 policy.lock 提交 config（不嵌套 poll.lock）。"""
@@ -197,6 +202,7 @@ class ListenerService:
 
     def config_brief(self) -> dict:
         return {"enabled": self.config.enabled,
+                "require_consumer_alive": self.config.require_consumer_alive,
                 "sources": dict(self.config.sources),
                 "rounds_per_store": self.config.rounds_per_store,
                 "session_idle_minutes": self.config.session_idle_minutes,
@@ -295,16 +301,23 @@ class ListenerService:
         snap = fileops.load_state(self.root / "state.json")
         snap_files = snap.get("files") if isinstance(snap.get("files"), dict) else {}
         plan: list[tuple[str, dict, dict, list]] = []   # (fname, 基线, 折叠后, 新增轮次)
+        remaining = _MAX_EVENTS_PER_POLL
         for f in files:
+            if remaining <= 0:
+                break
             base = dict(snap_files.get(f.name) or _new_file_state(f.name))
             consumed = int(base.get("consumed") or 0)
             if consumed and spool.count_complete_lines(f) < consumed:
                 # 文件在归档后被同名重建（行数回卷）：按新文件从 0 消费
                 base = _new_file_state(f.name)
                 consumed = 0
-            events, n = spool.read_events(f, consumed)
+            room = _MAX_BUFFERED_ROUNDS - len(base.get("rounds") or [])
+            if room <= 0:
+                continue
+            events, n = spool.read_events(f, consumed, limit=min(remaining, room))
             if not n:
                 continue
+            remaining -= n
             work = json.loads(json.dumps(base))   # 深拷贝工作副本
             if not isinstance(work.get("rounds"), list):
                 work["rounds"] = []
@@ -748,12 +761,15 @@ class ListenerService:
     # ================================================================ 主循环
     def poll(self) -> None:
         """消费一轮 inbox（后台线程 / UI / CLI 显式调用）。"""
+        if self._stop_flag.is_set():
+            return
+        ready = self.memory_ready_cb is None or self.memory_ready_cb()
         now = self.clock()
         self._local_last_poll = now
         # 消费者存活心跳（hook 捕获门控）：先刷心跳再读配置——总开关关闭时也
         # 保持在线，用户一开启监听即可立即捕获，无需等待首个成功消费。
         # 已请求停止则不再刷新，避免关闭后又把心跳写回来。
-        if not self._stop_flag.is_set():
+        if ready and self._heartbeat is None and not self._stop_flag.is_set():
             alive.touch(self.root)
         cfg, _status = ListenConfig.load_with_status(self.root / "config.json")
         self.config = cfg
@@ -765,6 +781,8 @@ class ListenerService:
             if ok:
                 self._local_last_ok_poll = self.clock()
                 self._maybe_persist_activity()
+            if not ready:
+                return
             plan = None
             try:
                 with fileops.file_lock(self.root / "ingest.lock", timeout_s=1.0):
@@ -831,6 +849,8 @@ class ListenerService:
             idle_s = now - (_parse_ts(st.get("last_event_ts") or "") or now)
             if idle_s < idle_limit:
                 continue
+            if spool.count_complete_lines(f) > int(st.get("consumed") or 0):
+                continue
             rounds = st.get("rounds") or []
             pending = st.get("pending_user")
             has_pending = bool(pending and str(pending).strip())
@@ -865,16 +885,20 @@ class ListenerService:
                 return
             # 无轮次也无 pending：闲置归档（保留审计轨迹）；归档成功才清
             # state 条目（失败保留进度，下轮重试——防止重消费导致重复入库）
-            if spool.archive_file(self.root, f):
-                try:
-                    def drop(state2: dict) -> str:
-                        files2 = state2.get("files")
-                        if isinstance(files2, dict) and state2["files"].pop(f.name, None) is not None:
-                            return "structural"
+            try:
+                def drop(state2: dict) -> str:
+                    files2 = state2.get("files") or {}
+                    current = files2.get(f.name) or {}
+                    if (not current or current.get("rounds") or current.get("pending_user")
+                            or spool.count_complete_lines(f) > int(current.get("consumed") or 0)
+                            or not spool.archive_file(self.root, f)):
                         return "none"
+                    del files2[f.name]
+                    return "structural"
+                with fileops.file_lock(self.root / "policy.lock", timeout_s=0.5):
                     fileops.state_transaction(self.root, drop, clock=self.clock)
-                except fileops.LockTimeout:
-                    pass
+            except fileops.LockTimeout:
+                pass
 
     def _settle_pending(self, fname: str) -> None:
         """闲置时把 pending_user 结算为空助手轮（独立短事务）。"""
@@ -958,42 +982,33 @@ class ListenerService:
 
     # ================================================================ 后台线程
     def start_background(self) -> None:
-        if self._thread and self._thread.is_alive():
-            return
-        self._stop_flag.clear()
-        # 启动即刷心跳：捕获恢复不必等首个轮询周期（poll 间隔最长 60s）
-        alive.touch(self.root)
-        # 桌面版没有显式退出钩子（进程结束即退出）：注册一次 atexit，
-        # 正常退出时删心跳 → 捕获立即停止；被强杀时由 TTL 兜底。
-        if not getattr(self, "_atexit_registered", False):
-            import atexit
-            atexit.register(alive.clear, self.root)
-            self._atexit_registered = True
-
         def _run() -> None:
-            try:
-                while not self._stop_flag.wait(self.effective_poll_interval()):
-                    try:
-                        self.poll()
-                    except Exception as exc:  # noqa: BLE001 - 守护线程永不死
-                        spool.log_hook_error(self.root,
-                                             f"poll: {type(exc).__name__}: {exc}"[:300])
-            finally:
-                # 线程真正退出后才删心跳：崩溃残留由 alive.HEARTBEAT_TTL_S 兜底
-                alive.clear(self.root)
+            while not self._stop_flag.wait(self.effective_poll_interval()):
+                try:
+                    self.poll()
+                except Exception as exc:  # noqa: BLE001 - 守护线程永不死
+                    spool.log_hook_error(self.root,
+                                         f"poll: {type(exc).__name__}: {exc}"[:300])
 
-        self._thread = threading.Thread(target=_run, name="lmem-listener",
-                                        daemon=True)
-        self._thread.start()
+        with self._lifecycle_lock:
+            if self._thread and self._thread.is_alive():
+                return
+            self._stop_flag.clear()
+            self._heartbeat = alive.ConsumerHeartbeat(self.root, self.memory_ready_cb)
+            self._heartbeat.start()
+            self._thread = threading.Thread(target=_run, name="lmem-listener", daemon=True)
+            self._thread.start()
 
     def stop_background(self, timeout: float = 5.0) -> bool:
-        self._stop_flag.set()
-        # 优雅退出：立即删除心跳 → hook 从这一刻起不再捕获（零残余窗口）
-        alive.clear(self.root)
-        thread = getattr(self, "_thread", None)
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout)
-        return thread is None or not thread.is_alive()
+        with self._lifecycle_lock:
+            self._stop_flag.set()
+            if self._heartbeat is not None:
+                self._heartbeat.stop()
+                self._heartbeat = None
+            thread = self._thread
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout)
+            return thread is None or not thread.is_alive()
 
     # ================================================================ hook 元数据
     def mark_hook_installed(self, agent: str, installed_at: float) -> None:
@@ -1111,7 +1126,7 @@ class ListenerService:
 
         backfill_active, pending_batches = self._backfill_cache
         runtime = {
-            "consumer_alive": bool(self._thread and self._thread.is_alive()),
+            "consumer_alive": alive.is_fresh(self.root),
             # 存活门控可观测性：hook 是否在等消费者、心跳多旧（None=从未写过）
             "require_consumer_alive": bool(self.config.require_consumer_alive),
             "heartbeat_age_s": alive.age_s(self.root),

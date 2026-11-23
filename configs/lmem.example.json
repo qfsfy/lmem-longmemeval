@@ -27,6 +27,7 @@
   },
   "resilience": {
     "llm_timeout_s": 15.0,
+    "operation_timeout_s": 30.0,
     "llm_cooldown_s": 300.0,
     "embedding_timeout_s": 15.0,
     "embedding_cooldown_s": 30.0,

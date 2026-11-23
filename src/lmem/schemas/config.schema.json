@@ -309,6 +309,13 @@
           "title": "Llm Timeout S",
           "type": "number"
         },
+        "operation_timeout_s": {
+          "default": 30.0,
+          "exclusiveMinimum": 0,
+          "maximum": 600,
+          "title": "Operation Timeout S",
+          "type": "number"
+        },
         "llm_cooldown_s": {
           "default": 300.0,
           "maximum": 86400,

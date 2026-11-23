@@ -90,6 +90,7 @@ class FallbackConfig:
 @dataclass(frozen=True)
 class ResilienceConfig:
     llm_timeout_s: float = 15.0
+    operation_timeout_s: float = 30.0
     llm_cooldown_s: float = 300.0
     embedding_timeout_s: float = 15.0
     embedding_cooldown_s: float = 30.0

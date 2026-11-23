@@ -14,6 +14,7 @@ import math
 import re
 from dataclasses import asdict, dataclass, replace, field
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -27,8 +28,11 @@ from lmem.memory.input_pipeline import (PIPELINE_VERSION, InputConfig, build_epi
 from lmem.memory.grounding import contextual_episodes, ground_atom
 from lmem.memory import grounding as grounding_protocol
 from lmem.memory.sources import SourceRepository
+from lmem.memory.updates import correction_reference, residence_in, update_intent
+from lmem.llm.client import OperationBudgetExceeded, remaining_request_budget
 
 from systems.prompts import EXTRACT_SYSTEM
+from systems.update_review import UPDATE_PREDICATES, literal_value as _literal_value, review_updates
 
 _DEFAULT_CAPACITY = object()
 
@@ -114,11 +118,11 @@ def _informative(sentence: str, role: str) -> bool:
     return bool(ASSISTEE_RE.search(sentence)) and n_words >= 5
 
 
-def extract_cards_rules(session: Session) -> list[MemoryCard]:
+def extract_cards_rules(session: Session, *, skip_turns: set[int] | None = None) -> list[MemoryCard]:
     """会话 → 记忆卡：按轮次聚合信息句，一轮最多一张卡（保留共现上下文）。"""
     cards: list[MemoryCard] = []
     for ti, turn in enumerate(session.turns):
-        if turn.role not in ("user", "assistant"):
+        if turn.role not in ("user", "assistant") or (skip_turns and ti in skip_turns):
             continue
         # Code and block quotations remain in durable sources; never reinterpret
         # their first-person examples as the user's profile through the fallback.
@@ -226,10 +230,17 @@ class Atom(BaseModel):
     supporting_quotes: list[SupportingQuote] = Field(default_factory=list, max_length=8,
         description="Additional literal context quotes for references; never a substitute for the active quote")
     action: str = Field(default="record", description="record|retrieve|defer; unresolved references must not be guessed")
+    update_intent: Literal["statement", "change", "correction", "confirmation", "uncertain"] | None = None
+    intent_quote: str = Field(default="", max_length=1000,
+                              description="Exact words of the same new user turn expressing update intent")
+    previous_value: str = Field(default="", max_length=1000,
+                                description="Value explicitly retracted, as quoted in new or supporting evidence")
+    previous_source_id: str = Field(default="", max_length=128,
+                                   description="Source ID of the old statement, also cited in supporting_quotes")
 
 
 class AtomOut(BaseModel):
-    atoms: list[Atom] = Field(default_factory=list)
+    atoms: list[Atom]
 
 
 def _lenient_atoms(text: str) -> list[dict] | None:
@@ -241,7 +252,7 @@ def _lenient_atoms(text: str) -> list[dict] | None:
         data = json.loads(m.group(0))
     except json.JSONDecodeError:
         return None
-    raw = data.get("atoms", [])
+    raw = data.get("atoms")
     if not isinstance(raw, list):
         return None
     out = []
@@ -268,6 +279,10 @@ def _lenient_atoms(text: str) -> list[dict] | None:
             "source_ids": a.get("source_ids", []) if isinstance(a.get("source_ids", []), list) else [],
             "supporting_quotes": a.get("supporting_quotes", []),
             "action": str(a.get("action") or "record"),
+            "update_intent": a.get("update_intent"),
+            "intent_quote": a.get("intent_quote", ""),
+            "previous_value": a.get("previous_value", ""),
+            "previous_source_id": a.get("previous_source_id", ""),
             "importance": max(0.0, min(1.0, imp)),
         })
     return out
@@ -307,6 +322,7 @@ class ExtractionResult:
     detail: dict
     retried: bool = False
     pending: list[dict] = field(default_factory=list)
+    retained_slots: set[tuple] = field(default_factory=set)
 
 
 def _extract_call_once(backend, model_cfg: ModelConfig, session: Session,
@@ -314,6 +330,8 @@ def _extract_call_once(backend, model_cfg: ModelConfig, session: Session,
                        fast_fail: bool, max_tokens: int | None):
     """单次抽取调用 → (stage, raw_atoms, finish_reason, latency_ms, text_len,
     data_none)。stage ∈ {"schema", "empty_completion", "parse_failed", "truncated"}。"""
+    if fast_fail:
+        remaining_request_budget(float("inf"))
     comp = backend.complete(
         task="extract", model_cfg=model_cfg, system=EXTRACT_SYSTEM,
         user=f"Session date: {session.date}\n\nConversation:\n{dialogue}",
@@ -343,7 +361,8 @@ def _extract_call_once(backend, model_cfg: ModelConfig, session: Session,
 def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
                               *, fast_fail: bool = False,
                               retry_empty: bool = False,
-                              context_lookup=None, on_episode=None, episodes=None) -> ExtractionResult:
+                              context_lookup=None, update_slot_lookup=None, prior_states=None,
+                              on_episode=None, episodes=None) -> ExtractionResult:
     """Shared, complete-coverage extraction for product interfaces and Oracle.
 
     One call per bounded episode; source roles and offsets survive extraction.
@@ -358,6 +377,8 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
     rejected, raw_count, text_len, calls = 0, 0, 0, 0
     retried, data_none, finish, schema_used = False, True, "", ""
     history_used = False
+    review_calls = 0
+    retained_slots = set()
     seen = set()
     for ep in episodes:
         if on_episode is not None:
@@ -368,8 +389,12 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
         budget = max(getattr(model_cfg, "max_tokens", 800),
                      min(4096, max(800, estimate_tokens(dialogue))))
         cfg = replace(model_cfg, max_tokens=budget) if model_cfg is not None else model_cfg
-        stage, raw, finish, latency, length, none = _extract_call_once(
-            backend, cfg, session, dialogue, turns_extra, fast_fail, None)
+        try:
+            stage, raw, finish, latency, length, none = _extract_call_once(
+                backend, cfg, session, dialogue, turns_extra, fast_fail, None)
+        except OperationBudgetExceeded:
+            failures.append("operation_budget_exhausted")
+            break
         calls += 1
         text_len += length
         data_none = none
@@ -380,17 +405,36 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
             calls += 1
             text_len += length
             retried, data_none = True, none
-        if stage != "schema":
+        if stage != "schema" and not (prior_states and stage in ("parse_failed", "truncated")):
             failures.append(stage)
             continue
+        atom_start = len(atoms)
         schema_used = "lenient" if none else "strict"
         raw_count += len(raw)
         # A model can explicitly request earlier context instead of fabricating it.
         requests = [a for a in raw if a.get("action") == "retrieve"]
-        if requests and context_lookup is not None and not history_used:
+        correction = None
+        if update_slot_lookup is not None and not history_used:
+            for item in raw:
+                if (item.get("update_intent") != "correction"
+                        or canonical_predicate(item.get("predicate", "")) not in UPDATE_PREDICATES):
+                    continue
+                grounded, _ = ground_atom(item, ep)
+                if (grounded is not None and grounded.get("intent_grounded")
+                        and not grounded.get("previous_source_id")
+                        and not (grounded.get("previous_value")
+                                 and _literal_value(grounded["previous_value"], grounded["intent_quote"]))
+                        and not any(ref["role"] == "user" and ref["evidence_kind"] == "supporting"
+                                    and ref["session_id"] != session.session_id for ref in grounded["source_refs"])):
+                    correction = grounded
+                    break
+        if ((requests and context_lookup is not None) or correction is not None) and not history_used and not review_calls:
             history_used = True
-            query = " ".join(str(a.get("object") or a.get("quote") or "") for a in requests)
-            history = context_lookup(query, session)
+            if correction is not None:
+                history = update_slot_lookup(correction, session)
+            else:
+                query = " ".join(str(a.get("object") or a.get("quote") or "") for a in requests)
+                history = context_lookup(query, session)
             if history:
                 # A visible card can cite an older revision than the recent
                 # conversation head. Replace the whole snapshot, never mix turns.
@@ -412,14 +456,18 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
                     spans = [*ep.context_spans, *ep.spans]
                     if on_episode is not None:
                         on_episode(session, ep)
-                    stage2, raw2, finish, latency, length, none = _extract_call_once(
-                        backend, cfg, session, format_episode(ep),
-                        [{"role": z.role, "content": z.text} for z in spans], fast_fail, None)
-                    calls += 1
-                    text_len += length
-                    if stage2 == "schema":
-                        raw, data_none = raw2, none
-                        raw_count += len(raw2)
+                    try:
+                        stage2, raw2, finish, latency, length, none = _extract_call_once(
+                            backend, cfg, session, format_episode(ep),
+                            [{"role": z.role, "content": z.text} for z in spans], fast_fail, None)
+                    except OperationBudgetExceeded:
+                        failures.append("operation_budget_exhausted")
+                    else:
+                        calls += 1
+                        text_len += length
+                        if stage2 == "schema":
+                            raw, data_none = raw2, none
+                            raw_count += len(raw2)
         for item in raw:
             grounded, why = ground_atom(item, ep)
             if grounded is None:
@@ -427,16 +475,37 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
                     rejected += 1
                 continue
             if item.get("action", "record") != "record" or grounded["assertion_type"] == "unresolved":
-                pending.append({"quote": grounded["quote"], "reason": item.get("action", "defer"),
-                                "session_id": session.session_id})
+                held = {"quote": grounded["quote"], "reason": item.get("action", "defer"),
+                        "session_id": session.session_id}
+                if grounded.get("update_intent") is not None:
+                    held["semantic_turn"] = grounded["turn_start"]
+                pending.append(held)
                 continue
             key = (grounded["subject"], grounded["scope"], grounded["predicate"],
                    grounded["object"], grounded["assertion_type"], grounded["date"],
-                   grounded["condition"])
+                   grounded["condition"], grounded.get("update_intent"),
+                   grounded.get("previous_value"), grounded.get("previous_source_id"))
             if key in seen:
                 continue
             seen.add(key)
             atoms.append(grounded)
+        if prior_states and not history_used and not review_calls:
+            reviewed, retained, extra_calls = review_updates(backend, cfg, session, ep, atoms[atom_start:],
+                                                             prior_states, on_episode, fast_fail)
+            calls += extra_calls
+            review_calls += extra_calls
+            retained_slots.update(retained)
+            if reviewed:
+                # Replace only overlapping positive profile facts. Preserve independent
+                # events, other speakers, and conditional/negative facts from extraction.
+                slots = {(a["turn_start"], a["subject"], a["scope"], a["predicate"]) for a in reviewed}
+                atoms[atom_start:] = [a for a in atoms[atom_start:]
+                                     if a["assertion_type"] != "fact" or a["condition"] or
+                                     (a["turn_start"], a["subject"], a["scope"],
+                                      canonical_predicate(a["predicate"])) not in slots]
+                atoms.extend(reviewed)
+        if stage != "schema":
+            failures.append(stage)
     if failures:
         reason = "partial" if atoms or pending else failures[0]
     elif atoms:
@@ -452,13 +521,42 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
               "data_none": data_none, "episodes": len(episodes), "model_calls": calls,
               "rejected_atoms": rejected, "pending": len(pending),
               "failed_episodes": len(failures), "history_lookup": history_used,
+              "update_review_calls": review_calls,
+              "budget_exhausted": "operation_budget_exhausted" in failures,
               "source_chars": sum(len(t.content) for t in session.turns),
               "pipeline_version": PIPELINE_VERSION}
-    return ExtractionResult(atoms, reason, detail, retried, pending)
+    return ExtractionResult(atoms, reason, detail, retried, pending, retained_slots)
 
 
 _META_DDL = "CREATE TABLE IF NOT EXISTS atom_meta(id TEXT PRIMARY KEY, importance REAL, access_count INTEGER DEFAULT 0)"
-_CONFLICT_PREDS_RE = re.compile(r"^(lives_in|job|follower(?:s|_count)?|subscriber(?:s|_count)?|weight|salary)$", re.I)
+
+
+def _order_semantic_atoms(atoms: list[dict]) -> list[dict]:
+    """One unresolved conflict in a turn cannot establish an arbitrary first current value."""
+    ordered = sorted(atoms, key=lambda atom: atom.get("turn_start", 0))
+    groups: dict[tuple, list[int]] = {}
+    for i, atom in enumerate(ordered):
+        predicate = canonical_predicate(atom["predicate"])
+        if (atom.get("update_intent") is None or atom.get("assertion_type", "fact") != "fact"
+                or atom.get("condition") or predicate not in UPDATE_PREDICATES):
+            continue
+        key = (atom.get("turn_start", 0), atom.get("subject", "user"),
+               atom.get("scope", "personal"), predicate, atom.get("date", ""))
+        groups.setdefault(key, []).append(i)
+    ignored = set()
+    for positions in groups.values():
+        values = {fact_tokens(ordered[i]["object"]) for i in positions}
+        if len(values) < 2:
+            continue
+        decided_values = {fact_tokens(ordered[i]["object"]) for i in positions
+                          if ordered[i].get("intent_grounded")
+                          and ordered[i]["update_intent"] in ("change", "correction", "confirmation")}
+        for i in positions:
+            if len(decided_values) != 1:
+                ordered[i] = {**ordered[i], "update_intent": "uncertain"}
+            elif fact_tokens(ordered[i]["object"]) not in decided_values:
+                ignored.add(i)
+    return [atom for i, atom in enumerate(ordered) if i not in ignored]
 
 # Bug3②：同义谓词归一与同事实判定下沉到 lmem.memory.schema（墓碑/冲突失效
 # 共用同一口径）；此处保留旧名别名，避免既有调用方/探针漂移。
@@ -504,7 +602,7 @@ def atom_to_card(a: dict, session: Session) -> MemoryCard:
 
 
 def supersede_conflicts(store: MemoryStore, new_cards: list[MemoryCard],
-                        date: str, *, enabled: bool = True) -> list[str]:
+                        date: str, *, enabled: bool = True, indexed: bool = False) -> list[str]:
     """Invalidate conflicting single-value facts already landed in the store.
 
     Subject, scope, assertion and condition are part of the identity. Plural
@@ -517,20 +615,32 @@ def supersede_conflicts(store: MemoryStore, new_cards: list[MemoryCard],
     for card in new_cards:
         canon = canonical_predicate(card.predicate)
         if (card.assertion_type != "fact" or card.condition or not card.value
-                or not _CONFLICT_PREDS_RE.fullmatch(canon)):
+                or canon not in UPDATE_PREDICATES):
             continue
         landed = store.get(card.id)
         if landed is None or landed.forget_request_id is not None:
             continue
-        for old in store.active_at(date):
+        later = []
+        options = store.fact_slot(card.subject, card.scope, canon) if indexed else store.all_cards()
+        for old in options:
             if (old.id in new_ids or old.subject != card.subject
                     or old.scope != card.scope or old.assertion_type != "fact"
                     or old.condition or not old.value
                     or canonical_predicate(old.predicate) != canon):
                 continue
-            if not same_fact(old.predicate, old.value, card.predicate, card.value):
+            if old.forget_request_id is not None or same_fact(
+                old.predicate, old.value, card.predicate, card.value
+            ):
+                continue
+            if old.active_at(date):
                 store.supersede(old.id, card.id, date)
                 superseded.append(old.id)
+            elif old.valid_from and old.valid_from > date and old.active_at(old.valid_from):
+                later.append(old)
+        if later:
+            successor = min(later, key=lambda old: (old.valid_from, old.id))
+            store.supersede(card.id, successor.id, successor.valid_from)
+            superseded.append(card.id)
     return superseded
 
 
@@ -550,6 +660,8 @@ class AtomApplyStats:
     note_cards_skipped_tombstone: int = 0
     superseded: int = 0
     superseded_ids: list[str] = field(default_factory=list)
+    corrected_ids: list[str] = field(default_factory=list)
+    updates_pending: int = 0
     cards_evicted: int = 0
 
     def as_dict(self) -> dict:
@@ -562,9 +674,11 @@ class AtomStore:
     CAPACITY = 400  # 单用户原子容量上限（遗忘策略触发条件）
 
     def __init__(self, store: MemoryStore, *, supersede_on_conflict: bool = True,
-                 capacity: int | None | object = _DEFAULT_CAPACITY) -> None:
+                 capacity: int | None | object = _DEFAULT_CAPACITY,
+                 guard_updates: bool = False) -> None:
         self.store = store
         self.supersede_on_conflict = supersede_on_conflict
+        self.guard_updates = guard_updates
         if capacity is not _DEFAULT_CAPACITY and capacity is not None:
             if not isinstance(capacity, int) or isinstance(capacity, bool) or capacity < 1:
                 raise ValueError("capacity must be a positive integer or None")
@@ -575,9 +689,14 @@ class AtomStore:
         store.run_write(initialize_meta)
         self.sources = SourceRepository(store)
 
-    def _find_duplicate(self, a: dict, session: Session) -> MemoryCard | None:
+    def _find_duplicate(self, a: dict, session: Session, *, indexed: bool = False) -> MemoryCard | None:
         """在当前有效卡中找同事实卡（_same_fact：别名 + token 子集，Bug3②）。"""
-        for old in self.store.active_at(session.date):
+        options = (self.store.active_slot(a.get("subject", "user"), a.get("scope", "personal"),
+                                          canonical_predicate(a["predicate"]), session.date)
+                   if indexed and a.get("assertion_type", "fact") == "fact" and not a.get("condition")
+                   and canonical_predicate(a["predicate"]) in UPDATE_PREDICATES
+                   else self.store.active_at(session.date))
+        for old in options:
             if (old.subject != a.get("subject", "user") or old.scope != a.get("scope", "personal")
                     or old.assertion_type != a.get("assertion_type", "fact")
                     or old.condition != a.get("condition", "")):
@@ -589,7 +708,9 @@ class AtomStore:
                 return old
         return None
 
-    def add_atom_with_status(self, a: dict, session: Session) -> dict:
+    def add_atom_with_status(self, a: dict, session: Session, *,
+                             corrections: tuple[MemoryCard, ...] = (),
+                             indexed: bool = False) -> dict:
         """写入单个原子并返回三态（design §3.7）：
         {"status": "landed|deduped|skipped_tombstone", "card_id": ...}。
 
@@ -601,15 +722,17 @@ class AtomStore:
         已落同一事实时，重述**并入既有卡**（复用其 id 刷新观测元数据、抬
         重要度），返回 landed 而不是插出第二张卡（卡 id 无唯一约束兜底）。
         """
-        hit = self._find_duplicate(a, session)
+        hit = self._find_duplicate(a, session, indexed=indexed)
         if hit is not None:
             self.store.adjust_atom_importance(hit.id, 0.05)
             self.sources.record_evidence(hit.id, a.get("source_refs", []))
             return {"status": "deduped", "card_id": hit.id}
         card = atom_to_card(a, session)
+        if corrections:
+            self._inherit_corrected_interval(card, corrections)
 
         def _land() -> dict:
-            dup = self._find_duplicate(a, session)   # 事务内复查（写锁下新鲜读）
+            dup = self._find_duplicate(a, session, indexed=indexed)
             if dup is not None:
                 card.id = dup.id          # 同事实重述 → 并入既有卡（复用 id）
                 self.store.add_card(card)
@@ -623,7 +746,8 @@ class AtomStore:
             # located_in/Shanghai 必须让旧住址失效（此前精确比较漏判，
             # CURRENT 视图同时存在两张有效居住地卡）。
             superseded = supersede_conflicts(self.store, [card], session.date,
-                                             enabled=self.supersede_on_conflict)
+                                             enabled=self.supersede_on_conflict and not corrections,
+                                             indexed=indexed)
             return {"status": "landed", "card_id": card.id,
                     "superseded": len(superseded), "superseded_ids": superseded}
 
@@ -632,6 +756,115 @@ class AtomStore:
             self.sources.record_evidence(out["card_id"], a.get("source_refs", []))
         out["cards_evicted"] = self._enforce_capacity(session.date)
         return out
+
+    @staticmethod
+    def _inherit_corrected_interval(card: MemoryCard, originals: tuple[MemoryCard, ...]) -> None:
+        source = min(originals, key=lambda old: (old.valid_from, old.id))
+        card.valid_from = source.valid_from
+        card.valid_to = source.valid_to
+
+    def _semantic_previous_value(self, atom: dict, session: Session,
+                                 known: tuple[MemoryCard, ...]) -> str:
+        previous = atom.get("previous_value", "")
+        named_in_update = bool(previous and _literal_value(previous, atom["intent_quote"]))
+        if named_in_update and any(fact_tokens(old.value) == fact_tokens(previous) for old in known):
+            return previous
+        earlier = [ref for ref in atom.get("source_refs", ())
+                   if ref["role"] == "user" and ref["evidence_kind"] == "supporting"
+                   and ref["session_id"] != session.session_id
+                   and (not atom.get("previous_source_id") or ref["source_id"] == atom["previous_source_id"])]
+        if not earlier:
+            return previous if named_in_update else ""
+        linked = set()
+        for ref in earlier:
+            if previous and not _literal_value(previous, ref["quote"]):
+                continue
+            rows = self.store.conn.execute(
+                "SELECT e.card_id FROM memory_evidence e JOIN source_spans s ON s.source_id=e.source_id"
+                " JOIN source_spans cited ON cited.message_id=s.message_id"
+                " WHERE cited.source_id=? AND e.quote_start<? AND e.quote_end>?",
+                (ref["source_id"], ref["end"], ref["start"]))
+            linked.update(row[0] for row in rows)
+        values = {fact_tokens(old.value): old.value for old in known if old.id in linked
+                  and (atom.get("previous_source_id") or not previous
+                       or fact_tokens(old.value) == fact_tokens(previous))}
+        return next(iter(values.values())) if len(values) == 1 else (previous if named_in_update else "")
+
+    def _review_update(self, card: MemoryCard, session: Session, quote: str, *,
+                       atom: dict | None = None, indexed: bool = False, retain_current: bool = False):
+        """Return the write decision, intended corrections and confirmations for one claim."""
+        canon = canonical_predicate(card.predicate)
+        if (card.assertion_type != "fact" or card.condition or not card.value
+                or canon not in UPDATE_PREDICATES
+                or not 0 <= card.turn_start < len(session.turns)
+                or session.turns[card.turn_start].role != "user"):
+            return "record", (), [], ""
+        previous = ""
+        if atom is not None:
+            intent = atom["update_intent"]
+            if intent in ("change", "correction", "confirmation") and not atom.get("intent_grounded"):
+                intent = "uncertain"
+        else:
+            turn = session.turns[card.turn_start].content
+            intent = update_intent(turn, quote)
+            target, previous = residence_in(turn) if canon == "lives_in" else (None, correction_reference(turn))
+            if target and target.ambiguous:
+                intent = "uncertain"
+            if target and intent != "uncertain" and not same_fact(canon, target.value, canon, card.value):
+                return "withdrawn", (), [], ""
+        known = (tuple(self.store.active_slot(card.subject, card.scope, canon, session.date)) if indexed else
+                 tuple(old for old in self.store.active_at(session.date)
+                       if old.subject == card.subject and old.scope == card.scope
+                       and old.assertion_type == "fact" and not old.condition and old.value
+                       and canonical_predicate(old.predicate) == canon))
+        if atom is not None and intent == "correction":
+            previous = self._semantic_previous_value(atom, session, known)
+
+        def conflicts(value: str) -> tuple[MemoryCard, ...]:
+            return tuple(old for old in known if not same_fact(canon, old.value, canon, value))
+
+        def pending_key(value: str, incumbents: tuple[MemoryCard, ...]) -> str:
+            return json.dumps([card.subject, card.scope, canon, fact_tokens(value),
+                               sorted({fact_tokens(old.value) for old in incumbents})], ensure_ascii=False)
+
+        prior = conflicts(card.value)
+        key = pending_key(card.value, prior)
+        if retain_current and (prior or not known):
+            return "pending", (), [], key
+        if atom is not None and atom.get("reviewed_incumbent"):
+            expected = tuple(atom["reviewed_incumbent"])
+            if (expected not in {(old.id, old.value) for old in known}
+                    or any(fact_tokens(old.value) != fact_tokens(expected[1]) for old in known)):
+                return "pending", (), [], key
+            visible = self.sources.lookup("", session, card_ids=[expected[0]])
+            if tuple(atom["reviewed_source"]) not in {
+                    (span.message_id, span.focus_start, span.focus_end) for span in visible}:
+                return "pending", (), [], key
+        if intent == "uncertain":
+            return "pending", (), [], key
+        if intent == "correction" and previous:
+            originals = tuple(old for old in prior if fact_tokens(old.value) == fact_tokens(previous))
+            if len(originals) == len(prior):
+                withdrawn = self.sources.pending_update_ids(
+                    session, pending_key(previous, conflicts(previous)))
+                return "record", originals, [(item, "rejected") for item in withdrawn], ""
+        if intent == "confirmation":
+            confirmations = self.sources.pending_update_ids(session, key)
+            if confirmations:
+                return "record", (), [(item, "resolved") for item in confirmations], ""
+        if not prior or (intent == "change" and (atom is None or len({fact_tokens(o.value) for o in prior}) == 1)):
+            return "record", (), [], ""
+        return "pending", (), [], key
+
+    def _finish_update(self, result: dict, stats: AtomApplyStats,
+                       corrections: tuple[MemoryCard, ...], pending_decisions: list[tuple[str, str]]) -> None:
+        card_id = result.get("card_id")
+        if not card_id:
+            return
+        for old in corrections:
+            if self.store.correct(old.id, card_id):
+                stats.corrected_ids.append(old.id)
+        self.sources.finish_updates(pending_decisions)
 
     def add_atom(self, a: dict, session: Session) -> str | None:
         """旧 API 薄包装：写入单个原子 → 落库返回 card id，否则 None。
@@ -681,7 +914,7 @@ class AtomStore:
                 removed += self.store.conn.execute("DELETE FROM cards WHERE id=?", (c.id,)).rowcount
                 self.store.conn.execute("DELETE FROM atom_meta WHERE id=?", (c.id,))
                 self.store.conn.execute("DELETE FROM memory_evidence WHERE card_id=?", (c.id,))
-            self.store.conn.commit()
+            self.store.commit_write()
             return removed
         evicted = self.store.run_write(_purge)   # Bug1：串行 + 锁竞争有界重试
         self.store._dirty = True
@@ -706,7 +939,10 @@ class AtomStore:
         return {"atoms": added}
 
     def apply_atoms_with_stats(self, session: Session,
-                               atom_dicts: list[dict], *, sources_captured: bool = False) -> "AtomApplyStats":
+                               atom_dicts: list[dict], *, sources_captured: bool = False,
+                               deferred_inputs: list[dict] | None = None,
+                               retained_slots: set[tuple] | None = None,
+                               semantic_updates: bool = False) -> "AtomApplyStats":
         """按会话时序应用抽取结果并返回精确计量（design §3.7，唯一写入口）。
 
         语义原子 → 情景保底句 → 助手笔记 → 容量淘汰。
@@ -715,11 +951,57 @@ class AtomStore:
         「同 fact_key updated」不成立——不设 updated 伪计数）；
         skipped_tombstone 单独计数。规则层全程只写这一次。
         """
+        if self.guard_updates:
+            return self.store.write_txn(lambda: self._apply_atoms(
+                session, atom_dicts, sources_captured=sources_captured, deferred_inputs=deferred_inputs,
+                semantic_updates=semantic_updates, retained_slots=retained_slots))
+        return self._apply_atoms(
+            session, atom_dicts, sources_captured=sources_captured, deferred_inputs=deferred_inputs,
+            semantic_updates=False)
+
+    def _apply_atoms(self, session: Session, atom_dicts: list[dict], *,
+                     sources_captured: bool, deferred_inputs: list[dict] | None,
+                     semantic_updates: bool, retained_slots: set[tuple] | None = None) -> AtomApplyStats:
         if not sources_captured:
             self.sources.capture(session, contextual_episodes(session), record_attempts=False)
         stats = AtomApplyStats()
-        for a in atom_dicts:
-            r = self.add_atom_with_status(a, session)
+        held: dict[str, dict] = {}
+        blocked_turns: set[int] = set()
+        semantic_turns: set[int] = set()
+        if semantic_updates:
+            semantic_turns.update(item["semantic_turn"] for item in deferred_inputs or ()
+                                  if item.get("semantic_turn") is not None)
+
+        def review(card: MemoryCard, quote: str, atom: dict | None = None):
+            slot = (card.turn_start, card.subject, card.scope, canonical_predicate(card.predicate))
+            decision, corrections, confirmations, key = self._review_update(
+                card, session, quote, atom=atom, indexed=semantic_updates,
+                retain_current=bool(retained_slots and slot in retained_slots))
+            if decision != "record":
+                blocked_turns.add(card.turn_start)
+            if decision == "pending" and key not in held:
+                held[key] = {"quote": quote or session.turns[card.turn_start].content,
+                             "reason": "unconfirmed_update", "update_key": key}
+            return decision, corrections, confirmations
+
+        ordered = _order_semantic_atoms(atom_dicts) if semantic_updates else atom_dicts
+        for a in ordered:
+            corrections, confirmations = (), []
+            if self.guard_updates:
+                candidate = atom_to_card(a, session)
+                typed = None
+                if (semantic_updates and a.get("update_intent") is not None
+                        and canonical_predicate(a["predicate"]) in UPDATE_PREDICATES
+                        and 0 <= candidate.turn_start < len(session.turns)
+                        and session.turns[candidate.turn_start].role == "user"
+                        and candidate.assertion_type != "assistant_statement"):
+                    typed = a
+                    semantic_turns.add(candidate.turn_start)
+                decision, corrections, confirmations = review(candidate, a.get("quote", ""), typed)
+                if decision != "record":
+                    continue
+            r = self.add_atom_with_status(a, session, corrections=corrections, indexed=semantic_updates)
+            self._finish_update(r, stats, corrections, confirmations)
             stats.superseded += r.get("superseded", 0)
             stats.superseded_ids.extend(r.get("superseded_ids", []))
             stats.cards_evicted += r.get("cards_evicted", 0)
@@ -732,31 +1014,61 @@ class AtomStore:
         # 情景层：V1 规则信息句 + 助手笔记。
         # 修复：情景层 profile 卡同样参与冲突失效（此前仅原子层有——旧住址等
         # 情景卡永远 active 干扰当前态问答，mock/降级路径尤甚）
-        for card in extract_cards_rules(session):
+        for card in extract_cards_rules(session, skip_turns=semantic_turns):
             if card.kind == "note":
                 continue  # 助手内容统一走 _assistant_notes 切块
+            corrections, confirmations = (), []
+            if self.guard_updates:
+                turn = session.turns[card.turn_start].content
+                residence, _ = residence_in(card.content)
+                intent = update_intent(turn, residence.quote if residence else card.content)
+                if residence and (card.predicate in ("lives_in", "other") or intent == "correction"):
+                    card.predicate = "lives_in"
+                    card.kind = "profile"
+                    card.value = residence.value
+                    if intent in ("correction", "confirmation"):
+                        card.content = f"lives_in: {residence.value} — {residence.quote}"
+                    decision, corrections, confirmations = review(card, residence.quote)
+                    if decision != "record":
+                        continue
+                    if corrections:
+                        self._inherit_corrected_interval(card, corrections)
+                else:
+                    if card.turn_start in blocked_turns or intent == "correction":
+                        continue
+                    if any(item.get("quote") and item["quote"] in turn for item in deferred_inputs or ()):
+                        continue
+                    decision, corrections, confirmations = review(card, card.content)
+                    if decision != "record":
+                        continue
             rule_superseded: list[str] = []
+            rule_card_id: list[str] = []
 
             def _rule_once(card=card) -> str:
                 """事务内复查→插入（评审：规则卡同样不得跨进程 check-then-insert）。"""
                 rule_superseded.clear()  # Count only the successful transaction attempt.
-                if _active_rule_content_dup(self.store, card, session.date) is not None:
+                duplicate = _active_rule_content_dup(self.store, card, session.date)
+                if duplicate is not None:
+                    rule_card_id[:] = [duplicate.id]
                     return "deduped"      # 同内容规则卡（不同 batch/通道）只落一张
                 fact_dup = _active_rule_fact_dup(self.store, card, session.date)
                 if fact_dup is not None:
                     # 评审②：同事实换句表述不新增卡，但必须合并未覆盖的句子——
                     # 整句丢弃会连带丢掉同一 turn 的其它事实（如 "Mochi"）。
                     _merge_rule_content(self.store, fact_dup, card.content)
+                    rule_card_id[:] = [fact_dup.id]
                     return "deduped"
                 status = self.store.add_card(card)
                 if status == "skipped_tombstone":
                     return "skipped_tombstone"
+                rule_card_id[:] = [card.id]
                 self.store.upsert_atom_meta(card.id, 0.5)
                 # 冲突失效（评审）：与原子层同口径——规范谓词 + same_fact。
                 # 同一事实已被 _active_rule_dup 拦下；此处只失效"同谓词不同值"
                 # （换句表述的 name/lives_in 不再各留一张）。
                 superseded = supersede_conflicts(self.store, [card], session.date,
-                                                 enabled=self.supersede_on_conflict)
+                                                 enabled=self.supersede_on_conflict and not corrections,
+                                                 indexed=semantic_updates)
                 rule_superseded.extend(superseded)
                 return status
 
@@ -768,6 +1080,8 @@ class AtomStore:
                 continue
             if status == "inserted":
                 stats.rule_cards_added += 1
+            if rule_card_id:
+                self._finish_update({"card_id": rule_card_id[0]}, stats, corrections, confirmations)
         for ti, turn in enumerate(session.turns):
             if turn.role != "assistant":
                 continue
@@ -797,6 +1111,9 @@ class AtomStore:
                     stats.note_cards_added += 1
         # D16：容量遗忘统一出口——规则情景层/助手笔记也参与淘汰（原先仅原子层）
         stats.cards_evicted += self._enforce_capacity(session.date)
+        if held:
+            self.sources.defer(session, list(held.values()))
+        stats.updates_pending = len(held)
         return stats
 
     def apply_atoms(self, session: Session, atom_dicts: list[dict]) -> int:
@@ -1020,6 +1337,12 @@ def extract_group_cached(backend, extract_cfg, g: dict) -> list:
     """Only complete successful extractions are cached; old cache keys are isolated."""
     import os
     import tempfile
+    # Explicit evaluation fallback: write no semantic atoms and let
+    # AtomStore.apply_atoms_with_stats() create its rule/profile/note cards.
+    # This makes pure local lexical benchmarks possible without an extraction
+    # model while keeping the normal product path unchanged.
+    if os.environ.get("LMEM_EVAL_SKIP_ATOM_EXTRACTION") == "1":
+        return [[] for _ in g["sessions"]]
     extract_fast = replace(extract_cfg, thinking=False)
     # The key is fixed before internal retrieval augments the caller's contexts.
     key = _group_cache_key(g, extract_fast)

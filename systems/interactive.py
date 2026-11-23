@@ -26,11 +26,13 @@ from dataclasses import dataclass, field, replace
 from typing import Optional
 
 from lmem.llm.client import (AnthropicMessagesBackend, BaseBackend, MockBackend,
-                             OpenAICompatBackend)
+                             OpenAICompatBackend, OperationBudgetExceeded,
+                             operation_deadline, remaining_request_budget)
 from lmem.memory.forget import ForgetService
 from lmem.memory.schema import MemoryCard, Session, Turn
-from lmem.memory.input_pipeline import parse_text_sessions
+from lmem.memory.input_pipeline import SourceSpan, parse_text_sessions
 from lmem.memory.grounding import contextual_episodes
+from lmem.memory.sources import SourceRevisionChanged
 from lmem.memory.strength import DecayConfig, load_decay_config
 from lmem.memory.store import MemoryStore
 from lmem.memory.timebase import normalize_day_strict, today_iso
@@ -38,6 +40,7 @@ from lmem.memory.writer import delete_session_cards
 from systems.index import DenseIndex
 from systems.write import (AtomStore, _EXTRACT_REASON_CN, dedupe_atoms,
                            extract_atoms_with_status)
+from systems.update_review import load_prior_states
 from systems.retrieval import retrieve_atoms
 from systems.prompts import ABSTAIN_PHRASE, GEN_SYSTEM_V3, QTYPE_HINTS
 from systems.prompts import evidence_lines, build_prompt, RETRY_ADDON
@@ -61,9 +64,14 @@ def _tracked_operation(method):
     @wraps(method)
     def wrapped(self, *args, **kwargs):
         self._begin_operation()
+        token = None
+        if operation_deadline.get() is None:
+            token = operation_deadline.set(time.monotonic() + self.resilience.operation_timeout_s)
         try:
             return method(self, *args, **kwargs)
         finally:
+            if token is not None:
+                operation_deadline.reset(token)
             self._end_operation()
     return wrapped
 
@@ -155,7 +163,9 @@ class InteractiveMemory:
                  model_config=None, owns_store=None, owns_backend=None,
                  harness_config=None, evidence_tokens: int = DEFAULT_EVIDENCE_TOKENS,
                  supersede_on_conflict: bool = True, capacity: int | None = 400,
-                 fallback=None, resilience=None, space: str = "default") -> None:
+                 fallback=None, resilience=None, space: str = "default",
+                 semantic_updates: bool = True, semantic_update_lookup: bool = True,
+                 contrastive_updates: bool = True) -> None:
         from lmem.spaces import validate_space
         self.space = validate_space(space)
         if store is not None and getattr(store, "space", "default") != self.space:
@@ -174,6 +184,8 @@ class InteractiveMemory:
         self.harness_config = harness_config
         self.evidence_tokens = evidence_tokens
         self._fallback_instance = None
+        self._route_lock = threading.RLock()
+        self._route_trace = threading.local()
         from lmem.runtime import FallbackConfig, ResilienceConfig
         from systems.model_catalog import resolve_api_key
         self.resilience = resilience if resilience is not None else ResilienceConfig.from_env()
@@ -181,6 +193,9 @@ class InteractiveMemory:
         choice = llm or LLMChoice()
         key, self._llm_key_error = resolve_api_key(choice.api_key)
         self.llm_choice = replace(choice, api_key=key)
+        self.semantic_updates = semantic_updates and self.llm_choice.protocol != "mock"
+        self.semantic_update_lookup = semantic_update_lookup
+        self.contrastive_updates = self.semantic_updates and contrastive_updates
         fallback_key, self._fallback_key_error = resolve_api_key(self.fallback.api_key)
         self.fallback = replace(self.fallback, api_key=fallback_key)
         self.embed_choice = replace(embed or EmbedChoice(),
@@ -199,6 +214,7 @@ class InteractiveMemory:
             else load_decay_config()
         self.atoms = AtomStore(
             self.store,
+            guard_updates=harness_config is None,
             capacity=(harness_config.writer.capacity if harness_config is not None else capacity))
         self.atoms.supersede_on_conflict = supersede_on_conflict
         if harness_config is not None:
@@ -222,7 +238,7 @@ class InteractiveMemory:
         # 启动预算）——改为后台 daemon 预热；首次检索有界等待（见
         # _ensure_index_fresh），未就绪本轮退化为 BM25，不再把整库嵌入塞进
         # 工具调用（10^4 卡约 70s 会超 agent 工具超时）。
-        self._index_sig: Optional[tuple] = None
+        self._synced_index_revision: Optional[int] = None
         self._index_thread: Optional[threading.Thread] = None
         self._index_build_error: Optional[BaseException] = None
         self._index_build_lock = threading.Lock()
@@ -235,7 +251,12 @@ class InteractiveMemory:
         self.llm_status = "ok"
         self.degraded_to: Optional[str] = None
         self._degrade_until = 0.0     # 熔断窗口：降级后 5 分钟内直接走备用端点
+        self._fallback_retry_at = 0.0
+        self._extract_retry_at = 0.0
+        self._backup_extract_retry_at = 0.0
         self._resolved_cache: dict = {}
+        if self.llm_choice.protocol != "mock" and self.store.path != ":memory:":
+            threading.Thread(target=self._run_recovery, name="lmem-memory-recovery", daemon=True).start()
 
     # ------------------------------------------------------------ forget 门面
     @property
@@ -342,29 +363,40 @@ class InteractiveMemory:
         fb = fb or self._fallback_cfg()
         if fb is None:
             return None
-        if self._fallback_instance is None:
-            if self.fallback.protocol == "anthropic":
-                self._fallback_instance = AnthropicMessagesBackend(
-                    base_url=fb.base_url, api_key=fb.api_key(), model=fb.name)
-            else:
-                self._fallback_instance = OpenAICompatBackend()
-            self._fallback_instance.fast_fail_timeout_s = self.resilience.llm_timeout_s
-        return self._fallback_instance
+        with self._route_lock:
+            if self._fallback_instance is None:
+                if self.fallback.protocol == "anthropic":
+                    self._fallback_instance = AnthropicMessagesBackend(
+                        base_url=fb.base_url, api_key=fb.api_key(), model=fb.name)
+                else:
+                    self._fallback_instance = OpenAICompatBackend()
+                self._fallback_instance.fast_fail_timeout_s = self.resilience.llm_timeout_s
+            return self._fallback_instance
 
-    def _reset_degrade_state(self) -> None:
+    def _record_route(self, status: str, target: str | None) -> None:
+        self._route_trace.result = (status, target)
+        with self._route_lock:
+            self.llm_status = status
+            self.degraded_to = target
+
+    def _reset_degrade_state(self, *, extraction: bool = False) -> None:
         """主端点成功后复位全局降级态（design §3.9 评审第 11 条）。
 
         此前 degraded_to 只在降级时设置、从不复位，stats()/MCP 会长期误报
         「当前经备用供应商」。主端点成功即复位；备用成功不复位（本批次仍
         显示 degraded_to=fallback）。
         """
-        self.degraded_to = None
-        self._degrade_until = 0.0
-        self._fallback_retry_at = 0.0
-        self.llm_status = "ok"
+        with self._route_lock:
+            self._degrade_until = 0.0
+            self._fallback_retry_at = 0.0
+            if extraction:
+                self._extract_retry_at = 0.0
+                self._backup_extract_retry_at = 0.0
+            self._record_route("ok", None)
 
     def _call_fb(self, *, task, model_cfg, system, user, extra=None, schema=None):
         """备用端点调用（匹配协议的后端 + fast_fail 预算，design §3.5/§3.9）。"""
+        remaining_request_budget(self.resilience.llm_timeout_s)
         backend = self._fallback_backend(model_cfg)
         return backend.complete(task=task, model_cfg=model_cfg, system=system,
                                 user=user, extra=extra, schema=schema,
@@ -377,8 +409,10 @@ class InteractiveMemory:
         The circuit also applies when no backup is configured. Local evidence is
         reported as retrieval, never as a successful model-generated answer.
         """
+        status = "unavailable: primary cooling down"
         if time.time() >= self._degrade_until:
             try:
+                remaining_request_budget(self.resilience.llm_timeout_s)
                 cfg = self._model_cfg(purpose)
                 out = self.backend.complete(task=task, model_cfg=cfg, system=system,
                                             user=user, extra=extra, schema=schema,
@@ -387,12 +421,15 @@ class InteractiveMemory:
                     raise ValueError("模型返回空内容")
                 self._reset_degrade_state()
                 return out
+            except OperationBudgetExceeded:
+                status = "operation_budget_exhausted"
             except Exception as exc:
                 if self.llm_choice.protocol == "mock":
                     raise
                 reason = str(exc) if str(exc).startswith("连接配置不可用：") else type(exc).__name__
-                self.llm_status = f"unavailable: {reason}"
-                self._degrade_until = time.time() + self.resilience.llm_cooldown_s
+                status = f"unavailable: {reason}"
+                with self._route_lock:
+                    self._degrade_until = time.time() + self.resilience.llm_cooldown_s
         fb = self._fallback_cfg()
         if fb is not None and time.time() >= getattr(self, "_fallback_retry_at", 0):
             try:
@@ -400,14 +437,17 @@ class InteractiveMemory:
                                     user=user, extra=extra, schema=schema)
                 if task == "generate" and not (out.text or "").strip():
                     raise ValueError("备用模型返回空内容")
-                self.degraded_to = "fallback"
+                self._record_route(status, "fallback")
                 return out
+            except OperationBudgetExceeded:
+                status = "operation_budget_exhausted"
             except Exception as exc:
-                self.llm_status = f"fallback_unavailable: {type(exc).__name__}"
-                self._fallback_retry_at = time.time() + self.resilience.llm_cooldown_s
-        self.degraded_to = "rules" if task == "extract" else "evidence"
+                status = f"fallback_unavailable: {type(exc).__name__}"
+                with self._route_lock:
+                    self._fallback_retry_at = time.time() + self.resilience.llm_cooldown_s
+        self._record_route(status, "rules" if task == "extract" else "evidence")
         if task != "generate":
-            raise RuntimeError(self.llm_status)
+            raise RuntimeError(status)
         from lmem.llm.client import Completion
         evidence = (extra or {}).get("evidence", [])
         lines = [f"[{item.get('cite', i)}] {item['content']}"
@@ -416,36 +456,51 @@ class InteractiveMemory:
                 if lines else ABSTAIN)
         return Completion(text=text, model="evidence")
 
+    def _extract_session(self, backend, config, session, capture_episode, episodes=None):
+        """Use the same update and evidence policies for foreground, backup and replay."""
+        return extract_atoms_with_status(
+            backend, config, session, fast_fail=True, retry_empty=False,
+            context_lookup=self._lookup_update_history,
+            update_slot_lookup=self._lookup_update_slot if self.semantic_updates else None,
+            prior_states=self._prior_states if self.contrastive_updates else None,
+            on_episode=capture_episode, episodes=episodes)
+
     def _extract_via_fallback(self, session):
         """主端点失败后：切备用供应商重试抽取（fast_fail 预算，design §3.5）。
 
         成功返回 ExtractionResult，失败/无备用返回 None。
         备用后端按备用协议构造（OpenAICompatBackend），不复用主协议 backend。
         """
-        if time.time() >= self._degrade_until:
-            self._degrade_until = time.time() + self.resilience.llm_cooldown_s
-        self.degraded_to = "rules"
+        status, _ = getattr(self._route_trace, "result", (self.llm_status, None))
+        self._record_route(status, "rules")
         fb = self._fallback_cfg()
         if fb is None:
             return None
-        if time.time() < getattr(self, "_fallback_retry_at", 0):
+        if time.time() < max(self._fallback_retry_at, self._backup_extract_retry_at):
             return None
         try:
-            res = extract_atoms_with_status(self._fallback_backend(fb), fb,
-                                            session, fast_fail=True,
-                                            retry_empty=False, context_lookup=self.sources.lookup,
-                                            on_episode=self.sources.capture_episode)
+            remaining_request_budget(self.resilience.llm_timeout_s)
+            capture_episode = (self.sources.capture_current_episode if operation_deadline.get() is not None
+                               else self.sources.capture_episode)
+            res = self._extract_session(self._fallback_backend(fb), fb, session, capture_episode)
             if res.reason not in _HEALTHY_EXTRACTION_REASONS:
-                self.llm_status = f"fallback_extract_failed: {res.reason}"
-                self._fallback_retry_at = time.time() + self.resilience.llm_cooldown_s
+                with self._route_lock:
+                    self._backup_extract_retry_at = time.time() + self.resilience.llm_cooldown_s
+                self._record_route(f"fallback_extract_failed: {res.reason}", "rules")
                 return res  # Preserve grounded partial atoms and the failure reason.
-            self.degraded_to = "fallback"
+            self._record_route(status, "fallback")
             print(f"[lmem] 备用模型抽取完成（{len(res.atoms)} 原子）",
                   file=sys.stderr, flush=True)
             return res
+        except OperationBudgetExceeded:
+            self._record_route("operation_budget_exhausted", "rules")
+            return None
+        except SourceRevisionChanged:
+            raise
         except Exception as exc:  # noqa: BLE001
-            self.llm_status = f"fallback_also_failed: {type(exc).__name__}"
-            self._fallback_retry_at = time.time() + self.resilience.llm_cooldown_s
+            with self._route_lock:
+                self._fallback_retry_at = time.time() + self.resilience.llm_cooldown_s
+            self._record_route(f"fallback_also_failed: {type(exc).__name__}", "rules")
             return None
 
     def api_health(self, embed_url: Optional[str] = None) -> dict:
@@ -493,6 +548,8 @@ class InteractiveMemory:
         n_sessions, n_atoms, n_atoms_added = 0, 0, 0
         cards_added = superseded = cards_evicted = 0
         superseded_ids: list[str] = []
+        corrected_ids: list[str] = []
+        updates_pending = 0
         infos: list[str] = []
         level = "none"
         degraded_to = ""
@@ -516,6 +573,8 @@ class InteractiveMemory:
                             + stat.get("note_cards_added", 0))
             superseded += stat.get("superseded", 0)
             superseded_ids.extend(stat.get("superseded_ids", []))
+            corrected_ids.extend(stat.get("corrected_ids", []))
+            updates_pending += stat.get("updates_pending", 0)
             cards_evicted += stat.get("cards_evicted", 0)
             if stat.get("warning"):
                 warnings.append(stat["warning"])
@@ -534,6 +593,8 @@ class InteractiveMemory:
                "atoms_added": n_atoms_added,
                "cards_added": cards_added, "superseded": superseded,
                "superseded_ids": list(dict.fromkeys(superseded_ids)),
+               "corrected_ids": list(dict.fromkeys(corrected_ids)),
+               "updates_pending": updates_pending,
                "cards_evicted": cards_evicted,
                "cards": self.store.stats()["cards"],
                "notice_level": level, "input": input_diagnostics}
@@ -553,25 +614,21 @@ class InteractiveMemory:
 
     @_tracked_operation
     def ingest_session(self, session: Session) -> dict:
-        """单会话写入：原子抽取（原因码 + 降级链）→ 双层落库 → 空结果边界。
-
-        P2（design §3.2/§3.4/§3.6/§3.7/§3.8/§3.9）：
-        - 直接调用 extract_atoms_with_status（fast_fail=True, retry_empty=True），
-          reason/detail 全程保留；不再有 extract_atoms_fast 中间层；
-        - 规则层只由 apply_atoms_with_stats 写一次（删除异常分支的手工写库）；
-        - user_memory_output = atoms_added + rule_cards_added（助手笔记不计）；
-          合法空原子 + 零用户产出 → warning（不再静默"健康但零产出"）；
-        - Mock：info/warning 一律带「Mock 离线演示（非真实 LLM）」前缀且级别
-          正交；Mock 主抽取异常如实可见（不再被 protocol != mock 静默跳过）；
-        - history/返回值携带本次局部降级 trace；主端点成功复位全局降级态。
-        """
+        """Save the source revision, extract outside the write transaction, then publish."""
         self._require_open()
         if session.conversation_id:
             session = replace(session, context_spans=self.sources.context_for(session))
         episodes = contextual_episodes(session)
-        self.sources.capture(session, episodes)
-        self.store.add_session(session.session_id, session.date, len(session.turns))
         is_mock = self.llm_choice.protocol == "mock"
+
+        def capture():
+            self.sources.capture(session, episodes)
+            self.store.add_session(session.session_id, session.date, len(session.turns))
+            if not is_mock and self.store.path != ":memory:" and episodes:
+                return self.sources.schedule_retry(
+                    session, time.time() + self.resilience.operation_timeout_s + 30)
+
+        revision = self.store.write_txn(capture)
         trace = {"llm": self.llm_choice.protocol, "llm_status": "ok",
                  "degraded_to": "", "primary_extract_status": "",
                  "fallback_extract_status": "", "extract_status": ""}
@@ -580,35 +637,43 @@ class InteractiveMemory:
         exc_name = ""
         raw_detail: dict = {}
         pending: list[dict] = []
+        retained_slots = set()
         try:
-            if not is_mock and time.time() < self._degrade_until:
+            if not is_mock and time.time() < max(self._degrade_until, self._extract_retry_at):
                 raise RuntimeError("模型连接冷却中，使用降级路径")
+            remaining_request_budget(self.resilience.llm_timeout_s)
             cfg = self._model_cfg("extract")
-            res = extract_atoms_with_status(
-                self.backend, cfg, session,
-                fast_fail=True, retry_empty=False, context_lookup=self.sources.lookup,
-                on_episode=self.sources.capture_episode, episodes=episodes)
+            res = self._extract_session(self.backend, cfg, session,
+                                        self.sources.capture_current_episode, episodes)
             atoms = res.atoms
             pending = getattr(res, "pending", [])
+            retained_slots.update(getattr(res, "retained_slots", ()))
             atoms_extracted = len(res.atoms)
             raw_detail = res.detail
             trace["primary_extract_status"] = res.reason
             trace["extract_status"] = res.reason
             if res.reason in _HEALTHY_EXTRACTION_REASONS:
                 if res.reason != "empty_input":
-                    self._reset_degrade_state()
+                    self._reset_degrade_state(extraction=True)
             else:
-                self.llm_status = f"extract_failed: {res.reason}"
+                self._record_route(f"extract_failed: {res.reason}", None)
                 if not is_mock:
+                    if res.reason != "operation_budget_exhausted" and not res.detail.get("budget_exhausted"):
+                        with self._route_lock:
+                            self._extract_retry_at = time.time() + self.resilience.llm_cooldown_s
                     fb_res = self._extract_via_fallback(session)
                     if fb_res is not None:
                         trace["fallback_extract_status"] = fb_res.reason
                         atoms = [*atoms, *fb_res.atoms]
                         pending = [*pending, *getattr(fb_res, "pending", [])]
+                        retained_slots.update(getattr(fb_res, "retained_slots", ()))
                         raw_detail = {**raw_detail, "fallback": fb_res.detail}
                         atoms_extracted = len(atoms)
-                trace["llm_status"] = self.llm_status
-                trace["degraded_to"] = self.degraded_to or ""
+                route_status, target = self._route_trace.result
+                trace["llm_status"] = route_status
+                trace["degraded_to"] = target or ""
+        except SourceRevisionChanged:
+            raise
         except Exception as exc:  # noqa: BLE001 - 抽取失败 → 降级链 → 规则卡兜底
             exc_name = type(exc).__name__
             trace["extract_status"] = "extract_exception"
@@ -619,22 +684,44 @@ class InteractiveMemory:
                 self.llm_status = trace["llm_status"]
             else:
                 detail = str(exc) if str(exc).startswith("连接配置不可用：") else exc_name
-                self.llm_status = f"extract_failed: {detail}"
+                if not isinstance(exc, OperationBudgetExceeded):
+                    with self._route_lock:
+                        now = time.time()
+                        if now >= max(self._degrade_until, self._extract_retry_at):
+                            self._degrade_until = now + self.resilience.llm_cooldown_s
+                self._record_route(f"extract_failed: {detail}", None)
                 fb_res = self._extract_via_fallback(session)
-                trace["llm_status"] = self.llm_status
-                trace["degraded_to"] = self.degraded_to or ""
+                route_status, target = self._route_trace.result
+                trace["llm_status"] = route_status
+                trace["degraded_to"] = target or ""
                 if fb_res is not None:
                     trace["fallback_extract_status"] = fb_res.reason
                     atoms = fb_res.atoms
                     pending = getattr(fb_res, "pending", [])
+                    retained_slots.update(getattr(fb_res, "retained_slots", ()))
                     raw_detail = fb_res.detail
                     atoms_extracted = len(fb_res.atoms)
         # 唯一一次规则层写入（§3.4/§3.7）：原子 + 规则情景 + 助手笔记
         # Preserve prior valid memories on extraction failure. Deduplication makes
         # replay idempotent; source hashes retain changed versions for inspection.
-        stats = self.atoms.apply_atoms_with_stats(session, atoms, sources_captured=True)
-        self.sources.defer(session, pending)
-        self.sources.finish(session, trace["extract_status"])
+        effective_status = (trace["fallback_extract_status"] if trace["degraded_to"] == "fallback"
+                            else trace["extract_status"])
+
+        def publish():
+            self.sources.require_current(session)
+            stats = self.atoms.apply_atoms_with_stats(session, atoms, sources_captured=True,
+                                                       deferred_inputs=pending,
+                                                       retained_slots=retained_slots,
+                                                       semantic_updates=self.semantic_updates)
+            self.sources.defer(session, pending)
+            self.sources.finish(session, effective_status)
+            if revision:
+                retry_at = (None if effective_status in _HEALTHY_EXTRACTION_REASONS else
+                            time.time() + max(30, self.resilience.llm_cooldown_s))
+                self.sources.finish_retry(session.session_id, revision, ready_at=retry_at)
+            return stats
+
+        stats = self.store.write_txn(publish)
         user_output = stats.atoms_added + stats.rule_cards_added
         reason = trace["extract_status"]
         warning = ""
@@ -649,7 +736,7 @@ class InteractiveMemory:
                             f"（去重 {stats.atoms_deduped}，"
                             f"墓碑跳过 {stats.atoms_skipped_tombstone}）")
                     level = "info"
-            else:
+            elif not stats.updates_pending:
                 warning = (f"抽取 {atoms_extracted} 条但落库 0"
                            f"（去重 {stats.atoms_deduped}，"
                            f"墓碑跳过 {stats.atoms_skipped_tombstone}）；规则卡 0；"
@@ -705,6 +792,15 @@ class InteractiveMemory:
             if trace["fallback_extract_status"] not in ("", *_HEALTHY_EXTRACTION_REASONS):
                 warning += f"备用抽取失败（{trace['fallback_extract_status']}）。"
             level = "warning"
+        update_info = []
+        if stats.updates_pending:
+            update_info.append(f"{stats.updates_pending} 条状态更新待确认，当前记忆保持原值")
+        if stats.corrected_ids:
+            update_info.append(f"已更正 {len(stats.corrected_ids)} 张记忆卡")
+        if update_info:
+            info = "；".join(filter(None, [info, *update_info]))
+            if level == "none":
+                level = "info"
         if is_mock:
             # Mock 前缀与级别正交（§3.6 评审第 4/17 条 + B8）：前缀总是加，
             # 但零用户产出不得因前缀降为 info
@@ -726,7 +822,9 @@ class InteractiveMemory:
             "space": self.space,
             "persistent": self.store.path != ":memory:",
             "input": raw_detail,
-            "pending_inputs": len(pending),
+            "pending_inputs": len(pending) + stats.updates_pending,
+            "updates_pending": stats.updates_pending,
+            "corrected_ids": stats.corrected_ids,
             "atoms": atoms_extracted,
             "atoms_extracted": atoms_extracted,
             "atoms_added": stats.atoms_added,
@@ -753,6 +851,63 @@ class InteractiveMemory:
             "warning": warning,
         }
 
+    def _run_recovery(self) -> None:
+        while not self._stop_event.wait(30):
+            try:
+                self._recover_one()
+            except Exception as exc:
+                if not self._stop_event.is_set():
+                    print(f"[lmem] recovery: {type(exc).__name__}", file=sys.stderr, flush=True)
+
+    @_tracked_operation
+    def _recover_one(self) -> bool:
+        """Retry one stored revision, with database locks held only at claim and publish."""
+        now = time.time()
+        if self.llm_choice.protocol == "mock" or now < max(self._degrade_until, self._extract_retry_at):
+            return False
+        job = self.sources.claim_retry(now, now + self.resilience.operation_timeout_s + 30)
+        if job is None:
+            return False
+        session, revision, claim, offset = job
+        if session.conversation_id:
+            session = replace(session, context_spans=self.sources.context_for(session))
+        episodes = contextual_episodes(session)
+
+        def capture_episode(current, episode):
+            def record():
+                if not self.sources.retry_is_current(current, revision, claim):
+                    raise RuntimeError("Source revision changed during recovery")
+                self.sources.capture_episode(current, episode)
+            self.store.write_txn(record)
+
+        try:
+            result = self._extract_session(self.backend, self._model_cfg("extract"), session,
+                                           capture_episode, episodes[offset:offset + 1])
+        except Exception:
+            result = None
+
+        def publish():
+            if not self.sources.retry_is_current(session, revision, claim):
+                self.sources.finish_retry(session.session_id, revision, claim)
+                return False
+            if result is None or result.reason not in _HEALTHY_EXTRACTION_REASONS:
+                self.sources.finish_retry(session.session_id, revision, claim,
+                                          time.time() + max(30, self.resilience.llm_cooldown_s))
+                return False
+            self.atoms.apply_atoms_with_stats(session, result.atoms, sources_captured=True,
+                                               deferred_inputs=result.pending,
+                                               retained_slots=getattr(result, "retained_slots", ()),
+                                               semantic_updates=self.semantic_updates)
+            self.sources.defer(session, result.pending)
+            final = offset + 1 >= len(episodes)
+            if final:
+                self.sources.finish(session, result.reason)
+            self.sources.finish_retry(session.session_id, revision, claim,
+                                      None if final else time.time() + 30, advance=not final)
+            return True
+
+        return self.store.write_txn(publish)
+
     def _start_index_prewarm(self) -> None:
         """后台预热/重试稠密索引（daemon）：不占构造与检索预算。
 
@@ -765,7 +920,7 @@ class InteractiveMemory:
         def _run() -> None:
             try:
                 with self._index_build_lock:
-                    if not self._stop_event.is_set() and not hasattr(self, "_indexed_ids"):
+                    if not self._stop_event.is_set() and self._synced_index_revision is None:
                         self._refresh_index()
                 self._index_build_error = None
                 self._index_retry_at = 0.0
@@ -794,55 +949,73 @@ class InteractiveMemory:
         self._start_index_prewarm()
 
     def _ensure_index_fresh(self) -> None:
-        """D13：跨进程写入检测 + 稠密索引就绪保障（评审修复）。
-
-        - 首次检索：等待后台预热**有界**预算；预热仍在跑或已失败 → 本轮
-          BM25-only，仅调度后台退避重试——绝不在检索里同步整库嵌入。
-        - 预热/构建期间的写入可能不在构建快照里：就绪后先做一次增量补嵌
-          （评审③：否则这些卡在签名记账后永远不会被嵌入）。
-        - 签名只在索引**确实就绪**后才记账；失败不推进 → 不会静默永久降级。
-        """
-        sig = self.store.index_signature()   # 入口快照：期间新写入下次补嵌
-        if self._index_sig is None:
-            if self.index is not None:
-                if not hasattr(self, "_indexed_ids"):
-                    th = self._index_thread
-                    if th is not None and th.is_alive():
-                        th.join(self.resilience.index_wait_s)
-                    if not hasattr(self, "_indexed_ids"):
-                        # 预热仍在跑/已失败：后台重试，本轮 BM25-only
-                        self._maybe_retry_index_prewarm()
-                        return
-                # 预热快照之后的写入：先增量补嵌再记签名
-                if not self._rebuild_index_for_sig():
-                    return          # 补嵌失败：签名不落账，下次检索再试
-            self._index_sig = sig
+        """Wait briefly for prewarm, then sync writes made since its snapshot."""
+        if self.index is None:
             return
-        if sig != self._index_sig:
-            # 外部写入绕过了本进程 add_card → BM25 的 _dirty 未置位，
-            # 稠密增量索引也缺新卡。双索引统一在此同步。
-            self.store._dirty = True
-            if self.index is not None:
-                if not self._rebuild_index_for_sig():
-                    return          # 重建失败：签名不推进，下次检索继续重试
-            self._index_sig = sig
+        if self._synced_index_revision is None and self._index_thread is not None:
+            if self._index_thread.is_alive():
+                self._index_thread.join(self.resilience.index_wait_s)
+            if self._synced_index_revision is None:
+                self._maybe_retry_index_prewarm()
+                return
+        self._sync_index_if_stale()
 
-    def _rebuild_index_for_sig(self) -> bool:
-        """按跨进程签名增量重建；失败返回 False（不推进签名）。"""
+    def _sync_index_if_stale(self) -> None:
+        if self._synced_index_revision == self.store.index_signature():
+            return
         if self._index_build_error is not None and time.monotonic() < self._index_retry_at:
-            return False
+            return
         with self._index_build_lock:
+            if self._synced_index_revision == self.store.index_signature():
+                return
             try:
                 self._refresh_index()
                 self._index_build_error = None
                 self._index_retry_at = 0.0
                 self._index_retry_delay = self.resilience.index_retry_min_s
-                return True
             except Exception as exc:  # noqa: BLE001
                 self._index_build_error = exc
                 self._index_retry_at = time.monotonic() + self._index_retry_delay
                 self._index_retry_delay = min(self._index_retry_delay * 2, self.resilience.index_retry_max_s)
-                return False
+
+    def _ready_index(self):
+        if self.index is not None and self._synced_index_revision == self.store.index_signature():
+            return self.index
+        return None
+
+    def _lookup_update_history(self, query: str, session: Session) -> list[SourceSpan]:
+        """Use a ready snapshot for optional history lookup without waiting for index work."""
+        if not self.semantic_update_lookup or self.index is None:
+            return self.sources.lookup(query, session)
+        deadline = operation_deadline.get()
+        if deadline is not None and deadline - time.monotonic() < self.resilience.embedding_timeout_s:
+            return self.sources.lookup(query, session)
+        if self._index_build_lock.acquire(blocking=False):
+            try:
+                revision = self._synced_index_revision
+                if revision is not None and revision == self.store.index_signature():
+                    return self.sources.lookup(query, session, index=self.index,
+                                               index_revision=revision)
+            finally:
+                self._index_build_lock.release()
+        return self.sources.lookup(query, session)
+
+    def _prior_states(self, session: Session):
+        return load_prior_states(self.store, self.sources, session)
+
+    def _lookup_update_slot(self, atom: dict, session: Session) -> list[SourceSpan]:
+        """Recover the source of an exact prior fact before broadening the search."""
+        subject = atom.get("subject", "user")
+        scope = atom.get("scope", "personal")
+        predicate = atom.get("predicate")
+        query = str(atom.get("intent_quote") or atom.get("quote") or "").strip()
+        if all(isinstance(field, str) and field.strip() for field in (subject, scope, predicate)):
+            cards = self.store.active_slot(subject, scope, predicate, session.date)
+            ids = [card.id for card in reversed(cards) if card.forget_request_id is None]
+            evidence = self.sources.lookup(query, session, card_ids=ids)
+            if evidence:
+                return evidence
+        return self._lookup_update_history(query, session)
 
     def _refresh_index_if_built(self) -> None:
         """写入后的增量刷新；稠密索引尚未建立时**不做**全量嵌入。
@@ -852,46 +1025,25 @@ class InteractiveMemory:
         预热期间的写入由首次检索的就绪补嵌兜底（_ensure_index_fresh）。
         索引刷新失败不影响已落库的卡（调用方只关心写入结果）。
         """
-        if self.index is not None and hasattr(self, "_indexed_ids"):
-            self._rebuild_index_for_sig()
+        if self.index is not None and self._synced_index_revision is not None:
+            self._sync_index_if_stale()
 
     def _refresh_index(self) -> None:
-        """P1-4：增量索引——只嵌入新增卡，不再全库重建（万卡级写入从 O(N) 降为 O(Δ)）。
-
-        删除卡产生的幽灵向量由检索层按 allowed-id 自然过滤（DenseIndex.search
-        只返回池内 id），无需即时清除。
-
-        评审①：重建**就地复位**同一个 DenseIndex 对象——外部（ForgetService）
-        可能缓存了引用，替换新对象会让其永久持有空索引。
-        """
+        """Sync the card snapshot in place, reusing unchanged embeddings."""
         if self.index is None:
             return
-        if not hasattr(self, "_indexed_ids"):
-            # 首次（含外部进程写入后的兜底）：全量建一次。先嵌入再落标记——
-            # 中途抛错不得留下「已初始化」的空壳，否则后续只做增量、永不重建。
+        with self.store._lock:
+            revision = self.store.index_signature()
             cards = self.store.all_cards()
-            if not cards:
-                self._indexed_ids = set()
-                return
-            self.index.reset()
-            self.index.add(cards)
-            self._indexed_ids = {c.id for c in cards}
-            return
-        new_cards = [c for c in self.store.all_cards()
-                     if c.id not in self._indexed_ids]
-        if new_cards:
-            self.index.add(new_cards)
-            self._indexed_ids.update(c.id for c in new_cards)
+        self.index.sync(cards)
+        self._synced_index_revision = revision
 
     def _rebuild_index_full(self) -> None:
         """全量重建（reset/外部大改后调用）——就地复位，保持对象身份稳定。"""
         if self.index is None:
             return
-        cards = self.store.all_cards()
-        self.index.reset()
-        if cards:
-            self.index.add(cards)
-        self._indexed_ids = {c.id for c in cards}
+        with self._index_build_lock:
+            self._refresh_index()
 
     # ------------------------------------------------------------ P1-3：单卡管理
     @_tracked_operation
@@ -922,7 +1074,7 @@ class InteractiveMemory:
         card = self.store.get(card_id)
         if not card:
             return False
-        if active and card.card_status in ("forgotten", "superseded"):
+        if active and card.card_status in ("forgotten", "superseded", "corrected"):
             return False
 
         def _op() -> bool:
@@ -957,10 +1109,7 @@ class InteractiveMemory:
                 result["managed_eval_cache_cleanup"] = "failed"
                 result["managed_eval_cache_error_type"] = type(exc).__name__
             self._resolved_cache.clear()
-            self._index_sig = None
-            if self.index is not None:
-                with self._index_build_lock:
-                    self._rebuild_index_full()
+            self._rebuild_index_full()
         return result
 
     # ------------------------------------------------------------ 检索+作答
@@ -980,7 +1129,7 @@ class InteractiveMemory:
             options = {"bm25_top_k": retrieval_config.bm25_top_k,
                        "profile_max": retrieval_config.profile_max,
                        "as_of_filter": retrieval_config.as_of_filter}
-        ev = hybrid_retrieve(self.store, self.index, question, as_of,
+        ev = hybrid_retrieve(self.store, self._ready_index(), question, as_of,
                              **options)
         cards, bm25_top, info, cos_top = ev.cards, ev.bm25_top, ev.info, ev.cos_top
         meta = {"qtype": info["qtype"], "top_bm25": round(bm25_top, 2),
@@ -1017,22 +1166,24 @@ class InteractiveMemory:
                 self._reset_degrade_state()
                 return result
             except Exception as exc:
-                self.llm_status = f"unavailable: {type(exc).__name__}"
-                if time.time() >= self._degrade_until:
-                    self._degrade_until = time.time() + self.resilience.llm_cooldown_s
+                if not isinstance(exc, OperationBudgetExceeded):
+                    with self._route_lock:
+                        if time.time() >= self._degrade_until:
+                            self._degrade_until = time.time() + self.resilience.llm_cooldown_s
                 evidence = [c.brief(i) for i, c in enumerate(cards, 1)]
                 comp = self._complete(task="generate", system=GEN_SYSTEM_V3,
                                       user=build_prompt(cards, question, as_of, info["qtype"]),
                                       extra={"question": question, "evidence": evidence})
-                generated = self.degraded_to != "evidence"
+                route_status, target = self._route_trace.result
+                generated = target != "evidence"
                 meta.update(degraded=True, confidence=0.0, abstained=False,
                             gate_action="fallback", model_used=comp.model,
                             warning="主模型不可用；已使用备用模型" if generated else "模型不可用；已返回记忆原文")
                 return {"answer": comp.text, "meta": meta, "evidence": evidence,
                         "citations": list(range(1, len(cards) + 1)),
                         "citation_status": "implicit" if generated else "retrieval",
-                        "generated": generated, "degraded_to": self.degraded_to,
-                        "llm_status": self.llm_status}
+                        "generated": generated, "degraded_to": target,
+                        "llm_status": route_status}
         final_cards = cards              # final_evidence 追踪点（design §3.1）
         hint = QTYPE_HINTS.get(info["qtype"], "")
         lines = evidence_lines(final_cards)
@@ -1067,9 +1218,10 @@ class InteractiveMemory:
         # 进入 _verify_quality() 之前立即快照本次生成 trace——后者会再调用
         # _complete(task="verify")，若 verify 主端点成功会复位全局降级态，
         # 事后再读全局就会丢掉 generate 的真实降级。
-        gen_trace = {"generated": self.degraded_to != "evidence",
-                     "degraded_to": self.degraded_to or "",
-                     "llm_status": self.llm_status}
+        route_status, target = self._route_trace.result
+        gen_trace = {"generated": target != "evidence",
+                     "degraded_to": target or "",
+                     "llm_status": route_status}
 
         evidence = [c.brief(i) for i, c in enumerate(final_cards, 1)]
         citations = list(range(1, len(evidence) + 1))
@@ -1080,16 +1232,22 @@ class InteractiveMemory:
         # 质量信号 q ∈ {1, 0, 0.5}：核验通过 / 明确不通过 / 无质量信号——
         # verify 开启（真实模型默认）且答案非拒答时用 VERIFY_SYSTEM 核验
         # final_evidence；核验失败/异常按无信号 0.5 处理（不伪装通过）。
+        quality = 0.5
+        if self.verify and final_cards and gen_trace["generated"] and ans.lower().strip(". !") != ABSTAIN_PHRASE:
+            quality = self._verify_quality(question, ans, final_cards)
+            meta["verify_quality"] = quality
         if self.touch_on_answer and final_cards:
-            now = as_of or today_iso()
-            quality = 0.5
-            if self.verify and gen_trace["generated"] and ans.lower().strip(". !") != ABSTAIN_PHRASE:
-                quality = self._verify_quality(question, ans, final_cards)
-                meta["verify_quality"] = quality
-            self.store.touch([c.id for c in final_cards], now_day=now,
+            self.store.touch([c.id for c in final_cards], now_day=as_of or today_iso(),
                              quality=quality)
+        if quality == 0.0:
+            ans = "回答未通过证据核验。以下是检索到的记录：\n" + "\n".join(
+                f"[{i}] {item['content']}" for i, item in enumerate(evidence, 1))
+            gen_trace.update(generated=False, degraded_to="evidence")
+            meta.update(degraded=True, gate_action="verify_rejected",
+                        warning="回答未通过证据核验，已返回检索记录")
         if not gen_trace["generated"]:
-            meta.update(degraded=True, warning="模型服务不可用；已返回记忆原文，未生成答案")
+            meta["degraded"] = True
+            meta.setdefault("warning", "模型服务不可用，以下为检索记录")
         return {"answer": ans, "meta": meta, "evidence": evidence,
                 "citations": citations, "citation_status": "retrieval" if not gen_trace["generated"] else "implicit",
                 **gen_trace}
@@ -1164,8 +1322,9 @@ class InteractiveMemory:
         by_id = {c.id: (c, s) for c, s in cards}
         scores: dict[str, float] = {c.id: 1.0 / (60 + r + 1)
                                     for r, (c, _) in enumerate(cards)}
-        if self.index is not None:
-            dense = self.index.search(query, allowed, k)
+        index = self._ready_index()
+        if index is not None:
+            dense = index.search(query, allowed, k)
             for r, (cid, _) in enumerate(dense):
                 scores[cid] = scores.get(cid, 0.0) + 1.0 / (60 + r + 1)
                 if cid not in by_id:

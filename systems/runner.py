@@ -146,48 +146,52 @@ def run_pipeline(
         for start in range(0, len(groups), chunk_groups):
             chunk = groups[start:start + chunk_groups]
 
-            # 建库（串行；抽取/嵌入的内部并发由各组自身控制）
+            # Build independently. A single Oracle group can occupy one local
+            # model slot for a long prompt; serial building leaves other slots
+            # idle and makes workers ineffective.
+            def build_one(g):
+                ctx = None
+                for attempt in range(3):
+                    try:
+                        ctx = build_group(g)
+                        break
+                    except Exception as e:  # 网络抖动等单组故障不拖垮整轮
+                        wait = 10.0 * (attempt + 1)
+                        with _print_lock:
+                            print(f"[{tag}] 建库失败（{type(e).__name__}），{wait:.0f}s 后重试",
+                                  file=sys.stderr, flush=True)
+                        time.sleep(wait)
+                return ctx
+
             ctxs = []
             try:
-                for g in chunk:
-                    ctx = None
-                    for attempt in range(3):
-                        try:
-                            ctx = build_group(g)
-                            break
-                        except Exception as e:  # 网络抖动等单组故障不拖垮整轮
-                            wait = 10.0 * (attempt + 1)
-                            with _print_lock:
-                                print(f"[{tag}] 建库失败（{type(e).__name__}），{wait:.0f}s 后重试",
-                                      file=sys.stderr, flush=True)
-                            time.sleep(wait)
-                    ctxs.append(ctx)
+                if workers > 1 and len(chunk) > 1:
+                    with ThreadPoolExecutor(max_workers=workers) as ex:
+                        ctxs = list(ex.map(build_one, chunk))
+                else:
+                    ctxs = [build_one(g) for g in chunk]
 
-                # 组内答题并行（打到推理服务的多个 slot）
-                def _answer_chunk():
-                    chunk_results = []
-                    for ctx, g in zip(ctxs, chunk):
-                        if ctx is None:  # 建库失败：按拒答输出，不中断
-                            for q in g["questions"]:
-                                chunk_results.append((q, ABSTAIN,
-                                                      {"qtype": "error", "error": "build failed"}))
-                            continue
+                # 跨组答题并行。多数 Oracle haystack 只有一道题，若只在
+                # 组内开线程，workers 实际几乎不会生效；把整块的题目展平后
+                # 统一调度，才能持续占满推理服务的多个并发槽位。
+                jobs = []
+                for ctx, g in zip(ctxs, chunk):
+                    for q in g["questions"]:
+                        jobs.append((ctx, q))
 
-                        def one(q, ctx=ctx):
-                            try:
-                                return q, *answer_one(ctx, q)
-                            except Exception as e:
-                                return q, ABSTAIN, \
-                                    {"qtype": "error", "error": str(e)[:200]}
+                def one(ctx, q):
+                    if ctx is None:  # 建库失败：按拒答输出，不中断
+                        return q, ABSTAIN, {"qtype": "error", "error": "build failed"}
+                    try:
+                        return q, *answer_one(ctx, q)
+                    except Exception as e:
+                        return q, ABSTAIN, {"qtype": "error", "error": str(e)[:200]}
 
-                        if workers > 1 and len(g["questions"]) > 1:
-                            with ThreadPoolExecutor(max_workers=workers) as ex:
-                                chunk_results.extend(ex.map(one, g["questions"]))
-                        else:
-                            chunk_results.extend(one(q) for q in g["questions"])
-                    return chunk_results
-
-                chunk_results = _answer_chunk()
+                if workers > 1 and len(jobs) > 1:
+                    with ThreadPoolExecutor(max_workers=workers) as ex:
+                        chunk_results = list(ex.map(lambda job: one(*job), jobs))
+                else:
+                    chunk_results = [one(ctx, q) for ctx, q in jobs]
 
                 for q, hyp, meta in chunk_results:
                     meta = dict(meta or {})

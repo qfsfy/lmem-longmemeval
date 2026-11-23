@@ -4,6 +4,7 @@
 - 每张记忆卡带双时间轴：valid_from/valid_to（事实有效期）+ observed_at（系统得知时间）；
 - 冲突不物理删除：旧卡 valid_to 被置为新卡的 observed_at，并记录 superseded_by，
   从而支持"时间旅行"查询（as-of）与时间推理题型；
+- 口误更正记录 corrected_by，保留原卡供管理查看，所有事实时间视图均排除它；
 - forget 是独立的可及性轴：只写 forget_request_id/forgotten_at，永不改 valid_to/
   superseded_by；forgotten ≡ forget_request_id is not None；
 - 使用驱动字段（REQ-1）：last_accessed/access_count/utility，由 store.touch 维护；
@@ -30,7 +31,7 @@ CARD_COLUMNS = (
     "valid_from", "valid_to", "observed_at", "session_id",
     "turn_start", "turn_end", "confidence", "version", "superseded_by",
     "last_accessed", "access_count", "utility", "forget_request_id", "forgotten_at",
-    "scope", "assertion_type", "time_precision", "event_time", "condition",
+    "scope", "assertion_type", "time_precision", "event_time", "condition", "corrected_by",
 )
 
 
@@ -82,6 +83,8 @@ PREDICATE_ALIASES = {
     "located_in": "lives_in", "resides_in": "lives_in", "living_in": "lives_in",
     "based_in": "lives_in", "settled_in": "lives_in",
     "works_as": "job", "occupation": "job", "profession": "job",
+    "follower": "followers_count", "followers": "followers_count", "follower_count": "followers_count",
+    "subscriber": "subscribers_count", "subscribers": "subscribers_count", "subscriber_count": "subscribers_count",
     "enjoys": "likes", "loves": "likes", "fond_of": "likes",
     "favorite": "likes", "favourite": "likes", "prefers": "likes",
 }
@@ -164,6 +167,7 @@ class MemoryCard:
     time_precision: str = "unknown"
     event_time: str = ""
     condition: str = ""
+    corrected_by: str = ""
 
     # ------------------------------------------------------------ 状态派生
     @property
@@ -172,9 +176,11 @@ class MemoryCard:
 
     @property
     def card_status(self) -> str:
-        """优先级固定：forgotten > superseded > manual_invalid > active（design §2.2）。"""
+        """优先级为 forgotten、corrected、superseded、manual_invalid、active。"""
         if self.forget_request_id is not None:
             return "forgotten"
+        if self.corrected_by:
+            return "corrected"
         if self.superseded_by:
             return "superseded"
         if self.valid_to is not None:
@@ -196,11 +202,13 @@ class MemoryCard:
     def active_at(self, date: str | None) -> bool:
         """事实有效期 + forgotten 感知（design §6.1：不能只看 valid_to）。
 
-        date 为 None：CURRENT 语义（valid_to 空且未 forgotten）。
+        已更正的卡不进入任何事实视图。date 为 None 时使用 CURRENT 语义。
         date 非空：parsed 比较 valid_from<=date<valid_to（valid_to 当日起旧卡
         不再生效），且 forgotten_at 为空或 date<forgotten_at（同日已遗忘）。
         无法解析的边界字段视为不设限（fail-open 可见），遗忘字段 fail-closed。
         """
+        if self.corrected_by:
+            return False
         if date is None:
             return self.valid_to is None and self.forget_request_id is None
         if self.forgotten_as_of(date):
@@ -229,6 +237,7 @@ class MemoryCard:
             self.superseded_by, self.last_accessed, self.access_count,
             self.utility, self.forget_request_id, self.forgotten_at,
             self.scope, self.assertion_type, self.time_precision, self.event_time, self.condition,
+            self.corrected_by,
         )
 
     @classmethod
@@ -246,6 +255,7 @@ class MemoryCard:
             time_precision=(r[22] or "unknown") if len(r) > 22 else "unknown",
             event_time=(r[23] or "") if len(r) > 23 else "",
             condition=(r[24] or "") if len(r) > 24 else "",
+            corrected_by=(r[25] or "") if len(r) > 25 else "",
         )
 
     def brief(self, cite: int | None = None) -> dict:
@@ -273,6 +283,7 @@ class MemoryCard:
             "forgotten": self.forgotten,
             "observed_at": self.observed_at,
             "superseded_by": self.superseded_by or "",
+            "corrected_by": self.corrected_by,
             "last_accessed": self.last_accessed,
             "access_count": self.access_count,
             "utility": round(self.utility, 3) if self.utility is not None else None,

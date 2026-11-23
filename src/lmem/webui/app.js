@@ -197,6 +197,7 @@ function renderConfigMeta(out) {
 
 const RESILIENCE_INPUTS = {
   llm_timeout_s: '#rs-llm-timeout', llm_cooldown_s: '#rs-llm-cooldown',
+  operation_timeout_s: '#rs-operation-timeout',
   embedding_timeout_s: '#rs-embedding-timeout', embedding_cooldown_s: '#rs-embedding-cooldown',
   index_wait_s: '#rs-index-wait', index_retry_min_s: '#rs-index-retry-min',
   index_retry_max_s: '#rs-index-retry-max',
@@ -935,7 +936,7 @@ async function loadRecords(query, force) {
   } catch (e) { notice('#records-notice', `读取失败：${e.message}`); }
 }
 
-const STATUS_CN = { active: '有效', superseded: '已超替', manual_invalid: '手动失效', forgotten: '已遗忘' };
+const STATUS_CN = { active: '有效', superseded: '已超替', corrected: '已更正', manual_invalid: '手动失效', forgotten: '已遗忘' };
 
 function showRecordDetail(r) {
   const d = $('#record-detail');
@@ -957,7 +958,7 @@ function showRecordDetail(r) {
     btnV.dataset.act = 'record-validity';
     btnV.dataset.id = r.id;
     btnV.dataset.active = (status !== 'active') ? '1' : '';
-    if (status === 'superseded') {
+    if (status === 'superseded' || status === 'corrected') {
       btnV.disabled = true;   // 超替卡保留历史，禁止复活为并存 current
       btnV.title = '超替卡保留历史版本；恢复生效请先处理新卡';
     }
@@ -1264,6 +1265,8 @@ function renderListen(out) {
   // 设置区：开关与轮数输入不被轮询覆盖（输入焦点时不回写）
   const sw = $('#listen-enabled');
   if (document.activeElement !== sw) sw.checked = !!cfg.enabled;
+  const offline = $('#listen-while-closed');
+  if (!offline.disabled) offline.checked = cfg.require_consumer_alive === false;
   const roundsInput = $('#listen-rounds');
   if (document.activeElement !== roundsInput &&
       String(cfg.rounds_per_store || 5) !== roundsInput.value)
@@ -1878,6 +1881,19 @@ function bind() {
   $('#form-listen').onsubmit = (e) => e.preventDefault();
   $('#listen-enabled').addEventListener('change', (e) => {
     toggleListenEnabled(e.target.checked);
+  });
+  $('#listen-while-closed').addEventListener('change', async (e) => {
+    const input = e.target;
+    const checked = input.checked;
+    input.disabled = true;
+    try {
+      await api('/api/listen/config', { require_consumer_alive: !checked });
+    } catch (err) {
+      input.checked = !checked;
+      notice('#listen-notice', `保存失败：${err.message}`);
+    } finally {
+      input.disabled = false;
+    }
   });
 
   $('#form-custom').onsubmit = async (e) => {

@@ -15,6 +15,7 @@ import re
 import sys
 import threading
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Optional, Type
 
@@ -22,6 +23,23 @@ from pydantic import BaseModel, ValidationError
 
 from ..config import ModelConfig
 from ..textutils import tokenize
+
+
+operation_deadline: ContextVar[float | None] = ContextVar("llm_operation_deadline", default=None)
+
+
+class OperationBudgetExceeded(TimeoutError):
+    """The caller's shared model budget expired before another request."""
+
+
+def remaining_request_budget(timeout_s: float) -> float:
+    deadline = operation_deadline.get()
+    if deadline is None:
+        return timeout_s
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise OperationBudgetExceeded("LLM operation budget exhausted")
+    return min(timeout_s, remaining)
 
 
 @dataclass
@@ -206,14 +224,11 @@ class OpenAICompatBackend(BaseBackend):
         if not model_cfg.base_url or not model_cfg.name:
             raise ValueError("请配置服务地址并查询选择模型")
         client = self._client(model_cfg)
-        retry_kw = dict(max_attempts=1, total_budget_s=self.fast_fail_timeout_s) if fast_fail else {}
+        retry_kw = dict(max_attempts=1, total_budget_s=remaining_request_budget(
+            self.fast_fail_timeout_s)) if fast_fail else {}
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         if schema is not None:
-            schema_json = json.dumps(_slim_schema(schema), ensure_ascii=False)
-            messages[0]["content"] += (
-                "\n\n输出要求：只输出一个符合以下 JSON Schema 的 JSON 对象，"
-                f"不要输出任何其他文字。\n{schema_json}"
-            )
+            messages[0]["content"] += _schema_instructions(schema)
         kwargs: dict[str, Any] = dict(
             model=model_cfg.name,
             messages=messages,
@@ -221,6 +236,11 @@ class OpenAICompatBackend(BaseBackend):
             max_tokens=model_cfg.max_tokens if max_tokens is None else max_tokens,
         )
         eb = self._extra_body(model_cfg)
+        if (fast_fail and schema is not None and task in ("extract", "adjudicate_update")
+                and model_cfg.name == "glm-5.3-flash"
+                and model_cfg.base_url.rstrip("/") == "https://open.bigmodel.cn/api/coding/paas/v4"):
+            # Reasoning and JSON share the output budget on this endpoint.
+            eb.setdefault("reasoning_effort", "low")
         if eb:
             kwargs["extra_body"] = eb
         if schema is not None:
@@ -326,9 +346,7 @@ class AnthropicMessagesBackend(BaseBackend):
         t0 = time.time()
         sys_text = system
         if schema is not None:
-            schema_json = json.dumps(_slim_schema(schema), ensure_ascii=False)
-            sys_text += ("\n\n输出要求：只输出一个符合以下 JSON Schema 的 JSON 对象，"
-                         f"不要输出任何其他文字。\n{schema_json}")
+            sys_text += _schema_instructions(schema)
         payload = {
             "model": model_cfg.name,
             "max_tokens": model_cfg.max_tokens if max_tokens is None else max_tokens,
@@ -336,7 +354,8 @@ class AnthropicMessagesBackend(BaseBackend):
             "system": sys_text,
             "messages": [{"role": "user", "content": user}],
         }
-        retry_kw = dict(max_attempts=1, total_budget_s=self.fast_fail_timeout_s) if fast_fail else {}
+        retry_kw = dict(max_attempts=1, total_budget_s=remaining_request_budget(
+            self.fast_fail_timeout_s)) if fast_fail else {}
         data = self._post(payload, **retry_kw)
         blocks = data.get("content", [])
         text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
@@ -443,12 +462,10 @@ def _mock_forget_rewrite(schema, extra: dict):
 
 # ---------------------------------------------------------------- 工具函数
 
-def _slim_schema(schema: Type[BaseModel]) -> dict:
-    """pydantic -> 精简 JSON Schema（去掉冗长字段说明之外的内容）。"""
-    s = schema.model_json_schema()
-    s.pop("$defs", None)
-    s.pop("definitions", None)
-    return s
+def _schema_instructions(schema: Type[BaseModel]) -> str:
+    """Keep nested definitions so each local JSON Schema reference resolves."""
+    schema_json = json.dumps(schema.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
+    return "\n\n输出要求：只输出一个符合以下 JSON Schema 的 JSON 对象，不要输出任何其他文字。\n" + schema_json
 
 
 def _try_parse(schema: Type[BaseModel], text: str) -> Optional[BaseModel]:

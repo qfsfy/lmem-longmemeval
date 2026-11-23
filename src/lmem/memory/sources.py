@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from dataclasses import replace
 from functools import wraps
+from uuid import uuid4
 from .schema import Session, Turn, fact_tokens, card_fact_key
 from .timebase import parse_day, today_iso
 from .input_pipeline import SourceSpan, source_span, slice_span
@@ -16,6 +18,8 @@ from .input_pipeline import SourceSpan, source_span, slice_span
 SOURCE_TABLES = ("source_messages", "source_spans", "source_episodes",
                  "memory_evidence", "pending_inputs", "source_revisions", "source_heads",
                  "source_episode_attempts", "source_forget_barriers")
+_HISTORY_LOOKUP_K = 4
+_RRF_K = 60
 FORGET_BARRIER_DDL = """CREATE TABLE IF NOT EXISTS source_forget_barriers(
  request_id TEXT NOT NULL, card_id TEXT NOT NULL, fact_key TEXT NOT NULL,
  message_id TEXT NOT NULL, PRIMARY KEY(request_id,card_id,message_id)
@@ -54,9 +58,16 @@ CREATE TABLE IF NOT EXISTS memory_evidence(
 );
 CREATE TABLE IF NOT EXISTS pending_inputs(
  pending_id TEXT PRIMARY KEY, session_id TEXT, conversation_id TEXT,
- quote TEXT, reason TEXT, status TEXT DEFAULT 'pending'
+ quote TEXT, reason TEXT, status TEXT DEFAULT 'pending', update_key TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS source_retries(
+ session_id TEXT PRIMARY KEY, revision_id TEXT NOT NULL, ready_at REAL NOT NULL,
+ claim TEXT NOT NULL DEFAULT '', episode_offset INTEGER NOT NULL DEFAULT 0
 );
 """
+
+class SourceRevisionChanged(RuntimeError):
+    """The session was replaced or removed while work was in flight."""
 
 
 def capture_forget_barrier(conn, card, request_id: str, fact_key: str) -> None:
@@ -115,6 +126,13 @@ class SourceRepository:
             for column in ("revision_id", "current_attempt_id"):
                 if column not in columns:
                     store.conn.execute(f"ALTER TABLE source_episodes ADD COLUMN {column} TEXT")
+            pending_columns = {r[1] for r in store.conn.execute("PRAGMA table_info(pending_inputs)")}
+            if "update_key" not in pending_columns:
+                try:
+                    store.conn.execute("ALTER TABLE pending_inputs ADD COLUMN update_key TEXT NOT NULL DEFAULT ''")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column name" not in str(exc).lower():
+                        raise
             self._migrate_unambiguous_sources()
             with store.conn:
                 for card in store.all_cards():
@@ -165,7 +183,7 @@ class SourceRepository:
     def capture(self, session: Session, episodes, *, record_attempts: bool = True) -> None:
         """Save every original character before any model call; immutable by hash."""
         sessions = {s.session_id: s for s in [*session.context, session]}
-        with self.store._lock, self.store.conn:
+        with self.store.write_connection():
             for s in sessions.values():
                 ids = [message_id(s, i) for i in range(len(s.turns))]
                 for i, turn in enumerate(s.turns):
@@ -232,9 +250,23 @@ class SourceRepository:
         """Record the exact context selected for a model call, including read retries."""
         self.capture(session, [episode])
 
+    def require_current(self, session: Session) -> None:
+        revision = self._revision_id(session, [message_id(session, i) for i in range(len(session.turns))])
+        if self.store.conn.execute(
+            "SELECT 1 FROM source_heads WHERE session_id=? AND revision_id=?",
+            (session.session_id, revision)
+        ).fetchone() is None:
+            raise SourceRevisionChanged(session.session_id)
+
+    def capture_current_episode(self, session: Session, episode) -> None:
+        def record():
+            self.require_current(session)
+            self.capture_episode(session, episode)
+        self.store.write_txn(record)
+
     @_source_write
     def record_evidence(self, card_id: str, refs: list[dict]) -> None:
-        with self.store._lock, self.store.conn:
+        with self.store.write_connection():
             for ref in refs:
                 if self.store.conn.execute("SELECT 1 FROM source_spans WHERE source_id=?",
                                            (ref["source_id"],)).fetchone():
@@ -244,23 +276,45 @@ class SourceRepository:
                     # Only a grounded record covering the pending quote resolves it.
                     self.store.conn.execute(
                         "UPDATE pending_inputs SET status='resolved' WHERE session_id=?"
-                        " AND quote=? AND status='pending'",
+                        " AND quote=? AND status='pending' AND update_key=''",
                         (ref["session_id"], ref.get("quote", "")))
 
     @_source_write
     def defer(self, session: Session, items: list[dict]) -> None:
-        with self.store._lock, self.store.conn:
+        with self.store.write_connection():
             for item in items:
                 quote = item.get("quote", "")
                 if not quote:
                     continue
                 sid = item.get("session_id", session.session_id)
-                key = hashlib.sha256((sid + "\0" + quote).encode()).hexdigest()
+                update_key = item.get("update_key", "")
+                identity = sid + "\0" + quote + ("\0" + update_key if update_key else "")
+                key = hashlib.sha256(identity.encode()).hexdigest()
                 self.store.conn.execute(
-                    "INSERT INTO pending_inputs(pending_id,session_id,conversation_id,quote,reason)"
-                    " VALUES(?,?,?,?,?) ON CONFLICT(pending_id) DO UPDATE SET"
-                    " reason=excluded.reason,conversation_id=excluded.conversation_id,status='pending'",
-                    (key, sid, session.conversation_id, quote, item.get("reason", "unresolved")))
+                    "INSERT INTO pending_inputs(pending_id,session_id,conversation_id,quote,reason,update_key)"
+                    " VALUES(?,?,?,?,?,?) ON CONFLICT(pending_id) DO UPDATE SET"
+                    " reason=excluded.reason,conversation_id=excluded.conversation_id,"
+                    " status=CASE WHEN excluded.update_key<>'' AND pending_inputs.status IN ('resolved','rejected')"
+                    " THEN pending_inputs.status ELSE 'pending' END",
+                    (key, sid, session.conversation_id, quote, item.get("reason", "unresolved"), update_key))
+
+    def pending_update_ids(self, session: Session, update_key: str) -> list[str]:
+        """Confirmation applies to a matching candidate in this conversation and time range."""
+        with self.store._lock:
+            rows = self.store.conn.execute(
+                "SELECT p.pending_id FROM pending_inputs p JOIN source_heads h USING(session_id)"
+                " JOIN source_revisions r ON h.revision_id=r.revision_id"
+                " WHERE p.conversation_id=? AND p.update_key=? AND p.status='pending'"
+                " AND p.session_id<>? AND r.date<=?",
+                (session.conversation_id or "", update_key, session.session_id, session.date))
+            return [row[0] for row in rows]
+
+    def finish_updates(self, decisions: list[tuple[str, str]]) -> None:
+        if decisions:
+            with self.store.write_connection():
+                self.store.conn.executemany(
+                    "UPDATE pending_inputs SET status=? WHERE pending_id=? AND status='pending'",
+                    [(status, pending_id) for pending_id, status in decisions])
 
     @_source_write
     def finish(self, session: Session, status: str) -> None:
@@ -271,7 +325,7 @@ class SourceRepository:
         """
         revision = self._revision_id(session,
             [message_id(session, i) for i in range(len(session.turns))])
-        with self.store._lock, self.store.conn:
+        with self.store.write_connection():
             self.store.conn.execute(
                 "UPDATE source_episode_attempts SET status=? WHERE attempt_id IN"
                 " (SELECT current_attempt_id FROM source_episodes WHERE session_id=? AND revision_id=?)",
@@ -279,6 +333,67 @@ class SourceRepository:
             self.store.conn.execute(
                 "UPDATE source_episodes SET status=? WHERE session_id=? AND revision_id=?",
                 (status, session.session_id, revision))
+
+    def schedule_retry(self, session: Session, ready_at: float) -> str:
+        revision = self._revision_id(session, [message_id(session, i) for i in range(len(session.turns))])
+        self.store.conn.execute(
+            "INSERT INTO source_retries(session_id,revision_id,ready_at) VALUES(?,?,?)"
+            " ON CONFLICT(session_id) DO UPDATE SET revision_id=excluded.revision_id,"
+            " ready_at=excluded.ready_at,claim='',episode_offset=0",
+            (session.session_id, revision, ready_at))
+        return revision
+
+    def finish_retry(self, session_id: str, revision: str, claim: str = "",
+                     ready_at: float | None = None, *, advance: bool = False) -> None:
+        if ready_at is None:
+            self.store.conn.execute(
+                "DELETE FROM source_retries WHERE session_id=? AND revision_id=? AND claim=?",
+                (session_id, revision, claim))
+        else:
+            self.store.conn.execute(
+                "UPDATE source_retries SET ready_at=?,claim='',episode_offset=episode_offset+?"
+                " WHERE session_id=? AND revision_id=? AND claim=?",
+                (ready_at, int(advance), session_id, revision, claim))
+
+    def claim_retry(self, now: float, lease_until: float) -> tuple[Session, str, str, int] | None:
+        """Reserve an eligible revision under the same database write lock as publication."""
+        def claim_job():
+            conn = self.store.conn
+            if conn.execute("SELECT 1 FROM source_retries WHERE claim<>'' AND ready_at>? LIMIT 1",
+                            (now,)).fetchone():
+                return None
+            row = conn.execute(
+                "SELECT q.session_id,q.revision_id,r.date,r.conversation_id,r.message_ids,q.episode_offset"
+                " FROM source_retries q JOIN source_heads h USING(session_id,revision_id)"
+                " JOIN source_revisions r USING(revision_id)"
+                " WHERE q.ready_at<=? ORDER BY q.ready_at,q.session_id LIMIT 1", (now,)).fetchone()
+            if row is None:
+                return None
+            session_id, revision, day, conversation_id, ids_json, offset = row
+            turns = []
+            for mid in json.loads(ids_json):
+                msg = conn.execute(
+                    "SELECT date,turn_index,role,content FROM source_messages WHERE message_id=?", (mid,)
+                ).fetchone()
+                if msg is None or self._message_blocked(mid, session_id, msg[0], msg[1], msg[3]):
+                    conn.execute("DELETE FROM source_retries WHERE session_id=?", (session_id,))
+                    return None
+                turns.append(Turn(msg[2], msg[3]))
+            claim = uuid4().hex
+            conn.execute("UPDATE source_retries SET ready_at=?,claim=? WHERE session_id=?",
+                         (lease_until, claim, session_id))
+            return Session(session_id, day, turns, conversation_id or ""), revision, claim, offset
+
+        return self.store.write_txn(claim_job)
+
+    def retry_is_current(self, session: Session, revision: str, claim: str) -> bool:
+        row = self.store.conn.execute(
+            "SELECT 1 FROM source_retries JOIN source_heads USING(session_id,revision_id)"
+            " WHERE session_id=? AND revision_id=? AND claim=?",
+            (session.session_id, revision, claim)).fetchone()
+        return row is not None and not any(
+            self._message_blocked(message_id(session, i), session.session_id, session.date, i, turn.content)
+            for i, turn in enumerate(session.turns))
 
     def _allowed(self, session_id: str, date: str) -> bool:
         # Kept for complete-snapshot callers: a snapshot is safe only when every
@@ -468,18 +583,64 @@ class SourceRepository:
                     break
             return sorted(spans, key=lambda s: (s.date, s.session_id, s.turn_index, s.start))
 
-    def lookup(self, query: str, session: Session) -> list[SourceSpan]:
+    @staticmethod
+    def _lookup_visible(card, day: str, cutoff) -> bool:
+        observed = parse_day(card.observed_at)
+        return (card.forget_request_id is None and card.active_at(day)
+                and (cutoff is None or observed is None or observed <= cutoff))
+
+    def _lookup_card_ids(self, query: str, session: Session, cutoff, *, index=None,
+                         index_revision: int | None = None) -> list[str]:
+        with self.store._lock:
+            revision = None
+            allowed = None
+            if index is not None and cutoff is not None and query.strip():
+                revision = self.store.index_signature()
+                if index_revision is None or revision == index_revision:
+                    pool = self.store.candidate_cards("AS_OF", as_of=session.date)
+                    allowed = {card.id for card in pool
+                               if self._lookup_visible(card, session.date, cutoff)}
+                    if not allowed:
+                        return []
+            lexical = [card.id for card, _ in self.store.search(
+                query, k=_HISTORY_LOOKUP_K, as_of=session.date, allowed_ids=allowed)]
+        if allowed is None:
+            return lexical
+
+        # An optional embedding request must not hold the database lock.
+        try:
+            dense = index.search(query, allowed, _HISTORY_LOOKUP_K)
+        except Exception:
+            return lexical
+        if not dense or self.store.index_signature() != revision:
+            return lexical
+        scores: dict[str, float] = {}
+        for ranked in (lexical, [cid for cid, _ in dense if cid in allowed]):
+            for rank, cid in enumerate(ranked, start=1):
+                scores[cid] = scores.get(cid, 0.0) + 1.0 / (_RRF_K + rank)
+        return sorted(scores, key=scores.__getitem__, reverse=True)[:_HISTORY_LOOKUP_K]
+
+    def lookup(self, query: str, session: Session, *, index=None,
+               index_revision: int | None = None,
+               card_ids: list[str] | None = None) -> list[SourceSpan]:
         """Read bounded supporting spans of visible cards, never mixed revisions.
 
+        Explicit cards skip ranking. Otherwise an already-synced dense index can
+        add candidates to lexical lookup.
         Evidence can refer to an earlier source revision retained after a failed
         amendment. Legacy/rule cards without span references may use the current
         revision only if their verbatim content still exists in that snapshot.
         """
-        hits = self.store.search(query, k=4, as_of=session.date)
+        cutoff = parse_day(session.date)
+        ids = (list(dict.fromkeys(card_ids))[:_HISTORY_LOOKUP_K] if card_ids is not None else
+               self._lookup_card_ids(query, session, cutoff, index=index,
+                                     index_revision=index_revision))
         out, used, selected = [], 0, set()
         with self.store._lock:
-            for hit in hits:
-                card = hit[0] if isinstance(hit, tuple) else hit
+            for cid in ids:
+                card = self.store.get(cid)
+                if card is None or not self._lookup_visible(card, session.date, cutoff):
+                    continue
                 evidence = self.store.conn.execute(
                     "SELECT m.session_id,s.message_id,e.quote_start,e.quote_end FROM memory_evidence e"
                     " JOIN source_spans s ON s.source_id=e.source_id"
@@ -623,7 +784,8 @@ class SourceRepository:
                 cur.execute("DELETE FROM source_episodes WHERE episode_id=?", (eid,))
             for rid in affected_requests:
                 cur.execute("UPDATE forget_requests SET request_text=NULL WHERE request_id=?", (rid,))
-            for table in ("source_heads", "source_revisions", "source_messages", "pending_inputs", "sessions"):
+            for table in ("source_heads", "source_revisions", "source_messages", "pending_inputs",
+                          "source_retries", "sessions"):
                 cur.execute(f"DELETE FROM {table} WHERE session_id=?", (session_id,))
             return result
 

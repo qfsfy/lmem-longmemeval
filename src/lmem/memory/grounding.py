@@ -11,9 +11,10 @@ from .input_pipeline import (InputConfig, build_episodes, estimate_tokens, forma
 
 ASSERTIONS = {"fact", "plan", "conditional", "negated", "opinion",
               "assistant_statement", "unresolved"}
-GROUNDING_VERSION = "active-quote-v2"
+GROUNDING_VERSION = "two-date-update-review-v5"
 MAX_ATOM_OBJECT_CHARS = 2000
 MAX_ATOM_QUOTE_CHARS = 1000
+UPDATE_INTENTS = {"statement", "change", "correction", "confirmation", "uncertain"}
 
 
 def contextual_episodes(session, config=None):
@@ -65,6 +66,10 @@ def validated_time(raw: str, precision: str) -> tuple[str, str]:
 
 def ground_atom(raw: dict, episode) -> tuple[dict | None, str]:
     """Validate offsets/role and retain semantic qualifiers, without guessing them."""
+    if str(raw.get("predicate", "")).strip().lower() in {
+        "update_intent", "intent_quote", "previous_value", "previous_source_id", "source_ids", "supporting_quotes"
+    }:
+        return None, "protocol_field_as_predicate"
     obj = str(raw.get("object") or "").strip()
     if not obj:
         return None, "empty_object"
@@ -138,6 +143,29 @@ def ground_atom(raw: dict, episode) -> tuple[dict | None, str]:
                source_ids=[r["source_id"] for r in refs],
                turn_start=min(r["turn_index"] for r in active),
                turn_end=max(r["turn_index"] for r in active))
+    intent = raw.get("update_intent")
+    if intent is not None:
+        if not isinstance(intent, str) or intent not in UPDATE_INTENTS:
+            intent = "uncertain"
+        intent_quote = raw.get("intent_quote")
+        intent_spans = [s for s in evidence if s.role == "user" and s.turn_index == out["turn_start"]
+                        and isinstance(intent_quote, str) and 0 < len(intent_quote.strip()) <= MAX_ATOM_QUOTE_CHARS
+                        and intent_quote in s.text]
+        if intent in ("change", "correction", "confirmation") and len(intent_spans) != 1:
+            intent = "uncertain"
+        out.update(update_intent=intent, intent_quote=intent_quote if intent_spans else "",
+                   intent_grounded=len(intent_spans) == 1)
+        for key, limit in (("previous_value", MAX_ATOM_QUOTE_CHARS), ("previous_source_id", 128)):
+            value = raw.get(key)
+            out[key] = value.strip() if isinstance(value, str) and len(value) <= limit else ""
+        if len(intent_spans) == 1 and intent_quote != quote:
+            s = intent_spans[0]
+            start = s.start + s.text.index(intent_quote)
+            refs.append(dict(source_id=s.source_id, session_id=s.session_id, turn_index=s.turn_index,
+                             start=start, end=start + len(intent_quote), role="user",
+                             quote=intent_quote, evidence_kind="update_intent"))
+    else:
+        out.update(previous_value="", previous_source_id="")
     out["kind"] = raw.get("kind") if raw.get("kind") in {
         "profile", "event", "preference", "opinion"} else "other"
     try:

@@ -92,6 +92,7 @@ class FallbackDocument(_Connection):
 
 class ResilienceDocument(_StrictModel):
     llm_timeout_s: Annotated[float, Field(gt=0, le=600)] = 15.0
+    operation_timeout_s: Annotated[float, Field(gt=0, le=600)] = 30.0
     llm_cooldown_s: Annotated[float, Field(ge=0, le=86400)] = 300.0
     embedding_timeout_s: Annotated[float, Field(gt=0, le=600)] = 15.0
     embedding_cooldown_s: Annotated[float, Field(ge=0, le=86400)] = 30.0

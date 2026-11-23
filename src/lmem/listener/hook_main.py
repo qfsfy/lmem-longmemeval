@@ -161,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
     args, _unknown = ap.parse_known_args(argv if argv is not None else sys.argv[1:])
 
     from lmem.listener import hook_metrics, spool
-    from lmem.listener.config import ListenConfig, SCHEMA_OK
+    from lmem.listener.config import ListenConfig, SCHEMA_OK, normalize_agent
     from lmem.listener.paths import resolve_listen_root
 
     # 唯一 resolver：烘焙 root → env → 默认（与桌面/CLI/MCP 同一函数）
@@ -192,9 +192,7 @@ def main(argv: list[str] | None = None) -> int:
         hook_metrics.record_drop(root, args.agent, "source_disabled")
         return 0
 
-    # 消费者存活门控（设计顺序：先于 transcript 读取，最省）：消费者不在运行
-    # 就不捕获——避免"系统退出后仍监听 + 下次启动积压冲批"。心跳缺失/过期/
-    # 时钟异常一律按不在运行处理（fail-closed），不创建 inbox/原文文件。
+    # Only online-only capture needs a live local consumer.
     if cfg.require_consumer_alive:
         from lmem.listener import alive
         if not alive.is_fresh(root):
@@ -214,9 +212,12 @@ def main(argv: list[str] | None = None) -> int:
     }
     if ev["event"] == "stop":
         from lmem.listener.transcripts import last_exchange_with_status
-        assistant, read_status = _transcript_read_field(
-            last_exchange_with_status(ev["transcript_path"]),
-            cap=0)
+        inline = str(data.get("last_assistant_message") or "")
+        if inline.strip() and normalize_agent(args.agent) in {"claude-code", "codex"}:
+            assistant, read_status = inline, f"ok:{len(inline)}"
+        else:
+            assistant, read_status = _transcript_read_field(
+                last_exchange_with_status(ev["transcript_path"]), cap=0)
         if not assistant.strip():
             # §2.8 stdin 探针真机证实（2026-10-30，runs/listener/
             # hook-input-schema.jsonl）：ZCode Stop stdin 含非空回复字段
@@ -233,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
         ev["transcript_read"] = read_status
 
     result = spool.append_event_result(
-        root, ev, wait_budget_s=spool.HOOK_BUDGET_S)
+        root, ev, wait_budget_s=spool.HOOK_BUDGET_S, from_hook=True)
     if result.accepted:
         # P1-0 诊断捕获与 stdin 探针都在 append accepted 之后、锁外执行
         if ev["event"] == "stop":

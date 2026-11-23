@@ -1,23 +1,13 @@
 # -*- coding: utf-8 -*-
-"""消费者存活心跳 —— hook 捕获门控（唯一判据）。
-
-语义：只有当监听消费者确实在运行时（桌面版后台线程 / `lmem listen` 守护），
-hook 才把事件落进 inbox。消费者不在，捕获没有意义（无人消费），且会在下次
-启动时形成积压与"写入风暴"——本模块把这段语义收敛成一次 stat。
-
-实现约定：
-- `poll()` 每轮 touch（3s 间隔，一次 stat 级开销）；`start_background()` 启动
-  即 touch，捕获无需等待首个轮询周期；
-- 优雅退出删除心跳文件（桌面 stop_background / CLI Ctrl+C）→ 立即停止捕获；
-- 崩溃、断电、被强杀残留的心跳靠 TTL 兜底（HEARTBEAT_TTL_S）→ 最多 20 秒残余；
-- 任何异常（文件缺失、mtime 不可读、时钟回拨）一律按"不新鲜"处理
-  （fail-closed）：宁可不捕获，也不制造积压与启动风暴。
-"""
+"""Independent consumer heartbeats for the optional online-only capture policy."""
 
 from __future__ import annotations
 
 import os
+import atexit
+import threading
 import time
+from uuid import uuid4
 from pathlib import Path
 
 HEARTBEAT_NAME = "consumer.alive"
@@ -55,22 +45,60 @@ def clear(root: Path | str) -> bool:
 def is_fresh(root: Path | str, now: float | None = None,
              ttl: float = HEARTBEAT_TTL_S) -> bool:
     """消费者是否在线：心跳存在且 mtime 在 TTL 内。任何异常 → False。"""
-    try:
-        st = os.stat(heartbeat_path(root))
-    except (FileNotFoundError, OSError):
-        return False
-    cur = time.time() if now is None else float(now)
-    age = cur - st.st_mtime
-    if age < 0:                      # 时钟回拨/文件被设到未来：按不可信处理
-        return False
-    return age <= float(ttl)
+    age = age_s(root, now=now)
+    return age is not None and 0 <= age <= ttl
 
 
 def age_s(root: Path | str, now: float | None = None) -> float | None:
     """心跳年龄（秒），供状态页/诊断展示；缺失返回 None。"""
-    try:
-        st = os.stat(heartbeat_path(root))
-    except (FileNotFoundError, OSError):
-        return None
     cur = time.time() if now is None else float(now)
-    return cur - st.st_mtime
+    ages = []
+    for path in (heartbeat_path(root), *(Path(root) / "consumers").glob("*.alive")):
+        try:
+            age = cur - path.stat().st_mtime
+        except OSError:
+            continue
+        if age >= 0:
+            ages.append(age)
+    return min(ages, default=None)
+
+
+class ConsumerHeartbeat:
+    """Each running consumer owns its marker and refreshes it during slow ingests."""
+
+    def __init__(self, root: Path, ready=None):
+        self.path = root / "consumers" / f"{os.getpid()}-{uuid4().hex}.alive"
+        self.ready = ready
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="lmem-listener-heartbeat", daemon=True)
+
+    def _refresh(self) -> None:
+        try:
+            if self.ready is not None and not self.ready():
+                self.path.unlink(missing_ok=True)
+                return
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.touch()
+        except OSError:
+            pass
+
+    def _run(self) -> None:
+        while not self._stop.wait(HEARTBEAT_TTL_S / 4):
+            self._refresh()
+
+    def start(self) -> None:
+        self._refresh()
+        self._thread.start()
+        atexit.register(self._remove)
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join()
+        atexit.unregister(self._remove)
+        self._remove()
+
+    def _remove(self) -> None:
+        try:
+            self.path.unlink(missing_ok=True)
+        except OSError:
+            pass

@@ -335,6 +335,7 @@
               <h3><span class="ef-eyebrow">01 / LLM</span> 主模型与备用模型</h3>
               <div class="form-grid two-columns">
                 <label class="field"><span>调用超时（秒）</span><input id="rs-llm-timeout" type="number" min="0.1" max="600" step="0.1" required /></label>
+                <label class="field"><span>整次操作的模型预算（秒）</span><input id="rs-operation-timeout" type="number" min="0.1" max="600" step="0.1" required /></label>
                 <label class="field"><span>失败冷却（秒）</span><input id="rs-llm-cooldown" type="number" min="0" max="86400" step="1" required /></label>
               </div>
             </div>
@@ -450,6 +451,13 @@
                 <input type="checkbox" role="switch" class="ef-switch" id="listen-enabled" />
                 <span class="ef-setting-text"><b>允许所选 Agent 的对话进入本机监听暂存</b>
                 <small>总开关关闭时不新增任何原文落盘；已有缓冲保留，重新开启后继续。</small></span>
+              </label>
+            </div>
+            <div class="ef-setting">
+              <label class="switch-row" for="listen-while-closed">
+                <input type="checkbox" role="switch" class="ef-switch" id="listen-while-closed" />
+                <span class="ef-setting-text"><b>记忆系统关闭时继续采集</b>
+                <small>默认关闭。开启后，已接入且允许的 Agent 仅把新对话暂存到本机，重启后按批次间隔入库。</small></span>
               </label>
             </div>
             <label class="field rounds-field"><span>每 N 轮自动入库</span>
