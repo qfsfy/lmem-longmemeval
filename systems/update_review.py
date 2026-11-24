@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from typing import Literal
@@ -11,17 +12,7 @@ from pydantic import BaseModel, Field
 from lmem.llm.client import remaining_request_budget
 from lmem.memory.grounding import ground_atom
 from lmem.memory.input_pipeline import SourceSpan, estimate_tokens, slice_span
-from lmem.memory.schema import MemoryCard, canonical_predicate, fact_tokens, same_fact
-
-
-UPDATE_PREDICATES = {
-    "lives_in": "Where does the speaker actually live?",
-    "job": "What occupation does the speaker personally work in?",
-    "salary": "What salary does the speaker personally earn?",
-    "weight": "What is the speaker's own weight?",
-    "followers_count": "How many followers does the speaker have?",
-    "subscribers_count": "How many subscribers does the speaker have?",
-}
+from lmem.memory.schema import UPDATE_PREDICATES, MemoryCard, canonical_predicate, fact_tokens, same_fact
 
 
 @dataclass
@@ -76,13 +67,52 @@ Examples for a previously reported salary of 6000:
 Use original language and exact excerpts. Omit unrelated fields. Return one JSON object."""
 
 
-def literal_value(value: str, text: str) -> bool:
-    tokens, words = fact_tokens(value), fact_tokens(text)
-    if not tokens:
-        return False
-    if any(words[i:i + len(tokens)] == tokens for i in range(len(words))):
+class TimelineReading(BaseModel):
+    past_answer: str = Field(max_length=160)
+    today_answer: str = Field(max_length=160)
+    past_evidence: str = Field(max_length=600)
+
+
+_TIMELINE_SYSTEM = """Read the words of one person. Answer the field question at two times using ONLY the new account. In the past, before any real change described, what was the actual answer? What is the actual answer today? A form can contain an incorrect answer. Copy the truth from the speaker, never the incorrect entry. If there was a real change, give two different answers. If the speaker says the answer has always been the same, repeat that answer twice. If the utterance is about a short visit rather than the field, leave both empty. Use the original language. In past_evidence copy the exact words that establish the past answer. Leave it empty if absent. Return JSON. Example: "Ads received 300 views. My real subscriber count has always been 800" gives 800 / 800. Example: "I am staying at the conference hotel until the event ends." supplies no usual residence: past_answer="", today_answer="", past_evidence=""."""
+
+
+def _read_timeline(backend, cfg, turn, question, fast_fail):
+    prompt = json.dumps({"field_question": question, "speaker_message": turn.text}, ensure_ascii=False)
+    try:
+        remaining_request_budget(float("inf"))
+        result = backend.complete(task="read_update_timeline", model_cfg=cfg, system=_TIMELINE_SYSTEM,
+                                  user=prompt, schema=TimelineReading, fast_fail=fast_fail,
+                                  temperature=0.0, max_tokens=320)
+    except Exception:
+        return None
+    if isinstance(result.data, TimelineReading) and getattr(result, "finish_reason", "") != "length":
+        return result.data
+    return None
+
+
+def _at_literal_boundary(text: str, offset: int) -> bool:
+    if offset == 0 or offset == len(text):
         return True
-    return any("\u3400" <= c <= "\u9fff" for c in value) and value.casefold() in text.casefold()
+    left, right = text[offset - 1], text[offset]
+    if left == " " or right == " ":
+        return True
+    # East Asian scripts can abut names and quantities without spaces. Inside
+    # a Latin word or a number, a substring is still not a complete value.
+    return any(not c.isascii() and unicodedata.name(c, "").startswith((
+        "CJK UNIFIED IDEOGRAPH-", "CJK COMPATIBILITY IDEOGRAPH-", "HIRAGANA ", "KATAKANA ", "HANGUL ",
+    )) for c in (left, right))
+
+
+def literal_value(value: str, text: str) -> bool:
+    needle, passage = " ".join(fact_tokens(value)), " ".join(fact_tokens(text))
+    if not needle:
+        return False
+    start = passage.find(needle)
+    while start != -1:
+        if _at_literal_boundary(passage, start) and _at_literal_boundary(passage, start + len(needle)):
+            return True
+        start = passage.find(needle, start + 1)
+    return False
 
 
 def _bare_substitution(state, turn, value):
@@ -95,7 +125,53 @@ def _bare_substitution(state, turn, value):
     return (fact_tokens(old_prefix), fact_tokens(old_suffix)) == (fact_tokens(new_prefix), fact_tokens(new_suffix))
 
 
-def _resolved_fields(states, atoms):
+def _new_quote(text, turn, value):
+    quote = text.strip()
+    return quote if quote and quote in turn.text and fact_tokens(quote) != fact_tokens(value) else ""
+
+
+def _unchanged_reading(reading, turn):
+    """Return a literal value corroborated at both times and its earlier basis."""
+    past, today = reading.past_answer.strip(), reading.today_answer.strip()
+    basis = _new_quote(reading.past_evidence, turn, today)
+    if (today and basis and past in turn.text and today in turn.text
+            and fact_tokens(past) == fact_tokens(today)):
+        return today, basis
+    return None
+
+
+def _cites_prior(claim, state):
+    return (claim.get("previous_source_id") in (None, "", state.source.source_id)
+            and any(ref["evidence_kind"] == "supporting" and ref["source_id"] == state.source.source_id
+                    for ref in claim["source_refs"]))
+
+
+def _bind_named_correction(claim, state, turn_span, episode):
+    """Ground the old value from the speaker's whole turn and the actual incumbent."""
+    if turn_span is None or not literal_value(claim["object"], turn_span.text):
+        return False
+    if _cites_prior(claim, state):
+        return True
+    previous = claim["previous_value"]
+    if (fact_tokens(previous) != fact_tokens(state.card.value)
+            or not literal_value(previous, turn_span.text)
+            or claim["previous_source_id"] not in ("", turn_span.source_id)
+            or any(ref["evidence_kind"] == "supporting" and ref["session_id"] != turn_span.session_id
+                   for ref in claim["source_refs"])):
+        return False
+    raw = dict(claim, previous_source_id=state.source.source_id,
+               source_ids=[r["source_id"] for r in claim["source_refs"] if r["evidence_kind"] == "primary"],
+               supporting_quotes=[*(claim.get("supporting_quotes") or ()),
+                                  {"source_id": state.source.source_id, "quote": state.source.text}])
+    bound, _ = ground_atom(raw, episode)
+    if bound is None:
+        return False
+    claim.update(bound, reviewed_incumbent=(state.card.id, state.card.value),
+                 reviewed_source=(state.source.message_id, state.source.start, state.source.end))
+    return True
+
+
+def _resolved_fields(states, atoms, episode):
     by_field = {canonical_predicate(state.card.predicate): state for state in states}
     groups = defaultdict(list)
     for atom in atoms:
@@ -111,13 +187,19 @@ def _resolved_fields(states, atoms):
         # correction of a prior report the model never saw, compare the original.
         conclusions = {(atom["update_intent"], fact_tokens(atom["object"])) for atom in group}
         atom = group[0]
-        prior_cited = any(ref["evidence_kind"] == "supporting" and ref["source_id"] == state.source.source_id
-                          for ref in atom["source_refs"])
-        if (len(conclusions) > 1 or
+        old_targets = {fact_tokens(a["previous_value"]) for a in group if a.get("previous_value")}
+        if len(conclusions) > 1 or len(old_targets) > 1:
+            unresolved.add((turn, "user", "personal", predicate))
+            continue
+        prior_cited = all(_cites_prior(claim, state) for claim in group)
+        if atom["update_intent"] == "correction":
+            turn_span = next((s for s in episode.spans if s.turn_index == turn), None)
+            prior_cited = all(_bind_named_correction(claim, state, turn_span, episode) for claim in group)
+        if ((atom["update_intent"] == "correction" and not prior_cited) or
                 (atom["update_intent"] == "confirmation"
                  and not same_fact(predicate, atom["object"], predicate, state.card.value)) or
                 (atom["update_intent"] == "change" and not prior_cited
-                 and not literal_value(state.card.value, atom["intent_quote"]))):
+                 and not all(literal_value(state.card.value, a["intent_quote"]) for a in group))):
             unresolved.add((turn, "user", "personal", predicate))
         else:
             decided.add((turn, predicate))
@@ -133,7 +215,13 @@ def review_updates(backend, cfg, session, ep, episode_atoms, get_prior_states, o
     # A grounded classification can bypass review when it has already resolved the prior field.
     states = get_prior_states(session)
     known_fields = {canonical_predicate(state.card.predicate) for state in states}
-    decided, retained = _resolved_fields(states, episode_atoms)
+    prior = {s.source_id: s for s in ep.context_spans}
+    prior.update((state.source.source_id, state.source) for state in states)
+    episode = replace(ep, context_spans=list(prior.values()))
+    decided, retained = _resolved_fields(states, episode_atoms, episode)
+    bound_ids = {atom["previous_source_id"] for atom in episode_atoms if atom.get("reviewed_incumbent")}
+    if bound_ids and on_episode:
+        on_episode(session, replace(ep, context_spans=[prior[sid] for sid in sorted(bound_ids)]))
     states = [state for state in states if any(
         (s.turn_index, canonical_predicate(state.card.predicate)) not in decided for s in turns)]
     if not states:
@@ -165,8 +253,7 @@ def review_updates(backend, cfg, session, ep, episode_atoms, get_prior_states, o
         prompt = json.dumps(request, ensure_ascii=False)
     if estimate_tokens(prompt) > 1700:
         return [], retained, 0
-    prior = {state.source.source_id: state.source for state in states}
-    episode = replace(ep, context_spans=list(prior.values()))
+    episode = replace(ep, context_spans=[state.source for state in states])
     if on_episode:
         on_episode(session, episode)
     try:
@@ -191,7 +278,9 @@ def review_updates(backend, cfg, session, ep, episode_atoms, get_prior_states, o
                 or {fact_tokens(item.value_now)} != additional[number, name]):
             retained.add((turn.turn_index, "user", "personal", name))
     replacements = []
-    for item in decisions.values():
+    review_calls = 1
+    # Spend the single independent re-read in message and canonical field order.
+    for item in sorted(decisions.values(), key=lambda row: (row.turn, row.field)):
         if not 1 <= item.turn <= len(turns) or not 1 <= item.field <= len(states):
             continue
         state, turn = states[item.field - 1], turns[item.turn - 1]
@@ -202,20 +291,49 @@ def review_updates(backend, cfg, session, ep, episode_atoms, get_prior_states, o
         slot = (turn.turn_index, card.subject, card.scope, predicate)
         retained.add(slot)
         value = item.value_now.strip()
-        if not value or value not in turn.text or same_fact(predicate, value, predicate, card.value):
+        event = item.event
+        basis = _new_quote(item.evidence, turn, value)
+        if event == "no_update" or not basis:
             continue
-        if item.event == "no_update":
+        if not value or value not in turn.text:
+            # A multilingual reviewer can correctly identify the event but
+            # translate the value. Require an independent, source-only recovery.
+            if event != "report_error" or review_calls != 1:
+                continue
+            reading = _read_timeline(backend, cfg, turn, UPDATE_PREDICATES[predicate], fast_fail)
+            review_calls += 1
+            unchanged = _unchanged_reading(reading, turn) if reading else None
+            if not unchanged or not literal_value(unchanged[0], basis):
+                continue
+            value, basis = unchanged
+        if same_fact(predicate, value, predicate, card.value) or _bare_substitution(state, turn, value):
             continue
-        basis = item.evidence.strip()
-        if (not basis or basis not in turn.text or fact_tokens(basis) == fact_tokens(value)
-                or _bare_substitution(state, turn, value)):
-            continue
+        # Re-read a proposed change independently of the old report and the
+        # proposed answer. A source-backed account can describe a mistake in a
+        # report or a short stay even when the initial event label says change.
+        if event == "life_change" and review_calls == 1:
+            reading = _read_timeline(backend, cfg, turn, UPDATE_PREDICATES[predicate], fast_fail)
+            review_calls += 1
+            if reading:
+                past, today = reading.past_answer.strip(), reading.today_answer.strip()
+                if not past and not today:
+                    continue
+                if today and today in turn.text and same_fact(predicate, today, predicate, card.value):
+                    # A claimed reversal of the time points needs evidence for
+                    # the distinct past value before vetoing a grounded change.
+                    past_basis = _new_quote(reading.past_evidence, turn, past)
+                    if (not past or same_fact(predicate, past, predicate, today)
+                            or (past_basis and literal_value(past, past_basis))):
+                        continue
+                unchanged = _unchanged_reading(reading, turn)
+                if unchanged and fact_tokens(unchanged[0]) == fact_tokens(value):
+                    event, basis = "report_error", unchanged[1]
         # IDs, speaker, field, scope and evidence come from the selected rows,
         # never from a language model. Check the same incumbent again at commit.
         raw = {"predicate": predicate, "object": value, "kind": "profile", "date": "",
                "importance": 0.8, "subject": card.subject, "scope": card.scope,
                "quote": turn.text.strip(), "intent_quote": basis,
-               "update_intent": "change" if item.event == "life_change" else "correction",
+               "update_intent": "change" if event == "life_change" else "correction",
                "source_ids": [turn.source_id],
                "previous_source_id": source.source_id,
                "supporting_quotes": [{"source_id": source.source_id, "quote": source.text}]}
@@ -225,4 +343,4 @@ def review_updates(backend, cfg, session, ep, episode_atoms, get_prior_states, o
             atom["reviewed_source"] = (source.message_id, source.start, source.end)
             retained.discard(slot)
             replacements.append(atom)
-    return replacements, retained, 1
+    return replacements, retained, review_calls

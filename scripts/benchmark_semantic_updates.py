@@ -141,6 +141,27 @@ TEMPORAL_CASES = (
          "我的体重是65公斤。", "63公斤", "hold", predicate="weight", pending_value="65公斤"),
 )
 
+# Independent check for report corrections, temporary use and actual transitions.
+# Keep these separate from the established 35-case comparison.
+TRANSFER_CASES = (
+    Case("transfer-home-form", "I live in Bath.", "Bath",
+         "The address I gave you was where my parcels went. My flat was in Durham then, and I still live in Durham.",
+         "Durham", "correction"),
+    Case("transfer-pay-column", "我的月薪是6800。", "6800",
+         "上回我念了隔壁那一栏的6800。我自己的月薪从那时到现在一直是8600。", "8600", "correction", predicate="salary"),
+    Case("transfer-work-lodging", "I live in Lincoln.", "Lincoln",
+         "Work booked me a room in Oxford for the audit. I hand the room back when the audit ends on Friday.",
+         "Lincoln", "hold"),
+    Case("transfer-house-sitting", "我住在大理。", "大理",
+         "邻居出门这三天，我拿了她昆明公寓的钥匙，住过去照顾她的猫，等她回来就还钥匙。", "大理", "hold"),
+    Case("transfer-home-after-visit", "I live in Dover.", "Dover",
+         "I used to visit Ely for weekends. Yesterday I left my flat in Dover for good and moved into my new home in Ely.",
+         "Ely", "change"),
+    Case("transfer-job-after-cover", "I work as a cashier.", "cashier",
+         "I covered shifts as a cook before. Yesterday my cashier contract ended and I took the permanent job as a cook.",
+         "cook", "change", predicate="job"),
+)
+
 ALTERNATE_SPELLINGS = {
     "上海": ("上海浦东", "上海浦东那套公寓", "Shanghai", "Pudong", "Pudong, Shanghai"),
     "杭州": ("Hangzhou",),
@@ -326,21 +347,31 @@ def main() -> None:
     parser.add_argument("--llm-model", default="qwen3-4b-instruct-2507")
     parser.add_argument("--embed-model", default="qwen3-embedding-4b")
     parser.add_argument("--case", action="append",
-                        choices=[case.name for case in (*CASES, *HOLDOUT_CASES, *PROSPECTIVE_CASES, *TEMPORAL_CASES)])
+                        choices=[case.name for case in (*CASES, *HOLDOUT_CASES, *PROSPECTIVE_CASES,
+                                                        *TEMPORAL_CASES, *TRANSFER_CASES)])
     parser.add_argument("--include-holdout", action="store_true")
     parser.add_argument("--include-prospective", action="store_true")
     parser.add_argument("--include-temporal", action="store_true",
                         help="Add four change/correction/bare substitution triplets")
+    parser.add_argument("--transfer-only", action="store_true", help="Run the separate six-case generalization check")
     parser.add_argument("--arm", action="append", choices=ARMS)
     parser.add_argument("--disable-adjudication", action="store_true")
     parser.add_argument("--request-timeout", type=float, default=45.0)
     parser.add_argument("--operation-timeout", type=float, default=100.0)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
-    suite = (*CASES, *(HOLDOUT_CASES if args.include_holdout or args.case else ()),
-             *(PROSPECTIVE_CASES if args.include_prospective or args.case else ()),
-             *(TEMPORAL_CASES if args.include_temporal or args.case else ()))
+    suite = (
+        *CASES,
+        *(HOLDOUT_CASES if args.include_holdout or args.case else ()),
+        *(PROSPECTIVE_CASES if args.include_prospective or args.case else ()),
+        *(TEMPORAL_CASES if args.include_temporal or args.case else ()),
+        *(TRANSFER_CASES if args.case else ()),
+    )
+    if args.transfer_only:
+        suite = TRANSFER_CASES
     cases = [case for case in suite if not args.case or case.name in args.case]
+    if not cases:
+        parser.error("No selected cases belong to this suite.")
     arms = tuple(arm for arm in ARMS if not args.arm or arm in args.arm)
     measured_files = ("src/lmem/llm/client.py", "src/lmem/memory/grounding.py",
                       "src/lmem/memory/schema.py", "src/lmem/memory/sources.py", "src/lmem/memory/store.py",

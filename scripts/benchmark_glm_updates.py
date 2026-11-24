@@ -16,12 +16,19 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--workers", type=int, choices=(1, 2), default=1)
-    parser.add_argument("--case", action="append", choices=[case.name for case in cases])
+    parser.add_argument("--case", action="append", choices=[case.name for case in (*cases, *bench.TRANSFER_CASES)])
+    parser.add_argument("--transfer-only", action="store_true", help="Run the separate six-case generalization check")
     parser.add_argument("--request-timeout", type=float, default=45.0)
     parser.add_argument("--operation-timeout", type=float, default=100.0)
     args = parser.parse_args()
+    if args.transfer_only:
+        cases = bench.TRANSFER_CASES
+    elif args.case:
+        cases = (*cases, *bench.TRANSFER_CASES)
     if args.case:
         cases = tuple(case for case in cases if case.name in args.case)
+        if not cases:
+            parser.error("No selected cases belong to this suite.")
     args.disable_adjudication = False
     load_env()
     cfg = zhipu_config()

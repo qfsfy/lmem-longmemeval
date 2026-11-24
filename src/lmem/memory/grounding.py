@@ -8,10 +8,12 @@ from datetime import date
 
 from .input_pipeline import (InputConfig, build_episodes, estimate_tokens, format_episode,
                              fit_span, span_token_cost)
+from .schema import UPDATE_PREDICATES, canonical_predicate
+
 
 ASSERTIONS = {"fact", "plan", "conditional", "negated", "opinion",
               "assistant_statement", "unresolved"}
-GROUNDING_VERSION = "two-date-update-review-v5"
+GROUNDING_VERSION = "source-bound-update-review-v6"
 MAX_ATOM_OBJECT_CHARS = 2000
 MAX_ATOM_QUOTE_CHARS = 1000
 UPDATE_INTENTS = {"statement", "change", "correction", "confirmation", "uncertain"}
@@ -104,7 +106,8 @@ def ground_atom(raw: dict, episode) -> tuple[dict | None, str]:
                          turn_index=s.turn_index, start=start, end=start + len(quote),
                          role=s.role, quote=quote, evidence_kind="primary"))
     assertion = raw.get("assertion_type", "fact")
-    if assertion not in ASSERTIONS:
+    repeated_correction = assertion == "correction" and raw.get("update_intent") == "correction"
+    if assertion not in ASSERTIONS and not repeated_correction:
         return None, "invalid_assertion_type"
     subject = str(raw.get("subject") or "user").strip()
     roles = {s.role for s in evidence}
@@ -133,6 +136,19 @@ def ground_atom(raw: dict, episode) -> tuple[dict | None, str]:
         refs.append(dict(source_id=sid, session_id=s.session_id, turn_index=s.turn_index,
                          start=start, end=start + len(literal), role=s.role,
                          quote=literal, evidence_kind="supporting"))
+    if repeated_correction:
+        # Recover the redundant intent in the assertion column only for an
+        # independently attributable correction with its actual earlier source.
+        old_id = raw.get("previous_source_id")
+        if (raw.get("kind") != "profile" or canonical_predicate(str(raw.get("predicate") or "")) not in UPDATE_PREDICATES
+                or roles != {"user"} or subject != "user" or raw.get("condition")
+                or raw.get("scope") not in (None, "", "personal")
+                or not any(obj in s.text and isinstance(raw.get("intent_quote"), str)
+                           and raw["intent_quote"].strip() and raw["intent_quote"] in s.text for s in evidence)
+                or not any(r["source_id"] == old_id and r["role"] == "user" and r["evidence_kind"] == "supporting"
+                           and r["session_id"] not in {s.session_id for s in evidence} for r in refs)):
+            return None, "invalid_assertion_type"
+        assertion = "fact"
     event_time, precision = validated_time(str(raw.get("date") or ""),
                                           str(raw.get("time_precision") or "unknown"))
     active = [r for r in refs if r["evidence_kind"] == "primary"]

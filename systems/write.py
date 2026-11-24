@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 
 from lmem.config import ModelConfig
 from lmem.listener.paths import data_root
-from lmem.memory.schema import (MemoryCard, Session, canonical_predicate,
+from lmem.memory.schema import (UPDATE_PREDICATES, MemoryCard, Session, canonical_predicate,
                                fact_tokens, same_fact)
 from lmem.memory.store import MemoryStore
 from lmem.memory.input_pipeline import (PIPELINE_VERSION, InputConfig, build_episodes,
@@ -32,7 +32,7 @@ from lmem.memory.updates import correction_reference, residence_in, update_inten
 from lmem.llm.client import OperationBudgetExceeded, remaining_request_budget
 
 from systems.prompts import EXTRACT_SYSTEM
-from systems.update_review import UPDATE_PREDICATES, literal_value as _literal_value, review_updates
+from systems.update_review import literal_value as _literal_value, review_updates
 
 _DEFAULT_CAPACITY = object()
 
@@ -420,12 +420,16 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
                         or canonical_predicate(item.get("predicate", "")) not in UPDATE_PREDICATES):
                     continue
                 grounded, _ = ground_atom(item, ep)
-                if (grounded is not None and grounded.get("intent_grounded")
-                        and not grounded.get("previous_source_id")
-                        and not (grounded.get("previous_value")
-                                 and _literal_value(grounded["previous_value"], grounded["intent_quote"]))
+                if grounded is None or not grounded.get("intent_grounded"):
+                    continue
+                # A current-message ID is not a citation of the earlier report.
+                cited = grounded.get("previous_source_id")
+                named_in = (session.turns[grounded["turn_start"]].content if prior_states
+                            else grounded["intent_quote"])
+                if (not _literal_value(grounded["previous_value"], named_in)
                         and not any(ref["role"] == "user" and ref["evidence_kind"] == "supporting"
-                                    and ref["session_id"] != session.session_id for ref in grounded["source_refs"])):
+                                    and ref["session_id"] != session.session_id and (not cited or ref["source_id"] == cited)
+                                    for ref in grounded["source_refs"])):
                     correction = grounded
                     break
         if ((requests and context_lookup is not None) or correction is not None) and not history_used and not review_calls:
@@ -829,6 +833,9 @@ class AtomStore:
 
         prior = conflicts(card.value)
         key = pending_key(card.value, prior)
+        if (atom is not None and intent == "correction"
+                and not _literal_value(card.value, session.turns[card.turn_start].content)):
+            return "pending", (), [], key
         if retain_current and (prior or not known):
             return "pending", (), [], key
         if atom is not None and atom.get("reviewed_incumbent"):

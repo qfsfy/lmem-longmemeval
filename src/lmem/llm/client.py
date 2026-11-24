@@ -236,7 +236,7 @@ class OpenAICompatBackend(BaseBackend):
             max_tokens=model_cfg.max_tokens if max_tokens is None else max_tokens,
         )
         eb = self._extra_body(model_cfg)
-        if (fast_fail and schema is not None and task in ("extract", "adjudicate_update")
+        if (fast_fail and schema is not None and task in ("extract", "adjudicate_update", "read_update_timeline")
                 and model_cfg.name == "glm-5.3-flash"
                 and model_cfg.base_url.rstrip("/") == "https://open.bigmodel.cn/api/coding/paas/v4"):
             # Reasoning and JSON share the output budget on this endpoint.

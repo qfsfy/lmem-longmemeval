@@ -95,6 +95,16 @@ PREDICATE_ALIASES = {
 SINGLE_VALUED_PREDICATES = frozenset({"lives_in", "job", "birthday"})
 
 
+UPDATE_PREDICATES = {
+    "lives_in": "What place is the speaker's usual home?",
+    "job": "What occupation does the speaker personally work in?",
+    "salary": "What salary does the speaker personally earn?",
+    "weight": "What is the speaker's own weight?",
+    "followers_count": "How many followers does the speaker have?",
+    "subscribers_count": "How many subscribers does the speaker have?",
+}
+
+
 def canonical_predicate(predicate: str) -> str:
     """谓词归一：别名折叠到规范名（小写）。"""
     p = (predicate or "").strip().lower()
