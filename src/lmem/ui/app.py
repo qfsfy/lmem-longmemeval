@@ -116,15 +116,22 @@ def launch(memory, host: str = "127.0.0.1", port: int = 7860,
 
     # ------------------------------------------------------------ 回调
 
-    def do_chat(message: str, as_of: str, history: list):
+    def do_chat(message: str, as_of: str, valid_at: str, known_at: str, history: list):
         if not message.strip():
             return history, "", "", "", _stats_md()
-        out = memory.answer(message.strip(), as_of.strip() or None)
+        axes = {field: value.strip() for field, value in (("valid_at", valid_at), ("known_at", known_at))
+                if value and value.strip()}
+        try:
+            out = memory.answer(message.strip(), as_of.strip() or None, **axes)
+        except ValueError as exc:
+            raise gr.Error(str(exc)) from exc
         history = history + [
             {"role": "user", "content": message},
             {"role": "assistant", "content": out["answer"]},
         ]
-        ev_rows = [[e.get("cite"), e.get("date"), (e.get("content") or "")[:120]]
+        ev_rows = [[e.get("cite"), e.get("valid_from") or e.get("date"), (e.get("content") or "")[:120],
+                    "\n".join(row["claim"] for row in out.get("claim_citations", [])
+                              if e.get("cite") in row["citations"])]
                    for e in out.get("evidence", [])]
         meta = json.dumps(out.get("meta", {}), ensure_ascii=False, indent=1)
         return history, "", ev_rows, meta, _stats_md()
@@ -182,11 +189,16 @@ def launch(memory, host: str = "127.0.0.1", port: int = 7860,
                                    show_label=False, scale=5, autofocus=True)
                     as_of = gr.Textbox(label="as-of（可选，YYYY-MM-DD）", scale=2)
                     send = gr.Button("提问", variant="primary", scale=1)
+                with gr.Accordion("按事实日期和获知日期查询", open=False):
+                    with gr.Row():
+                        valid_at = gr.Textbox(label="事实日期", placeholder="YYYY-MM-DD")
+                        known_at = gr.Textbox(label="获知截止日", placeholder="YYYY-MM-DD")
+                    gr.Markdown("使用这两个日期时，请留空 as-of。仅填事实日期可用最新记忆回看当时。")
                 gr.Markdown("**引用证据**")
-                ev = gr.Dataframe(headers=["cite", "日期", "内容"], wrap=True)
+                ev = gr.Dataframe(headers=["编号", "日期", "记忆内容", "引用这条记忆的结论"], wrap=True)
                 meta = gr.Textbox(label="检索元信息", interactive=False)
-                send.click(do_chat, [q, as_of, chat], [chat, q, ev, meta, stats_md])
-                q.submit(do_chat, [q, as_of, chat], [chat, q, ev, meta, stats_md])
+                send.click(do_chat, [q, as_of, valid_at, known_at, chat], [chat, q, ev, meta, stats_md])
+                q.submit(do_chat, [q, as_of, valid_at, known_at, chat], [chat, q, ev, meta, stats_md])
 
             with gr.Tab("🧠 记忆库"):
                 search = gr.Textbox(label="搜索记忆", placeholder="关键词/短语后回车")

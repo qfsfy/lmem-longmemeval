@@ -37,7 +37,27 @@ skills-lock.json
 deliverables/lmem-clean-*/
 
 # 本地保留但不再发布的资料（评测、回归、答辩与个人素材）
-/tests/
+/tests/*
+!/tests/test_host_memory_hooks.py
+!/tests/test_host_lookup.py
+!/tests/test_bitemporal_queries.py
+!/tests/test_write_identity.py
+!/tests/test_attribution_and_derived.py
+!/tests/test_product_oracle_eval.py
+!/tests/test_extraction_cooldown.py
+!/tests/test_source_excerpt_channel.py
+!/tests/test_reader_grounding.py
+!/tests/test_verification_strategy.py
+!/tests/test_bounded_evidence.py
+!/tests/test_dialogue_retrieval.py
+!/tests/test_fused_excerpts.py
+!/tests/test_host_recall.py
+!/tests/test_assistant_onboarding.py
+!/tests/test_memory_types.py
+!/tests/test_typed_memory_interfaces.py
+!/tests/test_working_memory.py
+!/tests/test_desktop_first_use.py
+!/tests/test_release_sources.py
 /reports/
 /research/
 /deliverables/
@@ -52,6 +72,13 @@ deliverables/lmem-clean-*/
 /docs/命令手册.md
 /docs/可用性与降级.md
 /docs/发布说明.md
+/docs/LongMemEval摘录对照.md
+/docs/LongMemEval时间计数与门控.md
+/docs/LongMemEval派生记忆验收.md
+/docs/LongMemEval竞赛迭代.md
+/docs/LongMemEval读答核验.md
+/src/lmem/pipeline/competition_reader.py
+/src/lmem/pipeline/v82_reader.py
 /scripts/audit_input_oracle.py
 /scripts/audit_source_context.py
 /scripts/benchmark_input_pipeline.py

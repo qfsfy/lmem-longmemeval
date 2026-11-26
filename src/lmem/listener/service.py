@@ -200,6 +200,16 @@ class ListenerService:
         out["source"] = normalize_agent(agent)
         return out
 
+    def configure_assistant(self, agent: str, automatic: bool) -> dict:
+        """Enable only the chosen source when resuming a paused listener."""
+        def change(cfg: ListenConfig) -> None:
+            if automatic and not cfg.enabled:
+                for source in cfg.sources:
+                    cfg.set_source(source, False)
+                cfg.update(enabled=True)
+            cfg.set_source(agent, automatic)
+        return self._config_tx(change)
+
     def config_brief(self) -> dict:
         return {"enabled": self.config.enabled,
                 "require_consumer_alive": self.config.require_consumer_alive,
@@ -260,6 +270,10 @@ class ListenerService:
                             assistant = r.assistant
                 r = self._push_round(st, user, assistant, uts or str(ev.get("ts") or ""))
                 if r:
+                    if (kind == "stop" and ev.get("channel") == "hook"
+                            and ev.get("auto_memory") is True
+                            and normalize_agent(str(ev.get("agent") or "")) in ("codex", "claude-code")):
+                        r["auto_memory"] = True
                     appended.append(r)
                 st["pending_user"] = None
                 st["pending_ts"] = ""
@@ -438,6 +452,9 @@ class ListenerService:
             return oldest[:n_cfg], False
         if len(dates) > 1:
             return oldest, True      # 日期边界：先冲当前日期尾批
+        for position in range(len(oldest) - 1, -1, -1):
+            if oldest[position].get("auto_memory"):
+                return oldest[:position + 1], False
         return None
 
     @staticmethod
@@ -702,12 +719,18 @@ class ListenerService:
                     "atoms_extracted": out.get("atoms_extracted",
                                                out.get("atoms", 0)),
                     "atoms_added": out.get("atoms_added", 0),
+                    "atoms_accounted": out.get("atoms_accounted", 0),
                     "atoms_deduped": out.get("atoms_deduped", 0),
                     "atoms_skipped_tombstone": out.get("atoms_skipped_tombstone", 0),
+                    "atoms_skipped_source_copy": out.get("atoms_skipped_source_copy", 0),
+                    "atoms_held_for_review": out.get("atoms_held_for_review", 0),
+                    "atoms_withdrawn": out.get("atoms_withdrawn", 0),
                     "rule_cards_added": out.get("rule_cards_added", 0),
+                    "rule_cards_deduped": out.get("rule_cards_deduped", 0),
                     "rule_cards_skipped_tombstone":
                         out.get("rule_cards_skipped_tombstone", 0),
                     "note_cards_added": out.get("note_cards_added", 0),
+                    "note_cards_deduped": out.get("note_cards_deduped", 0),
                     "note_cards_skipped_tombstone":
                         out.get("note_cards_skipped_tombstone", 0),
                     "deduped": out.get("atoms_deduped", 0),

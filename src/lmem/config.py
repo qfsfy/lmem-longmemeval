@@ -15,6 +15,9 @@ from typing import Any, Optional
 
 import yaml
 
+from lmem.verification import (DEFAULT_VERIFICATION_STRATEGY, VerificationStrategy,
+                               validate_verification_strategy)
+
 DEFAULT_CONFIG_PATH = Path("configs/default.yaml")
 
 
@@ -126,6 +129,10 @@ class HarnessConfig:
     retriever: RetrieverConfig = field(default_factory=RetrieverConfig)
     writer: WriterConfig = field(default_factory=WriterConfig)
     space: str = "default"
+    verification_strategy: VerificationStrategy = DEFAULT_VERIFICATION_STRATEGY
+
+    def __post_init__(self):
+        validate_verification_strategy(self.verification_strategy)
 
     def effective_backend(self) -> str:
         """auto：任一模型配了 Key 就走真实 API，否则 Mock 演示模式。"""
@@ -135,7 +142,7 @@ class HarnessConfig:
 
     def apply(self, d: dict) -> "HarnessConfig":
         c = self
-        for key in ("backend", "store_path", "space"):
+        for key in ("backend", "store_path", "space", "verification_strategy"):
             if key in d:
                 c = replace(c, **{key: d[key]})
         for key, cls in (

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
@@ -13,6 +14,7 @@ from lmem.llm.client import remaining_request_budget
 from lmem.memory.grounding import ground_atom
 from lmem.memory.input_pipeline import SourceSpan, estimate_tokens, slice_span
 from lmem.memory.schema import UPDATE_PREDICATES, MemoryCard, canonical_predicate, fact_tokens, same_fact
+from lmem.memory.timebase import normalize_day
 
 
 @dataclass
@@ -46,6 +48,9 @@ class StateDecision(BaseModel):
     evidence: str = Field(max_length=600, description="Verbatim NEW words establishing what happened")
     event: Literal["life_change", "report_error", "no_update"]
     value_now: str = Field(max_length=160, description="Copy the speaker's actual present value")
+    effective_quote: str = Field(default="", max_length=300, description=(
+        "For a life_change with an explicit full effective date, copy the NEW words "
+        "linking that date to the change. Otherwise leave empty."))
 
 
 class StateDecisions(BaseModel):
@@ -330,7 +335,14 @@ def review_updates(backend, cfg, session, ep, episode_atoms, get_prior_states, o
                     event, basis = "report_error", unchanged[1]
         # IDs, speaker, field, scope and evidence come from the selected rows,
         # never from a language model. Check the same incumbent again at commit.
-        raw = {"predicate": predicate, "object": value, "kind": "profile", "date": "",
+        effective_on = ""
+        if (event == "life_change" and item.effective_quote and item.effective_quote in turn.text
+                and (basis in item.effective_quote or item.effective_quote in basis)):
+            days = {normalize_day(f"{y}-{m}-{d}") for y, m, d in re.findall(
+                r"(?<!\d)(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})(?:日)?(?!\d)", item.effective_quote)}
+            if len(days) == 1:
+                effective_on = days.pop()
+        raw = {"predicate": predicate, "object": value, "kind": "profile", "date": effective_on,
                "importance": 0.8, "subject": card.subject, "scope": card.scope,
                "quote": turn.text.strip(), "intent_quote": basis,
                "update_intent": "change" if event == "life_change" else "correction",

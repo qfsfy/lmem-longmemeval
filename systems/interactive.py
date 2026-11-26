@@ -24,24 +24,30 @@ import threading
 import time
 from dataclasses import dataclass, field, replace
 from typing import Optional
+from lmem.verification import (DEFAULT_VERIFICATION_STRATEGY, VerificationStrategy,
+                               validate_verification_strategy)
 
 from lmem.llm.client import (AnthropicMessagesBackend, BaseBackend, MockBackend,
                              OpenAICompatBackend, OperationBudgetExceeded,
                              operation_deadline, remaining_request_budget)
 from lmem.memory.forget import ForgetService
+from lmem.memory.excerpts import (MAX_CONFIGURED_EXCERPTS, MAX_EXCERPTS, MAX_FUSED_EXCERPTS,
+                                 interleave_excerpts, retrieve_excerpts)
+from lmem.memory.memory_types import memory_type, rank_memory_types, refers_to_working_memory
 from lmem.memory.schema import MemoryCard, Session, Turn
 from lmem.memory.input_pipeline import SourceSpan, parse_text_sessions
 from lmem.memory.grounding import contextual_episodes
 from lmem.memory.sources import SourceRevisionChanged
 from lmem.memory.strength import DecayConfig, load_decay_config
 from lmem.memory.store import MemoryStore
-from lmem.memory.timebase import normalize_day_strict, today_iso
+from lmem.memory.timebase import normalize_day_strict, query_dates, today_iso
 from lmem.memory.writer import delete_session_cards
 from systems.index import DenseIndex
 from systems.write import (AtomStore, _EXTRACT_REASON_CN, dedupe_atoms,
                            extract_atoms_with_status)
 from systems.update_review import load_prior_states
 from systems.retrieval import retrieve_atoms
+from systems.query import analyze_query_rules
 from systems.prompts import ABSTAIN_PHRASE, GEN_SYSTEM_V3, QTYPE_HINTS
 from systems.prompts import evidence_lines, build_prompt, RETRY_ADDON
 from systems.evidence import budget_evidence, DEFAULT_EVIDENCE_TOKENS
@@ -165,9 +171,29 @@ class InteractiveMemory:
                  supersede_on_conflict: bool = True, capacity: int | None = 400,
                  fallback=None, resilience=None, space: str = "default",
                  semantic_updates: bool = True, semantic_update_lookup: bool = True,
-                 contrastive_updates: bool = True) -> None:
+                 contrastive_updates: bool = True, derived_only: bool = False,
+                 source_excerpts: bool = False, avoid_full_source_sessions: bool = False,
+                 verification_strategy: VerificationStrategy | None = None,
+                 excerpt_ranking: str = "passage", excerpt_limit: int = MAX_EXCERPTS,
+                 typed_memory: bool = False) -> None:
         from lmem.spaces import validate_space
+        if verification_strategy is None:
+            verification_strategy = getattr(harness_config, "verification_strategy", DEFAULT_VERIFICATION_STRATEGY)
+        self.verification_strategy = validate_verification_strategy(verification_strategy)
         self.space = validate_space(space)
+        if excerpt_ranking not in {"passage", "dialogue", "dialogue_fused"}:
+            raise ValueError(f"Unknown excerpt ranking: {excerpt_ranking}")
+        self.excerpt_ranking = excerpt_ranking
+        max_excerpts = MAX_FUSED_EXCERPTS if excerpt_ranking == "dialogue_fused" else MAX_CONFIGURED_EXCERPTS
+        if type(excerpt_limit) is not int or not 1 <= excerpt_limit <= max_excerpts:
+            raise ValueError(f"excerpt_limit must be an integer from 1 to {max_excerpts}")
+        self.excerpt_limit = excerpt_limit
+        self.typed_memory = typed_memory
+        if derived_only and source_excerpts:
+            raise ValueError("Source excerpts require archive storage (derived_only=False)")
+        self.source_excerpts = source_excerpts
+        self.avoid_full_source_sessions = (avoid_full_source_sessions or excerpt_limit > MAX_EXCERPTS
+                                         or excerpt_ranking == "dialogue_fused")
         if store is not None and getattr(store, "space", "default") != self.space:
             raise ValueError("Injected store belongs to a different memory space")
         self._closed = False
@@ -214,6 +240,7 @@ class InteractiveMemory:
             else load_decay_config()
         self.atoms = AtomStore(
             self.store,
+            derived_only=derived_only,
             guard_updates=harness_config is None,
             capacity=(harness_config.writer.capacity if harness_config is not None else capacity))
         self.atoms.supersede_on_conflict = supersede_on_conflict
@@ -252,10 +279,8 @@ class InteractiveMemory:
         self.degraded_to: Optional[str] = None
         self._degrade_until = 0.0     # 熔断窗口：降级后 5 分钟内直接走备用端点
         self._fallback_retry_at = 0.0
-        self._extract_retry_at = 0.0
-        self._backup_extract_retry_at = 0.0
         self._resolved_cache: dict = {}
-        if self.llm_choice.protocol != "mock" and self.store.path != ":memory:":
+        if not self.atoms.derived_only and self.llm_choice.protocol != "mock" and self.store.path != ":memory:":
             threading.Thread(target=self._run_recovery, name="lmem-memory-recovery", daemon=True).start()
 
     # ------------------------------------------------------------ forget 门面
@@ -374,12 +399,14 @@ class InteractiveMemory:
             return self._fallback_instance
 
     def _record_route(self, status: str, target: str | None) -> None:
+        if target == "rules" and self.atoms.derived_only:
+            target = None
         self._route_trace.result = (status, target)
         with self._route_lock:
             self.llm_status = status
             self.degraded_to = target
 
-    def _reset_degrade_state(self, *, extraction: bool = False) -> None:
+    def _reset_degrade_state(self) -> None:
         """主端点成功后复位全局降级态（design §3.9 评审第 11 条）。
 
         此前 degraded_to 只在降级时设置、从不复位，stats()/MCP 会长期误报
@@ -388,10 +415,6 @@ class InteractiveMemory:
         """
         with self._route_lock:
             self._degrade_until = 0.0
-            self._fallback_retry_at = 0.0
-            if extraction:
-                self._extract_retry_at = 0.0
-                self._backup_extract_retry_at = 0.0
             self._record_route("ok", None)
 
     def _call_fb(self, *, task, model_cfg, system, user, extra=None, schema=None):
@@ -452,7 +475,7 @@ class InteractiveMemory:
         evidence = (extra or {}).get("evidence", [])
         lines = [f"[{item.get('cite', i)}] {item['content']}"
                  for i, item in enumerate(evidence, 1) if item.get("content")]
-        text = ("模型服务暂不可用，以下是检索到的记忆原文：\n" + "\n".join(lines)
+        text = ("模型服务暂不可用，以下是检索到的记忆卡：\n" + "\n".join(lines)
                 if lines else ABSTAIN)
         return Completion(text=text, model="evidence")
 
@@ -476,7 +499,7 @@ class InteractiveMemory:
         fb = self._fallback_cfg()
         if fb is None:
             return None
-        if time.time() < max(self._fallback_retry_at, self._backup_extract_retry_at):
+        if time.time() < self._fallback_retry_at:
             return None
         try:
             remaining_request_budget(self.resilience.llm_timeout_s)
@@ -484,8 +507,6 @@ class InteractiveMemory:
                                else self.sources.capture_episode)
             res = self._extract_session(self._fallback_backend(fb), fb, session, capture_episode)
             if res.reason not in _HEALTHY_EXTRACTION_REASONS:
-                with self._route_lock:
-                    self._backup_extract_retry_at = time.time() + self.resilience.llm_cooldown_s
                 self._record_route(f"fallback_extract_failed: {res.reason}", "rules")
                 return res  # Preserve grounded partial atoms and the failure reason.
             self._record_route(status, "fallback")
@@ -542,7 +563,8 @@ class InteractiveMemory:
         date = session_date or today_iso()
         warnings: list[str] = []
         if not self._valid_date(date):
-            warnings.append("会话日期非法，采用当前日期；原文仍完整保留")
+            warnings.append("会话日期非法，采用当前日期" if self.atoms.derived_only
+                            else "会话日期非法，采用当前日期；原文仍完整保留")
             date = today_iso()
         sessions = parse_text_sessions(text, date)
         n_sessions, n_atoms, n_atoms_added = 0, 0, 0
@@ -550,6 +572,10 @@ class InteractiveMemory:
         superseded_ids: list[str] = []
         corrected_ids: list[str] = []
         updates_pending = 0
+        write_counts = dict.fromkeys(("atoms_accounted", "atoms_deduped", "atoms_skipped_tombstone",
+                                     "atoms_skipped_source_copy", "atoms_held_for_review",
+                                     "atoms_withdrawn", "rule_cards_deduped", "note_cards_deduped"), 0)
+        requires_resubmission = False
         infos: list[str] = []
         level = "none"
         degraded_to = ""
@@ -575,6 +601,9 @@ class InteractiveMemory:
             superseded_ids.extend(stat.get("superseded_ids", []))
             corrected_ids.extend(stat.get("corrected_ids", []))
             updates_pending += stat.get("updates_pending", 0)
+            for field in write_counts:
+                write_counts[field] += stat.get(field, 0)
+            requires_resubmission |= bool(stat.get("requires_resubmission"))
             cards_evicted += stat.get("cards_evicted", 0)
             if stat.get("warning"):
                 warnings.append(stat["warning"])
@@ -589,8 +618,9 @@ class InteractiveMemory:
                 llm_status = stat["llm_status"]
         self._refresh_index_if_built()
         out = {"space": self.space, "persistent": self.store.path != ":memory:",
-               "sessions": n_sessions, "atoms": n_atoms,
+               "sessions": n_sessions, "atoms": n_atoms, "atoms_extracted": n_atoms,
                "atoms_added": n_atoms_added,
+               "requires_resubmission": requires_resubmission, **write_counts,
                "cards_added": cards_added, "superseded": superseded,
                "superseded_ids": list(dict.fromkeys(superseded_ids)),
                "corrected_ids": list(dict.fromkeys(corrected_ids)),
@@ -612,6 +642,63 @@ class InteractiveMemory:
             out["notice_level"] = "warning"
         return out
 
+    def _excerpts_enabled(self, override):
+        enabled = self.source_excerpts if override is None else override
+        if enabled and self.atoms.derived_only:
+            raise ValueError("Source excerpts require archive storage (derived_only=False)")
+        return enabled
+
+    @_tracked_operation
+    def capture_source_session(self, session: Session) -> dict:
+        """Archive one source revision without extracting, retrying, or changing evidence cards."""
+        self._require_open()
+        self._excerpts_enabled(True)
+        day = normalize_day_strict(session.date)
+        if not session.session_id or not day:
+            raise ValueError("A session_id and a valid source date are required")
+        source = replace(session, date=day, context=[], context_spans=[])
+        self.sources.capture(source, (), record_attempts=False)
+        return {"session_id": source.session_id, "turns": len(source.turns)}
+
+    @_tracked_operation
+    def save_note(self, text: str) -> dict:
+        """Keep an explicit user note verbatim without running extraction."""
+        self._require_open()
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("请填写笔记内容")
+        if self.atoms.derived_only:
+            raise ValueError("当前空间仅保存派生事实，请使用会话导入")
+        day = today_iso()
+        digest = hashlib.sha256(f"manual-note\0{day}\0{text}".encode()).hexdigest()
+        session = Session(f"note-{digest[:24]}", day, [Turn("user", text)])
+        episodes = contextual_episodes(session)
+        card = MemoryCard(kind="note", content=text, id=digest[:12], subject="user",
+                          assertion_type="user_statement", valid_from=day, observed_at=day,
+                          session_id=session.session_id)
+
+        def write():
+            existing = self.store.get(card.id)
+            if existing is not None:
+                return "skipped_tombstone" if existing.forgotten else "already_saved"
+            status = self.store.add_card(card)
+            if status == "skipped_tombstone":
+                return status
+            self.sources.capture(session, episodes, record_attempts=False)
+            self.store.add_session(session.session_id, day, 1)
+            refs = [dict(source_id=span.source_id, session_id=span.session_id,
+                         start=span.start, end=span.end, quote=span.text)
+                    for episode in episodes for span in episode.spans]
+            self.sources.record_evidence(card.id, refs)
+            self.store.upsert_atom_meta(card.id, 1.0)
+            self.atoms._enforce_capacity(day)
+            return status
+
+        status = self.store.write_txn(write)
+        if status == "inserted":
+            self._refresh_index_if_built()
+        return {"status": status, "id": card.id if status != "skipped_tombstone" else "",
+                "space": self.space, "persistent": self.store.path != ":memory:"}
+
     @_tracked_operation
     def ingest_session(self, session: Session) -> dict:
         """Save the source revision, extract outside the write transaction, then publish."""
@@ -624,7 +711,7 @@ class InteractiveMemory:
         def capture():
             self.sources.capture(session, episodes)
             self.store.add_session(session.session_id, session.date, len(session.turns))
-            if not is_mock and self.store.path != ":memory:" and episodes:
+            if not self.atoms.derived_only and not is_mock and self.store.path != ":memory:" and episodes:
                 return self.sources.schedule_retry(
                     session, time.time() + self.resilience.operation_timeout_s + 30)
 
@@ -639,7 +726,7 @@ class InteractiveMemory:
         pending: list[dict] = []
         retained_slots = set()
         try:
-            if not is_mock and time.time() < max(self._degrade_until, self._extract_retry_at):
+            if not is_mock and time.time() < self._degrade_until:
                 raise RuntimeError("模型连接冷却中，使用降级路径")
             remaining_request_budget(self.resilience.llm_timeout_s)
             cfg = self._model_cfg("extract")
@@ -654,13 +741,12 @@ class InteractiveMemory:
             trace["extract_status"] = res.reason
             if res.reason in _HEALTHY_EXTRACTION_REASONS:
                 if res.reason != "empty_input":
-                    self._reset_degrade_state(extraction=True)
+                    self._reset_degrade_state()
             else:
                 self._record_route(f"extract_failed: {res.reason}", None)
                 if not is_mock:
-                    if res.reason != "operation_budget_exhausted" and not res.detail.get("budget_exhausted"):
-                        with self._route_lock:
-                            self._extract_retry_at = time.time() + self.resilience.llm_cooldown_s
+                    # A returned extraction status belongs to this input; transport
+                    # failures raise and are handled by the endpoint circuit below.
                     fb_res = self._extract_via_fallback(session)
                     if fb_res is not None:
                         trace["fallback_extract_status"] = fb_res.reason
@@ -687,7 +773,7 @@ class InteractiveMemory:
                 if not isinstance(exc, OperationBudgetExceeded):
                     with self._route_lock:
                         now = time.time()
-                        if now >= max(self._degrade_until, self._extract_retry_at):
+                        if now >= self._degrade_until:
                             self._degrade_until = now + self.resilience.llm_cooldown_s
                 self._record_route(f"extract_failed: {detail}", None)
                 fb_res = self._extract_via_fallback(session)
@@ -727,19 +813,37 @@ class InteractiveMemory:
         warning = ""
         info = ""
         level = "none"
+        requires_resubmission = self.atoms.derived_only and (
+            effective_status not in _HEALTHY_EXTRACTION_REASONS or stats.atoms_skipped_source_copy > 0)
         if reason == "empty_input":
             pass   # 会话没有非空 turn：不调用模型、不报错（§3.6）
+        elif self.atoms.derived_only and (reason != "ok" or stats.atoms_skipped_source_copy):
+            route = "备用模型" if trace["degraded_to"] == "fallback" else ""
+            if requires_resubmission:
+                outcome = (f"跳过原文复制 {stats.atoms_skipped_source_copy} 条"
+                           if stats.atoms_skipped_source_copy else effective_status)
+                warning = (f"派生事实抽取未完成（{outcome}），本次新增 {stats.atoms_added} 条。"
+                           "此空间只保存派生事实，请调用方重新提交原始会话以重试。")
+                level = "warning"
+            elif effective_status == "deferred":
+                info = (f"{route}有 {len(pending)} 条信息待补全。"
+                        "请调用方连同相关原句补充指代或条件。")
+                level = "info"
+            elif effective_status == "valid_empty":
+                info = f"{route}完成抽取，本次没有可写入的派生事实。"
+                level = "info"
+            else:
+                info = f"{route}完成抽取，本次新增 {stats.atoms_added} 条派生事实。"
+                level = "info"
         elif reason == "ok":
+            disposition = (f"去重 {stats.atoms_deduped}，墓碑跳过 {stats.atoms_skipped_tombstone}，"
+                           f"待确认 {stats.atoms_held_for_review}，已撤回 {stats.atoms_withdrawn}")
             if user_output > 0:
                 if stats.atoms_added < atoms_extracted:
-                    info = (f"抽取 {atoms_extracted} 条，落库 {stats.atoms_added} 条"
-                            f"（去重 {stats.atoms_deduped}，"
-                            f"墓碑跳过 {stats.atoms_skipped_tombstone}）")
+                    info = f"抽取 {atoms_extracted} 条，落库 {stats.atoms_added} 条（{disposition}）"
                     level = "info"
             elif not stats.updates_pending:
-                warning = (f"抽取 {atoms_extracted} 条但落库 0"
-                           f"（去重 {stats.atoms_deduped}，"
-                           f"墓碑跳过 {stats.atoms_skipped_tombstone}）；规则卡 0；"
+                warning = (f"抽取 {atoms_extracted} 条但落库 0（{disposition}）；规则卡 0；"
                            f"仅落库助手笔记 {stats.note_cards_added}。")
                 level = "warning"
         elif reason == "deferred":
@@ -823,10 +927,12 @@ class InteractiveMemory:
             "persistent": self.store.path != ":memory:",
             "input": raw_detail,
             "pending_inputs": len(pending) + stats.updates_pending,
+            "requires_resubmission": requires_resubmission,
             "updates_pending": stats.updates_pending,
             "corrected_ids": stats.corrected_ids,
             "atoms": atoms_extracted,
             "atoms_extracted": atoms_extracted,
+            "atoms_accounted": stats.atoms_accounted,
             "atoms_added": stats.atoms_added,
             "cards_added": stats.atoms_added + stats.rule_cards_added + stats.note_cards_added,
             "superseded": getattr(stats, "superseded", 0),
@@ -834,9 +940,14 @@ class InteractiveMemory:
             "cards_evicted": getattr(stats, "cards_evicted", 0),
             "atoms_deduped": stats.atoms_deduped,
             "atoms_skipped_tombstone": stats.atoms_skipped_tombstone,
+            "atoms_skipped_source_copy": stats.atoms_skipped_source_copy,
+            "atoms_held_for_review": stats.atoms_held_for_review,
+            "atoms_withdrawn": stats.atoms_withdrawn,
             "rule_cards_added": stats.rule_cards_added,
+            "rule_cards_deduped": stats.rule_cards_deduped,
             "rule_cards_skipped_tombstone": stats.rule_cards_skipped_tombstone,
             "note_cards_added": stats.note_cards_added,
+            "note_cards_deduped": stats.note_cards_deduped,
             "note_cards_skipped_tombstone": stats.note_cards_skipped_tombstone,
             "cards_after": len(self.store.all_cards()),
             "extract_status": trace["extract_status"],
@@ -863,7 +974,7 @@ class InteractiveMemory:
     def _recover_one(self) -> bool:
         """Retry one stored revision, with database locks held only at claim and publish."""
         now = time.time()
-        if self.llm_choice.protocol == "mock" or now < max(self._degrade_until, self._extract_retry_at):
+        if self.llm_choice.protocol == "mock" or now < self._degrade_until:
             return False
         job = self.sources.claim_retry(now, now + self.resilience.operation_timeout_s + 30)
         if job is None:
@@ -1074,7 +1185,7 @@ class InteractiveMemory:
         card = self.store.get(card_id)
         if not card:
             return False
-        if active and card.card_status in ("forgotten", "superseded", "corrected"):
+        if active and (card.superseded_by or card.card_status in ("forgotten", "corrected")):
             return False
 
         def _op() -> bool:
@@ -1113,77 +1224,127 @@ class InteractiveMemory:
         return result
 
     # ------------------------------------------------------------ 检索+作答
-    @_tracked_operation
-    def answer(self, question: str, as_of: Optional[str] = None) -> dict:
-        self._require_open()
+    def _select_answer_evidence(self, question, as_of, valid_at, known_at, excerpts_enabled,
+                                *, include_profile_padding=True, conversation_id=""):
+        """Search, apply the product signal gate and budget the visible evidence."""
+        working_conversation = self._working_conversation(question, conversation_id)
         self._ensure_index_fresh()   # D13：answer 路径与 search 同步检测跨进程写入
         # design §2.1 第 2 层：读取路径 as_of 先规范化，非空非法直接参数错误
         if as_of is not None and str(as_of).strip() != "":
             as_of = normalize_day_strict(as_of)
             if as_of is None:
                 raise ValueError(f"非法 as_of: {as_of!r}（需 YYYY-MM-DD）")
-        from systems.retrieval import evidence_coverage, hybrid_retrieve
+        from systems.retrieval import hybrid_retrieve
         retrieval_config = self.harness_config.retriever if self.harness_config is not None else None
         options = {"as_of_filter": True}
         if retrieval_config is not None:
             options = {"bm25_top_k": retrieval_config.bm25_top_k,
                        "profile_max": retrieval_config.profile_max,
                        "as_of_filter": retrieval_config.as_of_filter}
+        if not include_profile_padding:
+            options["include_profile_padding"] = False
         ev = hybrid_retrieve(self.store, self._ready_index(), question, as_of,
-                             **options)
+                             valid_at=valid_at, known_at=known_at,
+                             include_visible_ids=excerpts_enabled, **options)
+        as_of = ev.as_of
+        excerpts = []
+        excerpt_trace = {}
+        if excerpts_enabled:
+            excerpts, excerpt_trace = retrieve_excerpts(
+                self.sources, question, ev.visible_ids, known_at or as_of or today_iso(),
+                avoid_full_sessions=self.avoid_full_source_sessions,
+                embedder=self.embedder, dense_requested=self.embed_choice.tier != "none",
+                ranking=self.excerpt_ranking, limit=self.excerpt_limit,
+                working_conversation_id=working_conversation)
+            if excerpts:
+                ev.bm25_top = max(ev.bm25_top, excerpt_trace["bm25_top"])
+                ev.cos_top = max(ev.cos_top, excerpt_trace["cos_top"])
+                ev.lexical_hits += min(len(excerpts), excerpt_trace["lexical_hits"])
         cards, bm25_top, info, cos_top = ev.cards, ev.bm25_top, ev.info, ev.cos_top
         meta = {"qtype": info["qtype"], "top_bm25": round(bm25_top, 2),
                 "n_evidence": len(cards),
                 "evidence_chars": sum(len(c.content) for c in cards)}
+        if excerpts_enabled:
+            meta.update(source_excerpt_retrieval=excerpt_trace, source_excerpt_count=0)
+        if valid_at or known_at:
+            meta.update(valid_at=as_of, known_at=normalize_day_strict(known_at) or None)
         # D5 修复：拒答门控基于检索信号而非"卡片非空"——画像直取让 cards 恒非空，
         # 原判定被短路（无关问题也带证据交给生成端白耗 token）。
         # 信号判定用阈值（BM25/余弦对虚词交集恒有微弱分，==0 永假）：
         # 实测虚词交集 <0.3、同义改述弱命中 0.4（pets→corgi 卡）、实质命中 >0.6。
         # 取 0.3：只滤纯虚词噪声，不误伤同义改述。
         ZERO_SIGNAL_BM25 = 0.3
-        if not cards or (bm25_top < ZERO_SIGNAL_BM25
-                         and (self.index is None or cos_top < 0.35)):
-            meta["abstain"] = "no_evidence"
-            meta.update(abstained=True, gate_action="abstain_coverage", coverage=0.0,
-                        confidence=0.0, route="flash", model_used=(
-                            self._injected_model_config.name if self._injected_model_config is not None
-                            else self.llm_choice.model or self.llm_choice.protocol))
-            # §3.9 第 5 条：拒答/早退未调用 LLM——generated=False 且 trace 为空
-            return {"answer": ABSTAIN, "meta": meta, "evidence": [],
-                    "citations": [], "citation_status": "abstain",
-                    "generated": False, "degraded_to": "", "llm_status": "ok"}
+        if not excerpts and (not cards or (bm25_top < ZERO_SIGNAL_BM25
+                             and (self.index is None or cos_top < 0.35))):
+            return ev, None, meta
 
         cards = dedupe_atoms(cards, info["qtype"] in ("temporal_reasoning",
                                                        "knowledge_update"))
+        if excerpts:
+            cards = interleave_excerpts(cards, excerpts)
+        if self.typed_memory:
+            cards = rank_memory_types(cards, question, info)
         cards, budget_meta = budget_evidence(cards, question, max_tokens=self.evidence_tokens)
         meta.update(budget_meta)
         meta["n_evidence"] = len(cards)
+        if excerpts_enabled:
+            meta["source_excerpt_count"] = sum(c.kind == "source_excerpt" for c in cards)
+            meta["evidence_chars"] = sum(len(c.content) for c in cards)
+            if not cards:
+                return ev, None, meta
+        return ev, cards, meta
+
+    def _working_conversation(self, question, conversation_id):
+        if not isinstance(conversation_id, str):
+            raise ValueError("conversation_id must be a string")
+        if self.typed_memory and conversation_id.strip() and refers_to_working_memory(question):
+            return conversation_id
+        return ""
+
+    @_tracked_operation
+    def recall_for_host(self, question: str) -> list[str]:
+        """Return up to three derived facts for a host, without running a reader."""
+        self._require_open()
+        _, cards, _ = self._select_answer_evidence(question, None, None, None, False,
+                                                   include_profile_padding=False)
+        return [c.content[:400] for c in (cards or [])[:3]]
+
+    @_tracked_operation
+    def answer(self, question: str, as_of: Optional[str] = None, *,
+               valid_at: Optional[str] = None, known_at: Optional[str] = None,
+               use_source_excerpts: bool | None = None,
+               verification_strategy: VerificationStrategy | None = None,
+               conversation_id: str = "") -> dict:
+        self._require_open()
+        policy = validate_verification_strategy(
+            self.verification_strategy if verification_strategy is None else verification_strategy)
+        excerpts_enabled = self._excerpts_enabled(use_source_excerpts)
+        ev, cards, meta = self._select_answer_evidence(
+            question, as_of, valid_at, known_at, excerpts_enabled, conversation_id=conversation_id)
+        meta["verification_strategy"] = policy
+        if cards is None:
+            return self._no_evidence(meta)
+        as_of, bm25_top, info = ev.as_of, ev.bm25_top, ev.info
         if self.harness_config is not None:
             try:
                 if time.time() < self._degrade_until:
                     raise RuntimeError("模型连接冷却中")
-                result = self._answer_configured(question, cards, as_of, meta, info, ev=ev)
-                self._reset_degrade_state()
-                return result
+                return self._answer_configured(question, cards, as_of, meta, info, ev=ev)
             except Exception as exc:
                 if not isinstance(exc, OperationBudgetExceeded):
                     with self._route_lock:
                         if time.time() >= self._degrade_until:
                             self._degrade_until = time.time() + self.resilience.llm_cooldown_s
                 evidence = [c.brief(i) for i, c in enumerate(cards, 1)]
-                comp = self._complete(task="generate", system=GEN_SYSTEM_V3,
-                                      user=build_prompt(cards, question, as_of, info["qtype"]),
-                                      extra={"question": question, "evidence": evidence})
+                comp, answer_obj = self._generate_cited(
+                    question, build_prompt(cards, question, as_of, info["qtype"]), evidence)
                 route_status, target = self._route_trace.result
                 generated = target != "evidence"
                 meta.update(degraded=True, confidence=0.0, abstained=False,
                             gate_action="fallback", model_used=comp.model,
-                            warning="主模型不可用；已使用备用模型" if generated else "模型不可用；已返回记忆原文")
-                return {"answer": comp.text, "meta": meta, "evidence": evidence,
-                        "citations": list(range(1, len(cards) + 1)),
-                        "citation_status": "implicit" if generated else "retrieval",
-                        "generated": generated, "degraded_to": target,
-                        "llm_status": route_status}
+                            warning="主模型不可用；已使用备用模型" if generated else "模型不可用；已返回检索记录")
+                return self._finish_reader(question, cards, as_of, meta, answer_obj, {
+                    "generated": generated, "degraded_to": target, "llm_status": route_status})
         final_cards = cards              # final_evidence 追踪点（design §3.1）
         hint = QTYPE_HINTS.get(info["qtype"], "")
         lines = evidence_lines(final_cards)
@@ -1191,66 +1352,99 @@ class InteractiveMemory:
                 + (f"Hint: {hint}\n" if hint else "")
                 + "\nMemories:\n" + ("\n".join(lines) if lines else "(none)"))
         briefs = [c.brief(i) for i, c in enumerate(final_cards, 1)]
-        comp = self._complete(task="generate", system=GEN_SYSTEM_V3,
-                              user=user, extra={"question": question, "evidence": briefs})
-        ans = (comp.text or "").strip() or ABSTAIN
-        meta["usage"] = comp.usage
+        comp, answer_obj = self._generate_cited(question, user, briefs)
+        ans = answer_obj.answer
+        meta["usage"] = dict(comp.usage or {})
 
         # 假拒答恢复（真实模型才值得重试）；final_evidence 切换为 focus
         if (self.llm_choice.protocol != "mock"
                 and ans.lower().strip(". !") == ABSTAIN_PHRASE and bm25_top >= 3):
             focus = final_cards[:8]
             lines2 = evidence_lines(focus)
-            comp2 = self._complete(
-                task="generate",
-                system=GEN_SYSTEM_V3 + RETRY_ADDON,
-                user=(f"Question date: {as_of or 'unknown'}\nQuestion: {question}\n"
+            comp2, retry_answer = self._generate_cited(
+                question, (f"Question date: {as_of or 'unknown'}\nQuestion: {question}\n"
                       "\nMemories:\n" + "\n".join(lines2)),
-                extra={"question": question, "evidence": [c.brief(i) for i, c in enumerate(focus, 1)]})
-            ans2 = (comp2.text or "").strip()
+                [c.brief(i) for i, c in enumerate(focus, 1)], retry=True)
+            ans2 = retry_answer.answer
+            for key, value in (comp2.usage or {}).items():
+                meta["usage"][key] = meta["usage"].get(key, 0) + value
             meta["retried"] = True
             if ans2.lower().strip(". !") != ABSTAIN_PHRASE:
                 ans = ans2
+                answer_obj = retry_answer
                 final_cards = focus   # final_evidence = 重试 focus（design §3.1）
                 meta["recovered"] = True
+                if excerpts_enabled:
+                    meta["n_evidence"] = len(focus)
+                    meta["evidence_chars"] = sum(len(c.content) for c in focus)
+                    meta["source_excerpt_count"] = sum(c.kind == "source_excerpt" for c in focus)
 
-        # §3.9 第 4/7 条：generate 阶段（含假拒答第二次 generate）全部结束后、
-        # 进入 _verify_quality() 之前立即快照本次生成 trace——后者会再调用
-        # _complete(task="verify")，若 verify 主端点成功会复位全局降级态，
-        # 事后再读全局就会丢掉 generate 的真实降级。
+        # Capture the generation route before a verifier call can change it.
         route_status, target = self._route_trace.result
         gen_trace = {"generated": target != "evidence",
                      "degraded_to": target or "",
                      "llm_status": route_status}
+        def revise(verdict):
+            comp, revised = self._generate_cited(question, build_prompt(final_cards, question, as_of),
+                [c.brief(i) for i, c in enumerate(final_cards, 1)], reader_feedback=verdict)
+            for key, value in (comp.usage or {}).items():
+                meta["usage"][key] = meta["usage"].get(key, 0) + value
+            status, destination = self._route_trace.result
+            return revised, {"generated": destination != "evidence", "degraded_to": destination or "",
+                             "llm_status": status}
 
-        evidence = [c.brief(i) for i, c in enumerate(final_cards, 1)]
-        citations = list(range(1, len(evidence) + 1))
-        # 生产 touch（design §3.2）：final_evidence 的 active 卡才强化；
-        # forgotten 三字段不变、valid_to 非空只计 historical_touch；
-        # accessed_at 与 effective_now 同源。评测臂/unlearning 用
-        # touch_on_answer=False 关闭（回放不 touch，保证确定性与归因）。
-        # 质量信号 q ∈ {1, 0, 0.5}：核验通过 / 明确不通过 / 无质量信号——
-        # verify 开启（真实模型默认）且答案非拒答时用 VERIFY_SYSTEM 核验
-        # final_evidence；核验失败/异常按无信号 0.5 处理（不伪装通过）。
-        quality = 0.5
-        if self.verify and final_cards and gen_trace["generated"] and ans.lower().strip(". !") != ABSTAIN_PHRASE:
-            quality = self._verify_quality(question, ans, final_cards)
-            meta["verify_quality"] = quality
-        if self.touch_on_answer and final_cards:
-            self.store.touch([c.id for c in final_cards], now_day=as_of or today_iso(),
-                             quality=quality)
-        if quality == 0.0:
-            ans = "回答未通过证据核验。以下是检索到的记录：\n" + "\n".join(
-                f"[{i}] {item['content']}" for i, item in enumerate(evidence, 1))
-            gen_trace.update(generated=False, degraded_to="evidence")
-            meta.update(degraded=True, gate_action="verify_rejected",
-                        warning="回答未通过证据核验，已返回检索记录")
-        if not gen_trace["generated"]:
-            meta["degraded"] = True
-            meta.setdefault("warning", "模型服务不可用，以下为检索记录")
-        return {"answer": ans, "meta": meta, "evidence": evidence,
-                "citations": citations, "citation_status": "retrieval" if not gen_trace["generated"] else "implicit",
-                **gen_trace}
+        return self._finish_reader(question, final_cards, as_of, meta, answer_obj, gen_trace,
+                                   revise=None if meta.get("retried") else revise)
+
+    def _no_evidence(self, meta):
+        meta.update(abstain="no_evidence", abstained=True, gate_action="abstain_coverage",
+                    coverage=0.0, confidence=0.0, route="flash", model_used=(
+                        self._injected_model_config.name if self._injected_model_config is not None
+                        else self.llm_choice.model or self.llm_choice.protocol))
+        meta["reader_verification"] = {"strategy": meta["verification_strategy"],
+                                       "initial": "not_run", "revision": "not_attempted"}
+        return {"answer": ABSTAIN, "meta": meta, "evidence": [], "claim_citations": [],
+                "citations": [], "citation_status": "abstain",
+                "generated": False, "degraded_to": "", "llm_status": "ok"}
+
+    def _generate_cited(self, question, prompt, evidence, *, retry=False, reader_feedback=None):
+        from lmem.pipeline.generator import (AnswerObj, CLAIM_INSTRUCTIONS, REVISION_SYSTEM,
+                                             REVISION_OUTPUT_RULES, with_reader_feedback)
+        from systems.prompts import SOURCE_QUOTE_INSTRUCTIONS
+        quote_rules = SOURCE_QUOTE_INSTRUCTIONS if any(e.get("kind") == "source_excerpt" for e in evidence) else ""
+        if reader_feedback:
+            prompt = with_reader_feedback(prompt, reader_feedback)
+        stage = "revision" if reader_feedback else "abstention_retry" if retry else "initial"
+        comp = self._complete(task="generate", schema=AnswerObj,
+                              system=(REVISION_SYSTEM if reader_feedback else GEN_SYSTEM_V3) + quote_rules
+                                     + (RETRY_ADDON if retry else "")
+                                     + (REVISION_OUTPUT_RULES if reader_feedback else CLAIM_INSTRUCTIONS),
+                              user=prompt, extra={"question": question, "evidence": evidence, "reader_stage": stage})
+        answer = getattr(comp, "data", None)
+        if not isinstance(answer, AnswerObj):
+            # Plain text from an older backend or the retrieval fallback has no attribution.
+            text = (comp.text or "").strip()
+            if text.startswith(("{", "```")):
+                text = ""
+            answer = AnswerObj(answer=text or ABSTAIN)
+        if answer.abstained or not answer.answer.strip():
+            answer.answer = ABSTAIN
+        return comp, answer
+
+    def _attribution(self, cards, evidence, answer, generated, quality=0.5, *, known_at=None):
+        abstained = answer.abstained or answer.answer.lower().strip(". !") == ABSTAIN_PHRASE
+        claims = answer.supported_claims(len(cards)) if generated and not abstained else []
+        citations = list(dict.fromkeys(i for row in claims for i in row["citations"]))
+        for i in citations:
+            if cards[i - 1].kind != "source_excerpt":
+                evidence[i - 1]["source_refs"] = self.sources.reference_locations(cards[i - 1].id, known_at)
+        if self.touch_on_answer and cards:
+            self.store.touch([cards[i - 1].id for i in citations if cards[i - 1].kind != "source_excerpt"],
+                             quality=quality, retrieved_ids=[c.id for c in cards if c.kind != "source_excerpt"])
+        status = ("abstain" if abstained else "retrieval" if not generated else
+                  "explicit" if answer.claims_cover_answer(claims) else
+                  "partial" if claims else "unattributed")
+        return {"citations": citations, "claim_citations": claims, "citation_status": status}
 
     def _answer_configured(self, question, cards, as_of, meta, info, *, ev=None):
         """Compatibility configuration executes inside the same retrieval/kernel path."""
@@ -1269,6 +1463,9 @@ class InteractiveMemory:
             answer = generate_answer(self.backend, model, question, cards, as_of, qtype,
                                      evidence_budgeted=True, fast_fail=True)
             route = "flash->flagship"
+        # Record the successful generation now. Verification can subsequently
+        # fail and must retain its own, newer endpoint cooldown for the next call.
+        self._reset_degrade_state()
         # Coverage is a bounded retrieval signal, never a model correctness claim.
         from systems.retrieval import evidence_coverage
         coverage = evidence_coverage(ev) if ev is not None else 0.0
@@ -1276,36 +1473,155 @@ class InteractiveMemory:
         meta.update(confidence=answer.confidence, abstained=answer.abstained,
                     route=route, model_used=model.name, gate_action=action, coverage=coverage,
                     timings_ms={"generate_ms": int((time.perf_counter()-started)*1000)})
-        evidence = [c.brief(i) for i, c in enumerate(cards, 1)]
-        if self.touch_on_answer and cards and not answer.abstained:
-            self.store.touch([c.id for c in cards], now_day=as_of or today_iso(), quality=0.5)
-        return {"answer": answer.answer, "meta": meta, "evidence": evidence,
-                "citations": answer.citations, "citation_status": "explicit",
-                "generated": True, "degraded_to": "", "llm_status": "ok"}
+        trace = {"generated": True, "degraded_to": "", "llm_status": "ok"}
+        def revise(verdict):
+            revised = generate_answer(self.backend, model, question, cards, as_of, qtype,
+                                      evidence_budgeted=True, fast_fail=True, reader_feedback=verdict)
+            revised, _ = apply_gate(revised, coverage, cfg.gate)
+            return revised, trace
+        return self._finish_reader(question, cards, as_of, meta, answer, trace,
+                                   revise=None if route == "flash->flagship" else revise)
 
-    def _verify_quality(self, question: str, ans: str,
-                        final_cards: list) -> float:
-        """证据核验 → touch 质量（1=通过 / 0=明确不通过 / 0.5=无信号）。"""
-        from systems.prompts import VERIFY_SYSTEM
-        body = "\n".join(evidence_lines(final_cards))
+    def _verify_quality(self, question, check, final_cards):
+        """Verify one group using only its own sources, preserving original numbers."""
+        from lmem.pipeline.generator import parse_verdict, ReaderVerdict
+        from systems.prompts import SOURCE_QUOTE_INSTRUCTIONS, VERIFY_SYSTEM
+        indices, proposed = check
+        lines = evidence_lines(final_cards)
+        body = "\n".join(lines[i - 1] for i in indices)
+        selected = [final_cards[i - 1].brief(i) for i in indices]
+        quote_rules = SOURCE_QUOTE_INSTRUCTIONS if any(e["kind"] == "source_excerpt" for e in selected) else ""
         try:
             comp = self._complete(
-                task="verify", system=VERIFY_SYSTEM,
-                user=f"Question: {question}\nProposed answer: {ans}\n"
-                     f"Memories:\n{body}")
-            verdict = (comp.text or "").strip().lower()
-            if verdict.startswith("yes"):
-                return 1.0
-            if verdict.startswith("no"):
-                return 0.0
-        except Exception:  # noqa: BLE001 - 核验失败按无信号，不阻塞作答
+                task="verify", system=VERIFY_SYSTEM + quote_rules,
+                user=f"Question: {question}\nDraft and claims to check: {proposed}\nMemories:\n{body}",
+                extra={"evidence": selected, "question": question, "reader_stage": "verify"})
+            return parse_verdict(comp.text, question)
+        except Exception:
+            return ReaderVerdict(0.5)
+
+    def _check_legacy_reader(self, question, answer, cards):
+        """Released whole-packet yes/no protocol; an explicit no shows the records."""
+        from lmem.pipeline.generator import ReaderVerdict
+        from systems.prompts import LEGACY_VERIFY_SYSTEM, SOURCE_QUOTE_INSTRUCTIONS
+        evidence = [c.brief(i) for i, c in enumerate(cards, 1)]
+        claims = answer.supported_claims(len(cards))
+        mapping = "\n".join(f"{item['claim']} -> {item['citations']}" for item in claims)
+        proposed = answer.answer
+        if mapping:
+            proposed += "\nCheck each claim using ONLY its indicated memory numbers:\n" + mapping
+        body = "\n".join(evidence_lines(cards))
+        quote_rules = SOURCE_QUOTE_INSTRUCTIONS if any(c.kind == "source_excerpt" for c in cards) else ""
+        try:
+            result = self._complete(
+                task="verify", system=LEGACY_VERIFY_SYSTEM + quote_rules,
+                user=f"Question: {question}\nProposed answer: {proposed}\nMemories:\n{body}",
+                extra={"evidence": evidence, "question": question, "reader_stage": "verify"})
+            text = (result.text or "").strip().lower()
+            if text.startswith("yes"):
+                return ReaderVerdict(1.0, checks=1)
+            if text.startswith("no"):
+                return ReaderVerdict(0.0, checks=1)
+        except Exception:
             pass
-        return 0.5
+        return ReaderVerdict(0.5, checks=1)
+
+    def _check_reader(self, question, answer, cards, as_of):
+        from lmem.pipeline.generator import ReaderVerdict, reader_checks
+        pending = ReaderVerdict(1.0)
+        checks = 0
+        for index, check in enumerate(reader_checks(answer, len(cards), as_of)):
+            if index == 4:
+                return ReaderVerdict(0.5, "check_limit", checks=checks)
+            result = self._verify_quality(question, check, cards)
+            checks += 1
+            if isinstance(result, (float, int)):
+                result = ReaderVerdict(result)
+            if result.quality == 0.0:
+                return replace(result, checks=checks)
+            if result.quality == 0.5:
+                pending = result
+        return replace(pending, checks=checks) if checks else ReaderVerdict(0.5)
+
+    def _finish_reader(self, question, cards, as_of, meta, answer, trace, revise=None):
+        from lmem.pipeline.generator import AnswerObj, ReaderVerdict
+        evidence = [c.brief(i) for i, c in enumerate(cards, 1)]
+        if self.typed_memory:
+            for item, card in zip(evidence, cards):
+                item["memory_type"] = memory_type(card)
+        policy = meta["verification_strategy"]
+        review = meta["reader_verification"] = {"strategy": policy, "initial": "not_run",
+                                                "revision": "not_attempted"}
+        verdict = ReaderVerdict(0.5)
+        # Released Harness routes apply their configured gate without a second reviewer.
+        legacy_configured = policy == "legacy" and self.harness_config is not None
+        if (self.verify and not legacy_configured and cards and trace["generated"]
+                and answer.answer.lower().strip(". !") != ABSTAIN_PHRASE
+                and (policy == "legacy" or not answer.abstained)):
+            if policy == "legacy":
+                verdict = self._check_legacy_reader(question, answer, cards)
+                scope = "whole_packet"
+            else:
+                verdict = self._check_reader(question, answer, cards, as_of)
+                claims = answer.supported_claims(len(cards))
+                scope = "answer_text" if not claims else (
+                    "cited_claims" if answer.claims_cover_answer(claims) else "cited_and_unattributed")
+            review.update(initial=verdict.status, issue=verdict.issue, question_part=verdict.question_part,
+                          initial_checks=verdict.checks, scope=scope)
+            if (verdict.quality == 0 and verdict.issue and revise is not None
+                    and self.llm_choice.protocol != "mock"):
+                review["revision"] = "unavailable"
+                try:
+                    remaining_request_budget(self.resilience.llm_timeout_s)
+                    candidate, generation = revise(verdict)
+                    if generation["generated"]:
+                        if candidate.abstained or candidate.answer.lower().strip(". !") == ABSTAIN_PHRASE:
+                            answer, trace = candidate, generation
+                            verdict = ReaderVerdict(0.5)
+                            review["revision"] = "abstained"
+                            meta["gate_action"] = "revision_abstained"
+                        else:
+                            checked = self._check_reader(question, candidate, cards, as_of)
+                            review.update(revision=checked.status, revision_issue=checked.issue,
+                                          revision_question_part=checked.question_part,
+                                          revision_checks=checked.checks)
+                            if checked.quality == 1:
+                                answer, trace, verdict = candidate, generation, checked
+                except Exception:
+                    # A failed optional repair cannot reinstate the rejected draft.
+                    pass
+            meta["verify_quality"] = verdict.quality
+        text = answer.answer
+        if verdict.quality == 0:
+            trace["generated"] = False
+            meta["gate_action"] = "verify_rejected"
+            if verdict.issue:
+                answer = AnswerObj(answer=ABSTAIN, abstained=True)
+                text = ABSTAIN
+                trace["degraded_to"] = ""
+                meta["unsupported_question_part"] = review.get("revision_question_part") or verdict.question_part
+                meta["warning"] = ("缺少支持该问项的证据：" + meta["unsupported_question_part"]
+                                   if meta["unsupported_question_part"] else "现有证据未能支持所问内容")
+            else:
+                trace["degraded_to"] = "evidence"
+                meta["warning"] = "回答未通过证据核验，已返回检索记录"
+                text = "回答未通过证据核验。以下是检索到的记录：\n" + "\n".join(
+                    f"[{i}] {item['content']}" for i, item in enumerate(evidence, 1))
+        if trace["degraded_to"] == "evidence":
+            meta["degraded"] = True
+            meta.setdefault("warning", "模型服务不可用，以下为检索记录")
+        meta["abstained"] = answer.abstained or text.lower().strip(". !") == ABSTAIN_PHRASE
+        if "confidence" in meta:
+            meta["confidence"] = answer.confidence if trace["generated"] else 0.0
+        return {"answer": text, "meta": meta, "evidence": evidence,
+                **self._attribution(cards, evidence, answer, trace["generated"], verdict.quality,
+                                    known_at=meta.get("known_at", as_of)), **trace}
 
     # ------------------------------------------------------------ 查询/统计
     @_tracked_operation
     def search(self, query: str, k: int = 8,
-               include_invalid: bool = False) -> list[dict]:
+               include_invalid: bool = False, *, use_source_excerpts: bool | None = None,
+               as_of=None, valid_at=None, known_at=None, conversation_id: str = "") -> list[dict]:
         """混合检索（BM25 ∥ 稠密 RRF，支持跨语言）。
 
         design §6.1：include_invalid=True 且无 date 时映射 MANAGE（管理视图，
@@ -1313,12 +1629,21 @@ class InteractiveMemory:
         返回含 card_status（统一状态派生，禁止 bool(valid_to) 推断 forgotten）。
         """
         self._require_open()
+        excerpts_enabled = self._excerpts_enabled(use_source_excerpts)
+        working_conversation = self._working_conversation(query, conversation_id)
         self._ensure_index_fresh()
+        as_of, valid_at, known_at = query_dates(as_of, valid_at, known_at)
         visibility = "MANAGE" if include_invalid else "CURRENT"
-        pool = self.store.candidate_cards(visibility)
+        if as_of or valid_at or known_at:
+            if include_invalid:
+                raise ValueError("Historical search cannot be combined with include_invalid")
+            pool = self.store.temporal_cards(valid_at or as_of or known_at, known_at or as_of,
+                                             legacy_as_of=bool(as_of))
+            cards = self.store.rank_lexical(query, k, {c.id: c for c in pool})
+        else:
+            pool = self.store.candidate_cards(visibility)
+            cards = self.store.search(query, k=k, visibility=visibility, apply_decay=False)
         allowed = {c.id for c in pool}
-        cards = self.store.search(query, k=k, visibility=visibility,
-                                  apply_decay=False)
         by_id = {c.id: (c, s) for c, s in cards}
         scores: dict[str, float] = {c.id: 1.0 / (60 + r + 1)
                                     for r, (c, _) in enumerate(cards)}
@@ -1331,13 +1656,37 @@ class InteractiveMemory:
                     hit = next(c for c in pool if c.id == cid)
                     by_id[cid] = (hit, 0.0)
         ranked = sorted(scores.items(), key=lambda x: -x[1])[:k]
-        return [{"id": by_id[cid][0].id, "kind": by_id[cid][0].kind,
+        results = [{"id": by_id[cid][0].id, "kind": by_id[cid][0].kind,
                  "session_id": by_id[cid][0].session_id,
                  "content": by_id[cid][0].content, "date": by_id[cid][0].valid_from,
                  "valid_to": by_id[cid][0].valid_to or "",
                  "status": by_id[cid][0].card_status,
                  "access_count": by_id[cid][0].access_count,
                  "score": round(sc, 4)} for cid, sc in ranked]
+        excerpts = []
+        if excerpts_enabled and not include_invalid:
+            excerpts, _ = retrieve_excerpts(
+                self.sources, query, allowed, known_at or as_of or valid_at or today_iso(),
+                limit=min(k, self.excerpt_limit),
+                avoid_full_sessions=self.avoid_full_source_sessions,
+                embedder=self.embedder, dense_requested=self.embed_choice.tier != "none",
+                ranking=self.excerpt_ranking,
+                working_conversation_id=working_conversation)
+            items = [{**card.brief(), "date": card.observed_at, "status": "source",
+                      "access_count": 0, "score": round(1 / (61 + rank), 4)}
+                     for rank, card in enumerate(excerpts)]
+            results = interleave_excerpts(results, items)
+        if self.typed_memory:
+            hits = interleave_excerpts([by_id[cid][0] for cid, _ in ranked], excerpts)
+            if not include_invalid:
+                hits = rank_memory_types(hits, query, analyze_query_rules(query))
+            rows = {item["id"]: item for item in results}
+            results = [{**rows[hit.id], "memory_type": memory_type(hit)} for hit in hits]
+        if excerpts_enabled and not include_invalid:
+            results = results[:k]
+        if self.touch_on_answer and results and not include_invalid:
+            self.store.touch([], retrieved_ids=[row["id"] for row in results if row["kind"] != "source_excerpt"])
+        return results
 
     @_tracked_operation
     def stats(self) -> dict:

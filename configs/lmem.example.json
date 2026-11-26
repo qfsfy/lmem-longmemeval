@@ -41,7 +41,13 @@
   },
   "memory": {
     "verify": null,
+    "verification_strategy": "legacy",
     "evidence_tokens": 6000,
+    "derived_only": false,
+    "source_excerpts": false,
+    "excerpt_ranking": "passage",
+    "excerpt_limit": 6,
+    "typed_memory": false,
     "capacity": 400,
     "supersede_on_conflict": true,
     "touch_on_answer": true,

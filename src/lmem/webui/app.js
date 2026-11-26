@@ -72,15 +72,17 @@ function clearSpaceViews() {
   $('#records-count').textContent = '显示 0 │ 共 0 张';
   $('#records-empty').hidden = false;
   $('#listen-sessions-empty').hidden = $('#listen-history-empty').hidden = false;
-  for (const selector of ['#search-q', '#ingest-text', '#forget-request']) $(selector).value = '';
+  for (const selector of ['#search-q', '#note-text', '#ingest-text', '#forget-request']) $(selector).value = '';
   notice('#records-notice', '');
+  notice('#note-notice', '');
+  clearAssistantStatus();
   hideIngestToast();
 }
 
 // ---------------------------------------------------------------- 请求
 async function api(path, body, signal, expectedView = state?.memory_revision) {
   const generation = spaceViewGeneration;
-  const memoryRequest = /^\/api\/(records|session|forget|ask|ingest|demo|reset)(?:\/|\?|$)/.test(path);
+  const memoryRequest = /^\/api\/(records|session|forget|ask|ingest|note|demo|reset|onboarding)(?:\/|\?|$)/.test(path);
   if (memoryRequest && body !== undefined && !expectedView) {
     throw new Error('请等待系统状态读取后再操作');
   }
@@ -93,8 +95,12 @@ async function api(path, body, signal, expectedView = state?.memory_revision) {
   }
   const r = await fetch(path, { ...opt, signal });
   const data = await r.json().catch(() => ({}));
-  if (generation !== spaceViewGeneration &&
-      /^\/api\/(records|session|forget|ask|ingest|demo|reset|listen)(?:\/|\?|$)/.test(path)) {
+  const producedCurrentRevision = data.memory_revision === state?.memory_revision;
+  const appliedToCurrentView = producedCurrentRevision && (
+    (path === '/api/onboarding/apply' && body?.space === state?.configured_space) ||
+    (path === '/api/note' && data.space === currentSpace()));
+  if (generation !== spaceViewGeneration && !appliedToCurrentView &&
+      (memoryRequest || path === '/api/listen')) {
     throw new Error('记忆空间已切换，请重新操作');
   }
   if (!r.ok || data.error) {
@@ -180,7 +186,7 @@ function route() {
   }
   renderPageStatus();
   if (page === 'overview' && state) renderOverview(state);
-  if (page === 'agents') refreshAgents();
+  if (page === 'agents') { refreshAgents(); refreshAssistant(); }
   if (page === 'records') loadRecords();
   if (page === 'listen') refreshListen();
   if (page === 'config' && !configBusy) {
@@ -598,6 +604,7 @@ function renderApiReport(r) {
 }
 
 function renderOverview(st) {
+  $('#page-overview').dataset.running = String(st.running);
   fig('#fig-cards', st.cards);
   fig('#fig-active', st.active);
   fig('#fig-sessions', st.sessions);
@@ -633,6 +640,10 @@ function renderState(st) {
   $('#records-space').textContent = `当前空间：${currentSpace()}` +
     (pendingSpace ? ` · 已保存 ${st.configured_space}，重启后切换` : '');
   $('#records-start-help').hidden = st.running;
+  $('#records-start-help').querySelector('span').textContent = st.derived_only
+    ? '启动当前空间后可导入会话并检索派生事实。'
+    : '保存笔记会启动当前空间，也可直接启动查看已有记忆。';
+  $('#panel-note').hidden = st.derived_only;
   $('#active-profile').textContent = `已保存连接 │ ${st.active_profile || '未选择'}`;
   renderConnectionOptions(st);
   renderFallbackChain(st);
@@ -869,7 +880,7 @@ async function startSystem() {
     const out = await api('/api/start', {});
     notice('#overview-notice',
       `空间 ${out.space || 'default'} 已就绪（${out.llm} / ${out.embed}，记忆卡 ${out.cards} 张）。` +
-      '到「记忆库」页导入记忆；对话请通过接入的 Agent 进行（「接入」页）。');
+      '在「记忆库」中记录或搜索。');
     setStatus(`空间 ${out.space || 'default'} 已就绪`);
     notice('#link-notice', `系统已启动：${out.llm} / ${out.embed}。`);
     notice('#space-notice', `空间 ${out.space || 'default'} 已启动。`);
@@ -891,6 +902,61 @@ async function startSystem() {
       } catch (e) { notice('#config-notice', `配置状态读取失败：${e.message}`); }
       await readSpaces({ preserveNotice: true });
     }
+  }
+}
+
+function openRecordForm() {
+  if (activePage !== 'records') {
+    window.addEventListener('hashchange', openRecordForm, { once: true });
+    location.hash = '#/records';
+    return;
+  }
+  const derived = state?.derived_only;
+  $(derived ? '#panel-import' : '#panel-note').open = true;
+  $(derived ? '#ingest-text' : '#note-text').focus();
+}
+
+async function saveNote(event) {
+  event.preventDefault();
+  const input = $('#note-text');
+  const text = input.value;
+  if (!text.trim()) {
+    notice('#note-notice', '请填写笔记内容。');
+    return;
+  }
+  if (!state?.running && configHasDraft()) {
+    notice('#note-notice', '请先保存或重新读取未保存的配置。');
+    return;
+  }
+  const button = $('#btn-save-note');
+  if (button.disabled) return;
+  button.disabled = input.disabled = true;
+  button.setAttribute('aria-busy', 'true');
+  notice('#note-notice', '正在保存笔记…');
+  try {
+    const out = await api('/api/note', { text });
+    await refresh();
+    if (out.space !== currentSpace()) return;
+    if (out.status === 'skipped_tombstone') {
+      notice('#note-notice', '这条笔记已遗忘。可在记忆库查看并恢复已有笔记。');
+      input.value = text;
+      return;
+    }
+    input.value = '';
+    notice('#note-notice', '');
+    const status = out.status === 'already_saved' ? '已有相同笔记。' : '笔记已保存。';
+    const storage = out.persistent ? '' : '当前空间为临时内存，退出后笔记会丢失。';
+    notice('#records-notice', `${status}${storage}可在上方按关键词搜索。`);
+    if (out.memory_revision !== state?.memory_revision) return;
+    $('#search-q').value = '';
+    $('#sel-kind').value = '';
+    await loadRecords('', true);
+    if (activePage === 'records') $('#search-q').focus();
+  } catch (error) {
+    notice('#note-notice', `保存失败：${error.message}`);
+  } finally {
+    button.disabled = input.disabled = false;
+    button.removeAttribute('aria-busy');
   }
 }
 
@@ -936,7 +1002,7 @@ async function loadRecords(query, force) {
   } catch (e) { notice('#records-notice', `读取失败：${e.message}`); }
 }
 
-const STATUS_CN = { active: '有效', superseded: '已超替', corrected: '已更正', manual_invalid: '手动失效', forgotten: '已遗忘' };
+const STATUS_CN = { active: '有效', scheduled: '尚未生效', superseded: '已超替', corrected: '已更正', manual_invalid: '手动失效', forgotten: '已遗忘' };
 
 function showRecordDetail(r) {
   const d = $('#record-detail');
@@ -953,11 +1019,12 @@ function showRecordDetail(r) {
     btnR.dataset.id = r.id;
     acts.append(btnR);
   } else {
+    const restore = status !== 'active' && status !== 'scheduled';
     const btnV = el('button', 'ef-btn small',
-                    (status !== 'active') ? '恢复生效' : '标记失效（保留历史）');
+                    restore ? '恢复生效' : '标记失效（保留历史）');
     btnV.dataset.act = 'record-validity';
     btnV.dataset.id = r.id;
-    btnV.dataset.active = (status !== 'active') ? '1' : '';
+    btnV.dataset.active = restore ? '1' : '';
     if (status === 'superseded' || status === 'corrected') {
       btnV.disabled = true;   // 超替卡保留历史，禁止复活为并存 current
       btnV.title = '超替卡保留历史版本；恢复生效请先处理新卡';
@@ -1091,10 +1158,126 @@ async function deleteProfile(p) {
   } catch (e) { notice('#link-notice', e.message); }
 }
 
+let assistantBusy = false;
+let assistantRequest = 0;
+
+function clearAssistantStatus() {
+  assistantRequest++;
+  $('#assistant-status').replaceChildren();
+  $('#assistant-next').hidden = $('#assistant-probe-result').hidden = true;
+  notice('#assistant-result', '');
+}
+
+function assistantSelection() {
+  return { agent: $('#assistant-name').value, mode: $('#assistant-mode').value,
+           space: state?.configured_space || currentSpace() };
+}
+
+function renderAssistantControls() {
+  const auto = $('#assistant-mode').querySelector('[value="automatic"]');
+  auto.disabled = !!state?.derived_only;
+  if (auto.disabled) $('#assistant-mode').value = 'on-demand';
+  const { agent, mode, space } = assistantSelection();
+  const local = agent !== 'chatgpt';
+  $('#assistant-space').textContent = '当前记忆空间 · ' + space;
+  $('#assistant-mode-field').hidden = $('#assistant-actions').hidden = !local;
+  $('#assistant-chatgpt').hidden = local;
+  $('#assistant-permission').hidden = !local;
+  $('#assistant-permission').textContent = mode === 'automatic'
+    ? '应用后允许记录这个助手的对话，并在后续会话中提供相关记忆。当前空间可在本机保留对话原文，抽取使用空间配置的本地或远程模型。助手启动本地记忆服务后可关闭桌面版。'
+    : (state?.derived_only ? '此空间仅保存派生记忆，可按需保存或查找。'
+      : '助手可按请求保存或查找记忆。切换到此方式会关闭这个助手的自动记录和回忆。');
+  $('#assistant-apply').textContent = mode === 'automatic' ? '开启自动记忆' : '启用按需记忆';
+  $('#assistant-name').disabled = $('#assistant-mode').disabled = assistantBusy;
+  $('#assistant-apply').disabled = $('#assistant-check').disabled = assistantBusy || !state;
+}
+
+async function refreshAssistant() {
+  renderAssistantControls();
+  const { agent, space } = assistantSelection();
+  const request = ++assistantRequest;
+  if (agent === 'chatgpt' || !state) return;
+  try {
+    const data = await api('/api/onboarding/status?' + new URLSearchParams({ agent, space }));
+    if (request !== assistantRequest) return;
+    const labelTime = (ts) => typeof ts === 'number'
+      ? new Date(ts * 1000).toLocaleString() : String(ts || '').replace('T', ' ');
+    const latest = (...values) => {
+      const stamp = (v) => typeof v === 'number' ? v * 1000 : Date.parse(v);
+      return values.filter(Boolean).sort((a, b) => stamp(b) - stamp(a))[0];
+    };
+    const row = (name, value) => [el('dt', '', name), el('dd', '', value)];
+    const event = latest(data.last_event, data.last_mcp_write_at, data.last_mcp_read_at);
+    const written = latest(data.last_hook_write_at, data.last_mcp_write_at);
+    const recall = data.last_recall_at;
+    const outcome = { returned: '已返回相关证据', no_evidence: '没有匹配证据',
+      timeout: '检索超时', unavailable: '服务暂不可用' };
+    $('#assistant-status').replaceChildren(
+      ...row('空间配置', data.configured
+        ? (data.automatic ? '自动记忆已配置' : (data.capture ? '监听已开启，自动回忆待配置' : '按需记忆已配置'))
+        : '尚未绑定当前空间'),
+      ...row('助手活动', event ? labelTime(event) : '尚未观察到助手事件或工具调用'),
+      ...row('最近写入', written ? labelTime(written)
+        : (data.buffered_rounds ? `等待入库 · ${data.buffered_rounds} 轮` : '尚未观察到写入')),
+      ...(data.last_lookup_at ? row('最近检索', labelTime(data.last_lookup_at) + ' · ' +
+        (outcome[data.last_lookup_result] || data.last_lookup_result)) : []),
+      ...row('最近自动回忆', recall ? `${labelTime(recall)} · 返回 ${data.returned_cards} 张证据` : '尚未返回相关证据'),
+      ...(data.last_error ? row('监听异常', data.last_error) : []));
+    const next = $('#assistant-next');
+    next.hidden = !data.configured && !data.disabled_hint;
+    next.textContent = data.disabled_hint || (data.automatic ? (data.review_hint || '') + ' ' : '') +
+      '改动生效前请完全退出并重新打开助手。可以先告诉它一条偏好，再开一个新会话询问。';
+  } catch (err) {
+    if (request === assistantRequest) {
+      $('#assistant-next').hidden = true;
+      $('#assistant-status').replaceChildren(el('dt', '', '状态读取失败'), el('dd', '', err.message));
+    }
+  }
+}
+
+function bindAssistant() {
+  $('#assistant-name').onchange = () => { clearAssistantStatus(); refreshAssistant(); };
+  $('#assistant-mode').onchange = () => { clearAssistantStatus(); refreshAssistant(); };
+  async function run(apply) {
+    if (assistantBusy || !state) return;
+    const selected = assistantSelection();
+    if (selected.agent === 'chatgpt') return;
+    assistantBusy = true;
+    $('#assistant-probe-result').hidden = true;
+    renderAssistantControls();
+    try {
+      if (apply) {
+        notice('#assistant-result', '正在配置助手…');
+        const out = await api('/api/onboarding/apply', selected);
+        await refresh();
+        const completed = out.steps.map(s => s.step + (s.path ? ' · ' + s.path : '') +
+          (s.backup ? '（备份 ' + s.backup + '）' : '')).join('\n');
+        notice('#assistant-result', (out.ok ? '已应用设置' : `${out.failed_step}失败 · ${out.message}`) +
+          (completed ? '\n' + completed : ''));
+        if (!out.ok) return;
+      }
+      const result = $('#assistant-probe-result');
+      result.hidden = false;
+      result.textContent = '正在验证本机记忆服务…';
+      const probe = await api('/api/onboarding/probe', selected);
+      result.textContent = probe.message;
+    } catch (err) {
+      $('#assistant-probe-result').hidden = true;
+      notice('#assistant-result', err.message);
+    } finally {
+      assistantBusy = false;
+      refreshAgents();
+      await refreshAssistant();
+    }
+  }
+  $('#assistant-form').onsubmit = (event) => { event.preventDefault(); run(true); };
+  $('#assistant-check').onclick = () => run(false);
+}
+
 async function refreshAgents() {
   try {
     const out = await api('/api/agents');
-    $('#agents-count').textContent = `已接入 ${out.configured} / ${out.agents.length}`;
+    $('#agents-count').textContent = `已写入配置 ${out.configured} / ${out.agents.length}`;
     const badge = $('#nav-agents-count');
     badge.hidden = !out.configured;
     badge.textContent = out.configured;
@@ -1115,7 +1298,7 @@ async function refreshAgents() {
       let stateText = '未检测到';
       if (a.configured) {
         stateCls = '';
-        stateText = '已接入';
+        stateText = '已写入配置';
       } else if (a.config_exists) {
         stateCls = 'is-draft';
         stateText = '未接入（配置文件存在）';
@@ -1141,7 +1324,7 @@ async function refreshAgents() {
 async function connectAgent(agent) {
   try {
     const out = await api('/api/agents/connect', { agent });
-    notice('#agents-notice', `${out.name} 接入成功：${out.config_path}（备份 ${out.backup || '新文件'}）。请完全退出并重新打开 ${out.name} 后生效。`);
+    notice('#agents-notice', `${out.name} 已写入配置 ${out.config_path}（备份 ${out.backup || '新文件'}）。请完全退出并重新打开 ${out.name} 后生效。`);
     logSelfcheck(`[OK] ${out.name} -> ${out.config_path}`);
   } catch (e) { notice('#agents-notice', `${agent} 接入失败：${e.message}`); }
   refreshAgents(); refresh();
@@ -1571,10 +1754,26 @@ async function reconnectMcp(agent) {
 // ---------------------------------------------------------------- 绑定
 function bind() {
   bindConfig();
+  bindAssistant();
 
   // D8 根治：document 级事件委托——所有交互经单一 listener 按 data-act 分发。
   const ACTIONS = {
     start: startSystem,
+    'add-record': openRecordForm,
+    async 'try-offline'(button) {
+      button.disabled = true;
+      button.setAttribute('aria-busy', 'true');
+      notice('#offline-trial-result', '正在试用离线检索…');
+      try {
+        const out = await api('/api/try-offline', {});
+        notice('#offline-trial-result', `离线试用完成。在临时空间搜索「${out.query}」，找回「${out.result}」`);
+      } catch (error) {
+        notice('#offline-trial-result', `试用失败：${error.message}`);
+      } finally {
+        button.disabled = false;
+        button.removeAttribute('aria-busy');
+      }
+    },
     async demo(btn) {
       btn.setAttribute('aria-busy', 'true');
       try {
@@ -1762,6 +1961,7 @@ function bind() {
     e.preventDefault();
     loadRecords($('#search-q').value.trim());
   };
+  $('#form-note').onsubmit = saveNote;
   $('#sel-kind').addEventListener('change', () =>
     loadRecords($('#search-q').value.trim(), true));
   document.addEventListener('keydown', (e) => {
@@ -1928,6 +2128,7 @@ async function boot() {
     pollInFlight = true;
     try {
       await refresh();
+      if (location.hash === '#/agents' && !assistantBusy) await refreshAssistant();
       if (location.hash === '#/listen') {
         const okFlag = await refreshListen();
         // 状态行：显示最近成功刷新时间；失败时明示"可能不是最新"

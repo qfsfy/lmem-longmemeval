@@ -1,17 +1,22 @@
-"""Build audited wheel, sdist and source ZIP from an allowlisted staging tree.
+"""Build audited source and Python releases, with optional Windows packages.
 
 Usage: python scripts/build_release.py [--output dist] [--no-isolation]
+Windows: add --windows --embedded-python <zip> --iscc <ISCC.exe>
 The working checkout is never copied wholesale, modified, or cleaned.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.metadata
 import json
+import os
 from pathlib import Path, PurePosixPath
 import shutil
+import stat
 import subprocess
 import sys
+import sysconfig
 import tarfile
 import tempfile
 import zipfile
@@ -26,13 +31,61 @@ ROOT_FILES = frozenset({
     ".gitignore", ".gitattributes", "run.py", "run.bat", "run.sh",
     "LMem桌面版.bat", "启动记忆系统.bat",
 })
+BENCH_SCRIPTS = frozenset({"benchmark_working_memory.py", "benchmark_product_oracle.py",
+                           "benchmark_archive_reader.py", "oracle_frozen_embeddings.py"})
 SCRIPTS = frozenset({
     "build_release.py", "check_wheel_install.py", "install.bat", "install.sh",
     "start_embed_server.bat", "start_embed8b_server.bat", "start_local_server.bat",
     "benchmark_semantic_updates.py", "benchmark_glm_updates.py",
     "audit_input_oracle.py", "audit_source_context.py", "smoke_input_oracle.py",
     "sanitize_transcript_fixture.py",
-})
+}) | BENCH_SCRIPTS
+WINDOWS_SOURCES = frozenset({"launcher.cs", "lmem-cli.cmd", "lmem-web.cmd", "setup.iss", "WINDOWS-QUICKSTART.txt"})
+BENCH_SOURCES = frozenset({"build_competition_evidence.py", "audit_typed_memory.py"})
+PUBLIC_EVIDENCE = frozenset(f"docs/evidence/memory-types-20261125/{name}" for name in (
+    "working-local12.json", "oracle500-summary.json", "oracle500-reproducibility.json",
+    "oracle60-summary.json", "oracle60-paired-audit.json",
+))
+WINDOWS_VENDOR_EXCLUDES = {
+    ".": {"PyWin32.chm"},
+    "numpy": {"tests"},
+    "numpy/_core": {"tests"},
+    "numpy/_pyinstaller": {"tests"},
+    "numpy/f2py": {"tests"},
+    "numpy/fft": {"tests"},
+    "numpy/lib": {"tests"},
+    "numpy/linalg": {"tests"},
+    "numpy/ma": {"tests"},
+    "numpy/matrixlib": {"tests"},
+    "numpy/polynomial": {"tests"},
+    "numpy/random": {"tests"},
+    "numpy/testing": {"tests"},
+    "numpy/typing": {"tests"},
+    "adodbapi": {"examples", "test"},
+    "certifi": {"tests"},
+    "colorama": {"tests"},
+    "fsspec": {"tests"},
+    "isapi": {"samples", "test"},
+    "jsonschema": {"tests"},
+    "jsonschema_specifications": {"tests"},
+    "pandas": {"tests"},
+    "pythonwin/pywin": {"Demos"},
+    "referencing": {"tests"},
+    "win32": {"Demos", "test"},
+    "win32com": {"demos", "test"},
+    "win32comext/adsi": {"demos"},
+    "win32comext/authorization": {"demos"},
+    "win32comext/axscript": {"demos", "test"},
+    "win32comext/bits": {"test"},
+    "win32comext/directsound": {"test"},
+    "win32comext/ifilter": {"demos"},
+    "win32comext/mapi": {"demos"},
+    "win32comext/propsys": {"test"},
+    "win32comext/shell": {"demos", "test"},
+    "win32comext/taskscheduler": {"test"},
+}
+BRAND_ASSETS = frozenset({"lmem.ico", "isla-avatar.png", "lmem-isla.ico",
+                          "isla-avatar-v2.png", "lmem-isla-v2.ico"})
 BLOCKED_DIRS = frozenset({
     ".git", ".venv", "__pycache__", ".pytest_cache", "runs", "data", "dist",
     "build", "deliverables", "integrations", "tmp", "tts-assets", "rules",
@@ -43,15 +96,18 @@ REQUIRED_FILES = frozenset({
     "pyproject.toml", "MANIFEST.in", "README.md", "LICENSE",
     "src/lmem/__init__.py", "src/lmem/settings.py",
     "src/lmem/schemas/config.schema.json", "configs/lmem.example.json",
-    "src/lmem/assets/lmem.ico", "src/lmem/assets/fonts/OFL-Saira.txt",
-    "src/lmem/assets/isla-avatar.png", "src/lmem/assets/lmem-isla.ico",
+    "src/lmem/presets/bge16.json", "src/lmem/memory/context_slices.py",
+    "src/lmem/assets/fonts/OFL-Saira.txt",
     "src/lmem/assets/fonts/Saira-w112-400.ttf", "src/lmem/webui/index.html",
     "scripts/build_release.py", "scripts/check_wheel_install.py",
-})
+}) | {f"src/lmem/assets/{name}" for name in BRAND_ASSETS} | {
+    f"scripts/windows/{name}" for name in WINDOWS_SOURCES} | {
+    f"scripts/bench/{name}" for name in BENCH_SOURCES} | PUBLIC_EVIDENCE | {
+    f"scripts/{name}" for name in BENCH_SCRIPTS} | {"docs/助手跨会话验收.md", "docs/记忆类型实验.md"}
 
 
 def allowed_source(path: PurePosixPath) -> bool:
-    """Only distributable product code, docs, examples and test fixtures."""
+    """Only distributable product code, docs, configuration and tests."""
     parts = path.parts
     if not parts or path.is_absolute() or ".." in parts:
         return False
@@ -62,14 +118,19 @@ def allowed_source(path: PurePosixPath) -> bool:
     if len(parts) == 1:
         return path.name in ROOT_FILES
     if parts[0] == "scripts":
-        return len(parts) == 2 and path.name in SCRIPTS
+        return (len(parts) == 2 and path.name in SCRIPTS or
+                len(parts) == 3 and parts[1] == "windows" and path.name in WINDOWS_SOURCES or
+                len(parts) == 3 and parts[1] == "bench" and path.name in BENCH_SOURCES)
     if parts[0] == "configs":
         return len(parts) == 2 and path.name in {"default.yaml", "lmem.example.json"}
     if parts[0] == "docs":
+        if parts[1:2] == ("evidence",):
+            return str(path) in PUBLIC_EVIDENCE
         return path.suffix == ".md" or path in (
-            PurePosixPath("docs/项目架构总览.svg"), PurePosixPath("docs/信息更新链路.svg"))
+            PurePosixPath("docs/项目架构总览.svg"), PurePosixPath("docs/信息更新链路.svg"),
+            PurePosixPath("docs/assets/lmem-first-note.png"))
     if parts[0] == "tests":
-        return path.suffix == ".py" or str(path) == "tests/fixtures/stop_transcript_zcode.jsonl"
+        return path.suffix == ".py"
     if parts[0] == "systems":
         return path.suffix == ".py"
     if parts[:2] == ("src", "lmem"):
@@ -77,12 +138,12 @@ def allowed_source(path: PurePosixPath) -> bool:
             return True
         if len(parts) > 3 and parts[2] == "schemas":
             return path.name == "config.schema.json"
+        if parts[2:] == ("presets", "bge16.json"):
+            return True
         if len(parts) > 3 and parts[2] == "webui":
             return path.suffix in {".html", ".css", ".js", ".mjs", ".svg"}
         if len(parts) > 3 and parts[2] == "assets":
-            return (str(path) in {"src/lmem/assets/lmem.ico",
-                                  "src/lmem/assets/isla-avatar.png",
-                                  "src/lmem/assets/lmem-isla.ico"} or
+            return (len(parts) == 4 and path.name in BRAND_ASSETS or
                     len(parts) == 5 and parts[3] == "fonts" and
                     (path.suffix == ".ttf" or path.name == "OFL-Saira.txt"))
     return False
@@ -91,11 +152,23 @@ def allowed_source(path: PurePosixPath) -> bool:
 def source_files(root: Path) -> list[Path]:
     """Return safe relative paths without traversing unrelated project trees."""
     root = root.resolve()
-    candidates = [root / name for name in ROOT_FILES]
-    for directory in ("src/lmem", "systems", "configs", "docs", "tests", "scripts"):
-        base = root / directory
-        if base.is_dir():
-            candidates.extend(base.rglob("*"))
+    if os.path.lexists(root / ".git"):
+        # Use this checkout's index even if the caller runs from a Git hook.
+        env = {key: value for key, value in os.environ.items()
+               if key not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"}}
+        try:
+            paths = subprocess.check_output(
+                ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+                cwd=root, env=env)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise ValueError(f"cannot list Git release candidates in {root}") from exc
+        candidates = [root / os.fsdecode(path) for path in paths.split(b"\0") if path]
+    else:
+        candidates = [root / name for name in ROOT_FILES]
+        for directory in ("src/lmem", "systems", "configs", "docs", "tests", "scripts"):
+            base = root / directory
+            if base.is_dir():
+                candidates.extend(base.rglob("*"))
     selected = []
     for candidate in candidates:
         relative = candidate.relative_to(root)
@@ -165,14 +238,115 @@ def audit_archive(path: Path) -> list[str]:
               not allowed_source(relative)):
             raise ValueError(f"unexpected source payload: {name}")
         normalized.append(str(relative))
-    required = {"lmem/schemas/config.schema.json", "lmem/assets/lmem.ico",
-                "lmem/assets/isla-avatar.png", "lmem/assets/lmem-isla.ico",
-                "lmem/assets/fonts/Saira-w112-400.ttf", "lmem/assets/fonts/OFL-Saira.txt",
-                "lmem/webui/index.html", "lmem/settings.py"} if wheel else REQUIRED_FILES
+    required = ({"lmem/schemas/config.schema.json", "lmem/assets/fonts/Saira-w112-400.ttf",
+                 "lmem/assets/fonts/OFL-Saira.txt", "lmem/webui/index.html", "lmem/settings.py"}
+                | {f"lmem/assets/{name}" for name in BRAND_ASSETS}) if wheel else REQUIRED_FILES
     missing = required - set(normalized)
     if missing:
         raise ValueError("artifact missing resources: " + ", ".join(sorted(missing)))
     return names
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def unpack_embedded_python(archive: Path, runtime: Path) -> Path:
+    runtime.mkdir()
+    version_tag = f"python{sys.version_info.major}{sys.version_info.minor}"
+    with zipfile.ZipFile(archive) as source:
+        names = set()
+        for entry in source.infolist():
+            name = entry.filename
+            path = PurePosixPath(name)
+            if (len(path.parts) != 1 or path.name != name or path.is_absolute()
+                    or name in {".", ".."} or any(c in name for c in "\\:")
+                    or stat.S_ISLNK(entry.external_attr >> 16) or name.casefold() in names):
+                raise ValueError(f"unexpected entry in embeddable Python archive: {name}")
+            names.add(name.casefold())
+            with source.open(entry) as inp, (runtime / name).open("xb") as out:
+                shutil.copyfileobj(inp, out)
+    executable = runtime / "python.exe"
+    stdlib, config = runtime / f"{version_tag}.zip", runtime / f"{version_tag}._pth"
+    if not all(path.is_file() for path in (executable, stdlib, config)):
+        raise ValueError(f"expected an embeddable x64 Python matching build Python {sys.version_info.major}.{sys.version_info.minor}")
+    # The isolated runtime uses its own site directory, including pywin32's DLL bootstrap.
+    config.write_text(f"{stdlib.name}\n.\nLib\\site-packages\nimport site\n", encoding="ascii")
+    actual = subprocess.check_output(
+        [str(executable), "-I", "-B", "-c", "import sysconfig; print(sysconfig.get_platform())"],
+        cwd=runtime, text=True).strip()
+    if actual != "win-amd64":
+        raise ValueError(f"expected x64 Windows runtime, got {actual}")
+    return executable
+
+
+def bundle_windows_runtime(staging: Path, runtime: Path, wheel: Path, embedded_python: Path, extras: str) -> None:
+    python = unpack_embedded_python(embedded_python, runtime)
+    vendored = staging.parent / f"vendor-{runtime.name}"
+    subprocess.run([sys.executable, "-m", "pip", "--isolated", "install", "--disable-pip-version-check",
+                    "--no-compile", "--target", str(vendored), f"{wheel}[{extras}]"],
+                   cwd=staging, check=True)
+
+    def ignore_vendor_entries(directory, names):
+        relative = Path(directory).relative_to(vendored).as_posix()
+        # pip's generated launchers and the wheel's original file URI are specific to the build machine.
+        exclude = {"bin", "Scripts"} if relative == "." else {"direct_url.json"}
+        return set(names) & (exclude | WINDOWS_VENDOR_EXCLUDES.get(relative, set()))
+
+    packages = runtime / "Lib" / "site-packages"
+    shutil.copytree(vendored, packages, ignore=ignore_vendor_entries)
+    required = ("lmem.desktop, webview, fastapi" if extras == "desktop,api" else "lmem.ui.app, gradio")
+    subprocess.run([str(python), "-I", "-B", "-c", f"import {required}, lmem.mcp_server, mcp, numpy, win32api"],
+                   cwd=runtime, check=True)
+    runtime_version = subprocess.check_output([str(python), "--version"], cwd=runtime, text=True).strip()
+    package_versions = {d.metadata["Name"]: d.version for d in importlib.metadata.distributions(path=[packages])}
+    manifest_dir = runtime.parent if runtime.name == "runtime" else runtime
+    (manifest_dir / "windows-runtime.json").write_text(json.dumps({
+        "python": runtime_version, "embedded_python_sha256": sha256_file(embedded_python),
+        "lmem_wheel_sha256": sha256_file(wheel), "distributions": package_versions,
+    }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def build_windows(staging: Path, built: Path, wheel: Path, prefix: str, version: str,
+                  embedded_python: Path, iscc: Path, chinese_messages: Path | None, web_ui: bool) -> None:
+    root = staging.parent
+    payload = root / f"{prefix}-windows-x64"
+    payload.mkdir()
+    bundle_windows_runtime(staging, payload / "runtime", wheel, embedded_python, "desktop,api")
+
+    templates = staging / "scripts" / "windows"
+    shutil.copy2(staging / "LICENSE", payload / "LICENSE.txt")
+    for name in ("lmem-cli.cmd", "WINDOWS-QUICKSTART.txt"):
+        shutil.copy2(templates / name, payload / name)
+    icon = staging / "src" / "lmem" / "assets" / "lmem-isla-v2.ico"
+    compiler = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    subprocess.run([str(compiler), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
+                    f"/out:{payload / 'LMem.exe'}", f"/win32icon:{icon}", "/reference:System.Windows.Forms.dll",
+                    str(templates / "launcher.cs")], cwd=staging, check=True)
+    compile_setup = [str(iscc), f"/DAppVersion={version}", f"/DPayloadDir={payload}", f"/DAppIcon={icon}",
+                     f"/O{built}"]
+    chinese_messages = chinese_messages or iscc.parent / "Languages" / "ChineseSimplified.isl"
+    if chinese_messages.is_file():
+        compile_setup.append(f"/DChineseMessages={chinese_messages}")
+    setup = f"{prefix}-windows-x64-setup"
+    setup_script = str(templates / "setup.iss")
+    subprocess.run([*compile_setup, f"/DOutputName={setup}", setup_script], cwd=staging, check=True)
+    if web_ui:
+        web_runtime = root / "web-runtime"
+        bundle_windows_runtime(staging, web_runtime, wheel, embedded_python, "ui,mcp")
+        subprocess.run([*compile_setup, f"/DOutputName={setup}-with-web", f"/DWebRuntimeDir={web_runtime}",
+                        f"/DWebLauncher={templates / 'lmem-web.cmd'}", setup_script], cwd=staging, check=True)
+    required_exes = [f"{setup}.exe"] + ([f"{setup}-with-web.exe"] if web_ui else [])
+    if any(not (built / name).is_file() for name in required_exes):
+        raise ValueError("compiler did not create the requested setup executable")
+    with zipfile.ZipFile(built / f"{prefix}-windows-x64-portable.zip", "w", zipfile.ZIP_DEFLATED) as portable:
+        for path in sorted(payload.rglob("*")):
+            if path.is_file():
+                portable.write(path, path.relative_to(root))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -181,6 +355,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, default=Path("dist"))
     parser.add_argument("--no-isolation", action="store_true",
                         help="Use already installed build dependencies")
+    parser.add_argument("--windows", action="store_true", help="Build Windows x64 setup and portable packages")
+    parser.add_argument("--windows-web-ui", action="store_true",
+                        help="Also build a setup executable with the optional offline Gradio component")
+    parser.add_argument("--embedded-python", type=Path, help="Official Windows x64 embeddable Python ZIP")
+    parser.add_argument("--iscc", type=Path, help="Inno Setup compiler executable")
+    parser.add_argument("--chinese-messages", type=Path,
+                        help="Inno Setup Simplified Chinese message file if the compiler does not bundle it")
     args = parser.parse_args(argv)
     root, output = args.source.resolve(), args.output.resolve()
     metadata = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
@@ -188,6 +369,15 @@ def main(argv: list[str] | None = None) -> int:
     prefix = f"{name}-{version}"
     if any(output.glob(f"{prefix}*")):
         parser.error(f"release {prefix} already exists in {output}; choose a new --output directory")
+    if args.windows:
+        if sysconfig.get_platform() != "win-amd64":
+            parser.error("Windows packages require an x64 Windows build Python")
+        if not args.embedded_python or not args.embedded_python.is_file() or not args.iscc or not args.iscc.is_file():
+            parser.error("--windows requires --embedded-python and --iscc files")
+        if args.chinese_messages and not args.chinese_messages.is_file():
+            parser.error("--chinese-messages must be a file")
+    elif args.embedded_python or args.iscc or args.chinese_messages or args.windows_web_ui:
+        parser.error("Windows package options require --windows")
     with tempfile.TemporaryDirectory(prefix="lmem-release-") as temporary:
         staging, built = Path(temporary) / "source", Path(temporary) / "artifacts"
         files = stage_sources(root, staging)
@@ -201,14 +391,19 @@ def main(argv: list[str] | None = None) -> int:
         artifacts = sorted(built.iterdir())
         for artifact in artifacts:
             audit_archive(artifact)
-        checksums = "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in artifacts)
+        if args.windows:
+            wheel, = (p for p in artifacts if p.suffix == ".whl")
+            build_windows(staging, built, wheel, prefix, version, args.embedded_python.resolve(), args.iscc.resolve(),
+                          args.chinese_messages.resolve() if args.chinese_messages else None, args.windows_web_ui)
+            artifacts = sorted(built.iterdir())
+        checksums = "".join(f"{sha256_file(p)}  {p.name}\n" for p in artifacts)
         manifest = built / f"{prefix}-SHA256SUMS.txt"
         manifest.write_text(checksums, encoding="utf-8", newline="\n")
         artifacts.append(manifest)
         output.mkdir(parents=True, exist_ok=True)
         for artifact in artifacts:
-            with (output / artifact.name).open("xb") as handle:
-                handle.write(artifact.read_bytes())
+            with artifact.open("rb") as source, (output / artifact.name).open("xb") as handle:
+                shutil.copyfileobj(source, handle)
         print(json.dumps({"version": version, "source_files": len(files),
                           "artifacts": [str(output / p.name) for p in artifacts]}, ensure_ascii=False))
     return 0

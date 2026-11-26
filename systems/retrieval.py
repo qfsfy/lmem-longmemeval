@@ -19,7 +19,7 @@ from typing import Optional
 from lmem.memory.schema import MemoryCard
 from lmem.memory.store import MemoryStore
 from lmem.memory.strength import effective_now
-from lmem.memory.timebase import normalize_day_strict, normalize_day
+from lmem.memory.timebase import normalize_day, parse_day, query_dates, today_iso
 
 from systems.query import analyze_query_rules
 
@@ -39,15 +39,7 @@ class Evidence:
     visibility: str = "CURRENT"
     as_of: Optional[str] = None
     lexical_hits: int = 0
-
-
-def _normalize_as_of(as_of: Optional[str]) -> Optional[str]:
-    if as_of is None or str(as_of).strip() == "":
-        return None
-    day = normalize_day_strict(as_of)
-    if day is None:
-        raise ValueError(f"非法 as_of/question_date: {as_of!r}（需 YYYY-MM-DD）")
-    return day
+    visible_ids: set[str] | None = None
 
 
 def hybrid_retrieve(store: MemoryStore, index, question: str,
@@ -55,7 +47,8 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
                     profile_max: int = PROFILE_MAX,
                     stratify_sessions: bool = False,
                     session_quota: int = 3,
-                    as_of_filter: bool = True) -> Evidence:
+                    as_of_filter: bool = True, *, valid_at=None, known_at=None,
+                    include_visible_ids: bool = False, include_profile_padding: bool = True) -> Evidence:
     """混合检索入口。
 
     流程：查询分析 → as-of 过滤决策 → 召回预算 → BM25（必有）∥ 稠密（index 非空时）
@@ -66,13 +59,15 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
     保证跨会话枚举完整性），再用全局 RRF 序补满预算 —— 防止单个高相似会话独占窗口。
     """
     info = analyze_query_rules(question)
-    as_of = _normalize_as_of(as_of)
+    as_of, valid_at, known_at = query_dates(as_of, valid_at, known_at)
     # 可见性决策（design §6.1）：三类放开——include_past（追问历史状态）/
     # knowledge_update（更新链）/ include_future（未来计划卡 valid_from>as_of，
     # F2：不放开则"什么时候要去X"必然拒答）→ HISTORY；否则 as_of → AS_OF。
     open_history = (info.get("include_past") or info.get("include_future")
                     or info["qtype"] == "knowledge_update")
-    if open_history or (as_of is not None and not as_of_filter):
+    if valid_at or known_at:
+        visibility, view_as_of = "AS_OF", valid_at or known_at
+    elif open_history or (as_of is not None and not as_of_filter):
         visibility, view_as_of = "HISTORY", None
     elif as_of is not None:
         visibility, view_as_of = "AS_OF", as_of
@@ -80,13 +75,23 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
         visibility, view_as_of = "CURRENT", None
 
     k = AGG_BUDGET if info["qtype"] == "multi_session" else bm25_top_k
-    pool = store.candidate_cards(visibility, as_of=view_as_of)
-    if as_of is not None and as_of_filter:
+    if valid_at or known_at:
+        pool = store.temporal_cards(view_as_of, known_at)
+    elif visibility == "AS_OF":
+        pool = store.temporal_cards(as_of, as_of, legacy_as_of=True)
+    else:
+        pool = store.candidate_cards(visibility, as_of=view_as_of)
+    if as_of is not None and as_of_filter and visibility != "AS_OF":
         # Observation time limits what was known; future occurrence dates remain
         # visible for plans that had already been observed. HISTORY still excludes
         # currently forgotten cards, independently of historical observation time.
         pool = [c for c in pool if not normalize_day(c.observed_at)
                 or normalize_day(c.observed_at) <= as_of]
+    if (visibility == "HISTORY" and info["qtype"] == "knowledge_update"
+            and not info["include_future"] and not info["include_past"] and (not as_of or as_of_filter)):
+        cutoff = parse_day(as_of or today_iso())
+        pool = [c for c in pool if c.assertion_type != "fact"
+                or (parse_day(c.valid_from) or cutoff) <= cutoff]
     allowed = {c.id for c in pool}
     by_id = {c.id: c for c in pool}
 
@@ -94,8 +99,7 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
     # RRF（衰排序号进入 RRF 权重 = 双重衰减），bm25_top 也取原始第一名分数
     # （拒答门控/重试阈值信号在 decay 开启时与 A1 臂保持一致，不漂移）。
     # 衰减只在融合集合固定后重排一次（见下方）。
-    bm25_hits = store.search(question, k=k, visibility=visibility,
-                             as_of=view_as_of, apply_decay=False, allowed_ids=allowed)
+    bm25_hits = store.rank_lexical(question, k, by_id)
     bm25_top = bm25_hits[0][1] if bm25_hits else 0.0
 
     # 稠密通道（可选）：index=None → 纯词法降级；与 BM25 同一 visibility 池
@@ -119,7 +123,7 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
     # decay：RRF 集合固定后集合内重排（design §4.3 第 2 条）
     if store.decay_cfg.enabled:
         from lmem.memory.strength import rerank_in_place
-        now = effective_now(as_of)
+        now = effective_now(as_of or view_as_of)
         ranked = rerank_in_place(sorted(scores.items(), key=lambda x: -x[1]),
                                  by_id, now, store.decay_cfg)
     else:
@@ -150,14 +154,15 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
     # 无条件注入会让无关问题（"法国的首都"）也带 5 张画像卡，短路拒答门控
     # 且白耗生成 token；身份题（single_session_user/preference）仍免检索直取。
     existing = {c.id for c in cards}
-    if cards or info["qtype"] in ("single_session_user",
-                                  "single_session_preference"):
+    if include_profile_padding and (cards or info["qtype"] in (
+            "single_session_user", "single_session_preference")):
         profiles = [c for c in pool if c.kind == "profile"]
         profiles.sort(key=lambda c: c.observed_at, reverse=True)
         cards += [c for c in profiles[:profile_max] if c.id not in existing]
 
     return Evidence(cards=cards, bm25_top=bm25_top, cos_top=cos_top, info=info,
-                    visibility=visibility, as_of=as_of, lexical_hits=len(bm25_hits))
+                    visibility=visibility, as_of=as_of or view_as_of, lexical_hits=len(bm25_hits),
+                    visible_ids=allowed if include_visible_ids else None)
 
 
 def evidence_coverage(evidence: Evidence) -> float:

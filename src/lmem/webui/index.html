@@ -6,7 +6,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>LMem · 长交互式AI记忆系统</title>
-    <link rel="icon" type="image/x-icon" href="/assets/lmem-isla.ico" />
+    <link rel="icon" type="image/x-icon" href="/assets/lmem-isla-v2.ico" />
     <script>
       // 主题预初始化：在样式表绘制前读取本地保存值，避免先白后黑闪烁；
       // 无保存值时不设 data-theme，跟随系统。
@@ -23,7 +23,7 @@
     <div class="ef-tri ef-in-sweep" aria-hidden="true"><i></i><i></i><i></i></div>
 
     <header class="ef-cmdbar">
-      <a class="brand" href="#/overview"><img class="brand-avatar" src="/assets/isla-avatar.png" width="36" height="36" alt="" />LMEM</a>
+      <a class="brand" href="#/overview"><img class="brand-avatar" src="/assets/isla-avatar-v2.png" width="36" height="36" alt="" />LMEM</a>
       <nav aria-label="分区">
         <a href="#/overview" aria-current="page">总览<small>Overview</small></a>
         <a href="#/records">记忆库<small>Records</small></a>
@@ -42,7 +42,7 @@
 
     <main>
       <!-- ============================================================ 总览 -->
-      <section id="page-overview" class="page">
+      <section id="page-overview" class="page" data-running="false">
         <h1 class="sr-only">记忆总览</h1>
         <div class="board">
           <div class="orbit">
@@ -80,10 +80,13 @@
             </section>
 
             <section class="ef-panel lead-left tab-right r2 ef-in-power" style="--i: 1" id="panel-start">
-              <h2>启动</h2>
+              <h2>开始使用</h2>
               <p class="ef-actions">
-                <button class="ef-btn go" id="btn-start" data-act="start" type="button">启动系统</button>
+                <button class="ef-btn go" id="btn-first-record" data-act="add-record" type="button">记录一条记忆</button>
+                <button class="ef-btn small" data-act="try-offline" type="button">离线试用</button>
+                <button class="ef-btn small" id="btn-start" data-act="start" type="button">启动系统</button>
               </p>
+              <p class="ef-notice" id="offline-trial-result" data-flag="试用" role="status" hidden></p>
               <p class="ef-field" id="fig-start-hint">连接 — │ 档位 —</p>
               <p class="ef-notice" id="overview-notice" data-flag="注意" hidden></p>
             </section>
@@ -105,7 +108,8 @@
           <h2><span class="ef-pair"><span class="ef-eyebrow">Manage</span><span>搜索与管理</span></span>
             <span class="ef-field" id="records-count">显示 0 │ 共 0 张</span></h2>
           <p class="records-start-help" id="records-start-help">
-            <span>启动当前空间后即可查看与管理记忆。</span>
+            <span>保存笔记会启动当前空间，也可直接启动查看已有记忆。</span>
+            <button class="ef-btn small" data-act="add-record" type="button">记录一条记忆</button>
             <button class="ef-btn small" data-act="start" type="button">启动系统</button>
           </p>
           <form class="askrow" id="form-search">
@@ -124,10 +128,24 @@
           <ul class="ef-rows" id="records"></ul>
           <p class="ef-empty" id="records-empty">这里会列出你的每一条记忆：导入会话后自动生成编号、日期与内容。</p>
           <div class="record-detail" id="record-detail" hidden></div>
-          <p class="ef-notice" id="records-notice" data-flag="注意" hidden></p>
+          <p class="ef-notice" id="records-notice" data-flag="记忆库" role="status" hidden></p>
         </section>
 
-        <details class="ef-panel task-disclosure">
+        <details class="ef-panel task-disclosure" id="panel-note">
+          <summary><span class="ef-pair">记录笔记</span>
+            <span class="disclosure-hint">原样保存，按关键词搜索</span></summary>
+          <div class="disclosure-content">
+            <form class="ef-form" id="form-note">
+              <label class="field wide"><span>笔记内容</span>
+                <textarea id="note-text" rows="3" placeholder="例如：周六上午去图书馆取预约的书。" required></textarea>
+              </label>
+              <p class="ef-actions"><button class="ef-btn go" type="submit" id="btn-save-note">保存笔记</button></p>
+              <p class="ef-notice" id="note-notice" role="status" hidden></p>
+            </form>
+          </div>
+        </details>
+
+        <details class="ef-panel task-disclosure" id="panel-import">
           <summary><span class="ef-pair"><span class="ef-eyebrow">Import</span><span>导入</span></span>
             <span class="disclosure-hint">粘贴对话或笔记，添加到当前空间</span></summary>
           <div class="disclosure-content">
@@ -394,22 +412,51 @@
         <header class="page-heading">
           <div>
             <span class="ef-eyebrow">// AGENT INTEGRATIONS</span>
-            <h1>接入</h1>
-            <p>把当前记忆空间接入常用 Agent，或指定任意标准 MCP 配置文件。</p>
+            <h1>助手接入</h1>
+            <p>选择平时对话的助手，让它在新会话中使用当前空间的记忆。</p>
           </div>
-          <span class="page-heading-meta" id="agents-count">已接入 0 / 7</span>
+          <span class="page-heading-meta" id="agents-count"></span>
         </header>
         <section class="ef-panel">
-          <h2><span class="ef-pair"><span class="ef-eyebrow">Agents</span><span>Agent 列表</span></span></h2>
-          <p class="intro">接入后可以直接对 Agent 说：「帮我记住我下周三看牙医」「我之前说过养什么宠物吗？」。
-            写入前自动备份原配置，只增删 lmem-memory 一项；完成后<b>完全退出并重开</b>该 Agent 生效。
-            「未接入（配置文件存在）」= 找到该 Agent 的配置文件但没有我们的条目（可能是曾安装过留下的），
-            点「移除」可清理我们写入的内容。</p>
+          <h2 id="assistant-space">当前记忆空间</h2>
+          <form id="assistant-form" class="ef-form">
+            <div class="form-grid two-columns">
+              <label class="field"><span>助手</span>
+                <select id="assistant-name">
+                  <option value="claude-code">Claude Code</option>
+                  <option value="codex">Codex</option>
+                  <option value="chatgpt">ChatGPT 网页与应用</option>
+                </select>
+              </label>
+              <label class="field" id="assistant-mode-field"><span>记忆方式</span>
+                <select id="assistant-mode" aria-describedby="assistant-permission">
+                  <option value="automatic">自动记忆</option>
+                  <option value="on-demand">按需记忆</option>
+                </select>
+              </label>
+            </div>
+            <p class="intro" id="assistant-permission"></p>
+            <div class="ef-actions" id="assistant-actions">
+              <button class="ef-btn go" id="assistant-apply" type="submit">应用设置</button>
+              <button class="ef-btn" id="assistant-check" type="button">验证本机服务</button>
+            </div>
+          </form>
+          <div id="assistant-chatgpt" hidden>
+            <p class="intro">ChatGPT 自定义应用使用远程 MCP，需要账号具备相应权限并在 ChatGPT 中授权。此桌面版提供本地服务。普通聊天的自动记录与新会话回忆可选择上方的 Claude Code 或 Codex。</p>
+            <a href="https://platform.openai.com/docs/guides/developer-mode" target="_blank" rel="noopener noreferrer">查看 ChatGPT 开发者模式说明</a>
+          </div>
+          <p class="ef-notice" id="assistant-result" role="status" aria-live="polite" hidden></p>
+          <p class="intro" id="assistant-probe-result" role="status" hidden></p>
+          <dl class="assistant-status" id="assistant-status" aria-label="当前空间的接入状态"></dl>
+          <p class="intro" id="assistant-next" hidden></p>
+        </section>
+        <details class="ef-panel task-disclosure">
+          <summary><span class="ef-pair">高级接入</span><span class="disclosure-hint">其他助手、自定义配置与诊断</span></summary>
+          <div class="disclosure-content">
+          <h2>其他助手与 MCP 配置</h2>
+          <p class="intro">写入前会备份已有文件。写入后请完全退出并重新打开助手。</p>
           <ul class="ef-rows" id="agents"></ul>
           <p class="ef-notice" id="agents-notice" data-flag="注意" hidden></p>
-        </section>
-
-        <section class="ef-panel">
           <h2><span class="ef-pair"><span class="ef-eyebrow">Custom</span><span>自定义路径</span></span></h2>
           <form class="askrow" id="form-custom">
             <input id="custom-path" aria-label="MCP 配置文件完整路径" placeholder="任意标准 mcp.json 的完整路径（顶层 mcpServers）" autocomplete="off" />
@@ -420,7 +467,8 @@
             <button class="ef-btn small" id="btn-selfcheck" data-act="selfcheck" type="button">运行自检</button>
           </p>
           <pre class="log" id="selfcheck-log" hidden></pre>
-        </section>
+          </div>
+        </details>
       </section>
 
       <!-- ============================================================ 监听 -->

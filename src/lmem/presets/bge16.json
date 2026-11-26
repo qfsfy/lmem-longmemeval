@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "embedding": { "tier": "small" },
+  "memory": {
+    "source_excerpts": true,
+    "derived_only": false,
+    "excerpt_ranking": "dialogue_fused",
+    "excerpt_limit": 16,
+    "evidence_tokens": 3200,
+    "touch_on_answer": false
+  }
+}

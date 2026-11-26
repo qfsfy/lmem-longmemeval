@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 
+from .timebase import normalize_day
+
 
 _CORRECTION = re.compile(
     r"\b(?:i misspoke|(?:i )?(?:said|typed|wrote) (?:it )?wrong|"
@@ -25,6 +27,15 @@ _RESIDENCE = re.compile(
     r"\s+(?P<en>[a-z][^.,!?;\n，。！？；]{0,79})"
     r"|(?:我(?:现在|目前|已经|刚|已|也许|可能|大概|好像)?|(?:现在|目前)我?)(?:住在?|搬到|现居)"
     r"\s*(?P<zh>[^.,!?;\n，。！？；]{1,48})", re.I)
+# A comma can introduce a geographic qualifier or a new clause/correction.
+# Keep bounded place-like phrases before a boundary, without consuming a new claim.
+_PLACE_QUALIFIER = re.compile(
+    r",[ \t]*(?!(?:and|but|or|not|i|we|my|it|which|where|since|because|now|sorry|actually)\b)"
+    r"([a-z][\w'’-]*(?:[ \t]+(?!and\b|but\b)[a-z][\w'’-]*){0,3})"
+    r"(?=[ \t]*(?:$|[.,;!?\n])|[ \t]+(?:and|but)\b|[ \t]+(?:on|in)\s+\d{4}\b)", re.I)
+_DAY = r"(\d{4}[-/]\d{1,2}[-/]\d{1,2})(?![\w/-])"
+_DATE_AFTER_PLACE = re.compile(r"\s+(?:on|in)\s+" + _DAY, re.I)
+_DATE_BEFORE_CLAIM = re.compile(r"(?:^|(?<=[.!?;\n]))[ \t]*(?:on|in)\s+" + _DAY + r"[ \t]*,?[ \t]*$", re.I)
 _REFERENT = re.compile(r"(?:[,，]\s*not\s+|而不是|不是)\s*([^.,!?;\n，。！？；]+)", re.I)
 _MEANT = re.compile(r"\bi meant\s+([^.,!?;\n，。！？；]+)", re.I)
 _EXAMPLE = re.compile(r"\b(?:for example|suppose|hypothetically|i quoted)\b|举例|例如|比如|假设", re.I)
@@ -37,6 +48,7 @@ class Residence:
     quote: str
     start: int
     ambiguous: bool = False
+    effective_on: str = ""
 
 
 def _location(text: str) -> str:
@@ -54,8 +66,23 @@ def residence_in(text: str) -> tuple[Residence | None, str]:
     for match in _RESIDENCE.finditer(text):
         captured = match.group("en") or match.group("zh")
         value = _location(captured)
+        start, end = match.span()
+        effective = ""
+        if match.group("en"):
+            place_end = match.start("en") + len(value)
+            if value == captured.strip():
+                suffix = _PLACE_QUALIFIER.match(text, end)
+                if suffix:
+                    value += ", " + suffix.group(1)
+                    place_end = end = suffix.end()
+            after = _DATE_AFTER_PLACE.match(text, place_end)
+            before = _DATE_BEFORE_CLAIM.search(text[:start])
+            if after and (effective := normalize_day(after.group(1))):
+                end = after.end()
+            elif before and (effective := normalize_day(before.group(1))):
+                start = before.start()
         if value:
-            claims.append(Residence(value, match.group().strip(), match.start()))
+            claims.append(Residence(value, text[start:end].strip(), start, effective_on=effective))
     if not correction:
         if not claims:
             return None, ""

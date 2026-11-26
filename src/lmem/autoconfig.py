@@ -117,7 +117,7 @@ def server_block(llm: str | None = None, embed: str | None = None,
 
 
 _RUNTIME_ENV_KEYS = (
-    "LMEM_CONFIG", "LMEM_SPACE",
+    "LMEM_CONFIG", "LMEM_SPACE", "LMEM_ASSISTANT_AUTOMATIC",
     "LMEM_LLM", "LMEM_LLM_URL", "LMEM_LLM_MODEL", "LMEM_API_KEY",
     "LMEM_EMBED", "LMEM_EMBED_URL", "LMEM_EMBED_MODEL", "LMEM_EMBED_API_KEY",
     "LMEM_FALLBACK_URL", "LMEM_FALLBACK_MODEL", "LMEM_FALLBACK_API_KEY",
@@ -166,7 +166,8 @@ def agent_config_candidates(agent: str) -> list[Path]:
                    "claude_desktop_config.json")
         out.append(home / ".config" / "Claude" / "claude_desktop_config.json")
     elif agent == "claude-code":
-        out = [home / ".claude.json"]
+        profile = os.environ.get("CLAUDE_CONFIG_DIR")
+        out = [(Path(profile) if profile else home) / ".claude.json"]
     elif agent == "cursor":
         out = [home / ".cursor" / "mcp.json"]
     elif agent == "trae":
@@ -316,8 +317,8 @@ def _validate_toml(text: str) -> None:
     """标准库 tomllib（3.11+）校验；解析失败即抛错，不写盘。"""
     try:
         import tomllib
-    except ImportError:  # pragma: no cover - 项目要求 >=3.10
-        return
+    except ImportError:  # Python 3.10
+        import tomli as tomllib
     try:
         tomllib.loads(text)
     except Exception as e:  # noqa: BLE001 - TOMLDecodeError
@@ -335,9 +336,9 @@ def _toml_configured(path: Path) -> bool:
 def _apply_block(kind: str, data: dict, env_block: dict) -> None:
     """把服务器块按 agent 的结构合并进已解析的 JSON 数据。"""
     if kind == KIND_MCP:
-        servers = data.get("mcpServers")
+        servers = data.setdefault("mcpServers", {})
         if not isinstance(servers, dict):
-            servers = {}
+            raise ValueError("mcpServers 字段应为对象，请检查配置后再接入")
         servers[SERVER_KEY] = _std_block(env_block)
         data["mcpServers"] = servers
     elif kind == KIND_OPENCODE:
@@ -473,8 +474,8 @@ def connect(agent: str, llm: str | None = None, embed: str | None = None,
         out = "\n".join(lines).rstrip("\n") + "\n"
         _validate_toml(out)
         backup = _backup(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(out, encoding="utf-8")
+        from lmem.listener.fileops import atomic_write_text
+        atomic_write_text(path, out)
     else:
         if path.suffix.lower() == ".jsonc":
             # jsonc 含注释无法安全合并 → 改写同目录 .json（OpenCode 两者都读）
@@ -507,7 +508,8 @@ def disconnect(agent: str) -> dict:
         del lines[span[0]:span[1]]
         while lines and not lines[-1].strip() and span[0] < len(lines):
             lines.pop()
-        path.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
+        from lmem.listener.fileops import atomic_write_text
+        atomic_write_text(path, "\n".join(lines).rstrip("\n") + "\n")
         return {"agent": agent, "removed": True, "backup": backup,
                 "note": "已移除。重启该 AGENT 后生效。"}
     data = _read_json(path)
@@ -544,13 +546,18 @@ def _mcp_entry(agent: str) -> tuple[dict | None, Path]:
         return None, path
     try:
         if kind == KIND_CODEX:
-            import tomllib
+            try:
+                import tomllib
+            except ImportError:  # Python 3.10
+                import tomli as tomllib
             data = tomllib.loads(_read_text_or_empty(path))
-            entry = (data.get("mcp_servers") or {}).get(SERVER_KEY)
+            servers = data.get("mcp_servers")
+            entry = servers.get(SERVER_KEY) if isinstance(servers, dict) else None
             return (entry if isinstance(entry, dict) else None), path
         data = _read_json(path)
         if kind == KIND_MCP:
-            entry = (data.get("mcpServers") or {}).get(SERVER_KEY)
+            servers = data.get("mcpServers")
+            entry = servers.get(SERVER_KEY) if isinstance(servers, dict) else None
         elif kind == KIND_OPENCODE:
             entry = (data.get("mcp") or {}).get(SERVER_KEY)
         else:   # KIND_ZCODE

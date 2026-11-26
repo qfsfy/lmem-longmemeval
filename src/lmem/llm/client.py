@@ -483,8 +483,10 @@ def _mock_extract_rules(extra: dict) -> list[dict]:
 
     P2 契约（design §3.3）：只扫描 role=="user"——Mock 不把助手建议伪装成
     用户事实；助手侧只经 _assistant_notes 成为笔记卡。每条 fact 附 quote
-    （用户原文匹配片段 m.group(0)，非生成的陈述句）。
+    （用户原文匹配片段，非生成的陈述句）。
     """
+    from ..memory.updates import residence_in
+
     turns = extra.get("turns", [])
     date = extra.get("date", "")
     facts: list[dict] = []
@@ -493,7 +495,8 @@ def _mock_extract_rules(extra: dict) -> list[dict]:
         (r"(?:我(?:现在|以前|一直|最近)?(?:特别|更|最)?(?:喜欢|爱)|我喜欢上了)\s*"
          r"(?:穿|吃|用|听|玩|看)?\s*"
          r"([\u4e00-\u9fa5A-Za-z0-9 ]{1,20}?)(?:[，。,.!！]|$)", "likes", "喜好"),
-        (r"(?:我住在|我搬到了?|搬到|移居(?:到|在)?|定居(?:在|于)?|搬去|I (?:live in|moved to))\s*"
+        # Fallback for implicit Chinese move phrases such as “移居上海”.
+        (r"(?:我住在|我搬到了?|搬到|移居(?:到|在)?|定居(?:在|于)?|搬去)\s*"
          r"([\u4e00-\u9fa5A-Za-z]{1,20}?)(?:[，。,.!！]|$)", "lives_in", "居住地"),
         (r"(?:我是一名|我是|我担任|我在做|我做|现在做|如今做|I (?:am|work as))\s*(?:一名)?"
          r"([\u4e00-\u9fa5A-Za-z]{1,12}?)(?:[，。,.!！]|$)", "job", "职业"),
@@ -511,15 +514,23 @@ def _mock_extract_rules(extra: dict) -> list[dict]:
     for t in turns:
         if t.get("role") != "user":
             continue
+        content = t.get("content", "")
+        residence, _ = residence_in(content)
         for pat, pred, label in pats:
-            for m in re.finditer(pat, t.get("content", "")):
-                value = next((g for g in m.groups() if g), "").strip()
-                value = _clean(value, pred)
+            fact_date = date
+            if pred == "lives_in" and residence:
+                matches = [(residence.value, residence.quote)]
+                fact_date = residence.effective_on or date
+            else:
+                matches = [(next((g for g in m.groups() if g), ""), m.group(0))
+                           for m in re.finditer(pat, content)]
+            for value, quote in matches:
+                value = _clean(value.strip(), pred)
                 if value:
                     facts.append({
                         "subject": "user", "predicate": pred, "value": value,
                         "content": f"用户{label}：{value}", "confidence": 0.9,
-                        "quote": m.group(0), "date": date,
+                        "quote": quote, "date": fact_date,
                     })
     facts = [f for f in facts if f["confidence"] >= 0.5]
     return facts
@@ -599,14 +610,39 @@ def _mock_generate(schema, extra: dict) -> BaseModel:
             "answer": "（Mock 演示）记忆中没有足够的证据回答这个问题，我选择拒答。",
             "citations": [], "confidence": 0.9, "abstained": True,
         })
-    cites = [e["cite"] for e in evidence[:2]]
-    lines = [f"[cite:{e['cite']}] {e['content']}（{e.get('valid_from', '')}）"
-             for e in evidence[:2]]
+    question = extra.get("question", "").lower()
+    field = ""
+    if re.search(r"住在|住哪|住址|where.*liv", question):
+        field = "lives_in"
+    elif re.search(r"喜欢|偏好|favorite|prefer", question):
+        field = "likes"
+    selected = [e for e in evidence if field and e.get("predicate") == field] or evidence
+    if field:
+        past = bool(re.search(r"以前|曾经|previously|used to|\bbefore\b", question))
+        historical = [e for e in selected if e.get("valid_to")]
+        if past:
+            historical = historical or [e for e in selected if re.search(
+                r"以前|曾经|previously|used to", e.get("content", ""), re.I)]
+            if not historical and field == "likes":
+                # Preferences can coexist. A dated earlier statement supports what
+                # the user liked then even when that preference is still active.
+                dated = [e for e in selected if e.get("predicate") == field and e.get("valid_from")]
+                days = sorted({e["valid_from"] for e in dated})
+                if len(days) > 1:
+                    historical = [e for e in dated if e["valid_from"] == days[-2]]
+            if not historical:
+                return schema.model_validate({"answer": "（Mock 演示）缺少此前状态的证据。",
+                                              "citations": [], "confidence": 0.9, "abstained": True})
+        selected = historical if past else [e for e in selected if not e.get("valid_to")] or selected
+    chosen = selected[0]
+    cites = [chosen["cite"]]
     answer = (
-        "（Mock 演示）根据记忆库中的证据：\n" + "\n".join(lines)
+        "（Mock 演示）" + chosen["content"]
     )
     return schema.model_validate({
-        "answer": answer, "citations": cites, "confidence": 0.8, "abstained": False,
+        "answer": answer, "citations": cites,
+        "claims": [{"claim": answer, "citations": cites}],
+        "confidence": 0.8, "abstained": False,
     })
 
 

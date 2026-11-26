@@ -1,11 +1,13 @@
 """Backward compatible Python API backed by the shared memory kernel."""
 from __future__ import annotations
+
 import time
 from dataclasses import dataclass, field
 from typing import Optional
 from ..config import HarnessConfig, load_config
 from ..llm.client import make_backend
 from ..memory.schema import Session
+from ..verification import VerificationStrategy
 
 
 @dataclass
@@ -22,6 +24,8 @@ class HarnessAnswer:
     coverage: float = 0.0
     evidence: list[dict] = field(default_factory=list)
     timings_ms: dict = field(default_factory=dict)
+    claim_citations: list[dict] = field(default_factory=list)
+    reader_verification: dict = field(default_factory=dict)
 
     def meta_brief(self) -> dict:
         return {
@@ -47,7 +51,7 @@ class MemoryHarness:
                 embed=EmbedChoice(tier="none"),
                 backend=backend, owns_backend=True,
                 store_path=self.cfg.store_path or ":memory:",
-                space=self.cfg.space,
+                space=self.cfg.space, verification_strategy=self.cfg.verification_strategy,
                 model_config=self.cfg.flash, harness_config=self.cfg,
                 decay_cfg=load_decay_config(base=self.cfg.retriever.decay),
             )
@@ -86,19 +90,25 @@ class MemoryHarness:
             date=date or today_iso(), turns=[Turn(role="user", content=text)],
         ))
 
-    def answer(self, question: str, as_of: Optional[str] = None) -> HarnessAnswer:
+    def answer(self, question: str, as_of: Optional[str] = None, *,
+               valid_at: Optional[str] = None, known_at: Optional[str] = None,
+               verification_strategy: VerificationStrategy | None = None) -> HarnessAnswer:
         self._sync_config()
-        result = self.core.answer(question, as_of=as_of)
+        policy = self.cfg.verification_strategy if verification_strategy is None else verification_strategy
+        result = self.core.answer(question, as_of=as_of, valid_at=valid_at, known_at=known_at,
+                                  verification_strategy=policy)
         meta = result["meta"]
         return HarnessAnswer(
             question=question, answer=result["answer"],
             citations=result.get("citations", []),
+            claim_citations=result.get("claim_citations", []),
             confidence=meta.get("confidence", 0.0),
             abstained=meta.get("abstained", False), qtype=meta.get("qtype", ""),
             route=meta.get("route", ""), model_used=meta.get("model_used", ""),
             gate_action=meta.get("gate_action", "pass"),
             coverage=meta.get("coverage", 0.0), evidence=result.get("evidence", []),
             timings_ms=meta.get("timings_ms", {}),
+            reader_verification=meta.get("reader_verification", {}),
         )
 
     def stats(self) -> dict:

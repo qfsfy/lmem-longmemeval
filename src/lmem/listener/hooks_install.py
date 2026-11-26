@@ -23,7 +23,9 @@ status(agent, listen_root) 健康诊断（§4.1）：
 
 from __future__ import annotations
 
-import json
+import base64
+import os
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -38,12 +40,11 @@ KIND_ZCODE = "zcode"       # hooks.events.<Event>（需 hooks.enabled=true）
 
 HOOK_KINDS = {
     "claude-code": KIND_CLAUDE,
+    "codex": KIND_CLAUDE,
     "zcode": KIND_ZCODE,
 }
 
-HOOK_CN = {"zcode": "ZCode（智谱）", "claude-code": "Claude Code"}
-
-_MARKER = "hook_main"      # 我们条目的稳定标记（脚本文件名）
+HOOK_CN = {"zcode": "ZCode（智谱）", "claude-code": "Claude Code", "codex": "Codex"}
 
 PATH_OK = "ok"
 PATH_NOT_INSTALLED = "not_installed"
@@ -64,30 +65,94 @@ def _hook_script() -> Path:
 def hook_config_path(agent: str) -> Path:
     """hook 专用配置路径（与 MCP 的 autoconfig.agent_config_path 分离）。"""
     if agent == "claude-code":
-        return Path.home() / ".claude" / "settings.json"
+        return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "settings.json"
+    if agent == "codex":
+        return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "hooks.json"
     if agent == "zcode":
         return Path.home() / ".zcode" / "cli" / "config.json"
     return autoconfig.agent_config_path(agent)
 
 
+_PS_LAUNCH = 'cmd.exe /D /C powershell.exe -NoLogo -NoProfile -NonInteractive -Command "& '
+_PS_DECODE = "([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('"
+_PS_END = "')))"
+_EXPANDS = re.compile(r'[$%`!"\r\n]')
+_PS_ARG = re.compile(re.escape(_PS_DECODE) + r"([A-Za-z0-9+/=]+)" + re.escape(_PS_END)
+                     + r"|'((?:[^']|'')*)'")
+
+
+def _ps_command(parts: list[str]) -> str:
+    literals = []
+    for arg in parts:
+        if _EXPANDS.search(arg):
+            data = base64.b64encode(arg.encode("utf-8")).decode("ascii")
+            literals.append(_PS_DECODE + data + _PS_END)
+        else:
+            literals.append("'" + arg.replace("'", "''") + "'")
+    return _PS_LAUNCH + " ".join(literals) + '"'
+
+
+def _windows_codex_command(parts: list[str]) -> str:
+    # Quoting the *whole* executable makes it a PowerShell string literal.
+    # Leave the drive prefix bare so both PowerShell and cmd invoke the path.
+    exe = parts[0]
+    if re.match(r"^[A-Za-z]:/", exe) and not any(_EXPANDS.search(arg) for arg in parts):
+        return exe[:2] + '"' + exe[2:] + '" ' + " ".join(f'"{arg}"' for arg in parts[1:])
+    # These path characters expand differently between shells. Encode only
+    # individual affected paths, leaving the executable action and flags visible.
+    return _ps_command(parts)
+
+
+def _command_parts(command: str) -> list[str]:
+    if command.startswith(_PS_LAUNCH):
+        args = [base64.b64decode(data, validate=True).decode("utf-8") if data
+                else part.replace("''", "'")
+                for data, part in _PS_ARG.findall(command[len(_PS_LAUNCH):])]
+        if not args or _ps_command(args) != command:
+            raise ValueError("invalid hook command")
+        return args
+    return shlex.split(command)
+
+
 def _ours(hook_obj) -> bool:
-    try:
-        return _MARKER in json.dumps(hook_obj, ensure_ascii=False)
-    except (TypeError, ValueError):
+    if not isinstance(hook_obj, dict):
         return False
+    command = str(hook_obj.get("command") or "")
+    args = hook_obj.get("args")
+    if not isinstance(args, list):
+        try:
+            args = _command_parts(command)[1:]
+        except ValueError:
+            return False
+    if not args or "--agent" not in args:
+        return False
+    script = str(args[0]).replace("\\", "/")
+    return (script.endswith("/lmem/listener/hook_main.py")
+            or ("--lmem-hook" in args and script.rsplit("/", 1)[-1] == "hook_main.py"))
 
 
-def _hook_block(agent: str, listen_root: Path) -> dict:
+def _hook_block(agent: str, listen_root: Path, recall: bool = False) -> dict:
     """单条 hook 定义（按 agent 结构差异生成 command / process 型）。"""
     py = sys.executable.replace("\\", "/")
     script = str(_hook_script()).replace("\\", "/")
     root = str(Path(listen_root).resolve()).replace("\\", "/")
+    args = [script, "--agent", agent, "--listen-root", root, "--lmem-hook"]
+    if recall:
+        args.append("--recall")
     if HOOK_KINDS[agent] == KIND_ZCODE:
         return {"type": "process", "command": py,
-                "args": [script, "--agent", agent, "--listen-root", root],
+                "args": args,
                 "timeoutMs": 10000}
+    if agent == "claude-code" and recall:
+        return {"type": "command", "command": py, "args": args, "timeout": 10}
+    if agent == "codex":
+        command = _windows_codex_command([py, *args]) if os.name == "nt" else shlex.join([py, *args])
+    else:
+        command = f'"{py}" "{script}" --agent {agent} --listen-root "{root}" --lmem-hook'
+        if recall:
+            command += " --recall"
     return {"type": "command",
-            "command": f'"{py}" "{script}" --agent {agent} --listen-root "{root}"',
+            "command": command,
             "timeout": 10}
 
 
@@ -95,7 +160,9 @@ def _event_lists(kind: str, data: dict) -> dict[str, list] | None:
     """定位 {事件名: 组列表} 容器；结构不对时抛错（调用方报错不动文件）。"""
     if kind == KIND_CLAUDE:
         hooks = data.get("hooks")
-        return hooks if isinstance(hooks, dict) else {}
+        if hooks is not None and not isinstance(hooks, dict):
+            raise RuntimeError("hooks 配置应为对象，已保留原文件")
+        return hooks or {}
     hooks = data.get("hooks")
     if not isinstance(hooks, dict):
         return {}
@@ -121,20 +188,20 @@ def _strip_ours(events: dict[str, list]) -> dict[str, list]:
     """删掉我们历史写入的条目与清空后的空组（其他内容原样保留）。"""
     out = {}
     for ev, groups in events.items():
-        if not isinstance(groups, list):
+        if ev not in _EVENTS or not isinstance(groups, list):
             out[ev] = groups   # 结构异常的键不碰
             continue
         kept = []
         for g in groups:
-            if isinstance(g, dict) and isinstance(g.get("hooks"), list):
+            if isinstance(g, dict) and isinstance(g.get("hooks"), list) and any(_ours(h) for h in g["hooks"]):
                 inner = [h for h in g["hooks"] if not _ours(h)]
                 if inner:
                     g = dict(g, hooks=inner)
                     kept.append(g)
                 # hooks 清空 → 丢弃该组（组里 matcher 已无意义）
-            elif isinstance(g, dict):
+            else:
                 kept.append(g)
-        if kept:
+        if kept or not groups:
             out[ev] = kept
     return out
 
@@ -155,7 +222,7 @@ def _iter_our_blocks(kind: str, events: dict):
 def _parse_block(agent: str, block: dict) -> dict | None:
     """从 hook 块解析 {python, script, listen_root}；不可解析返回 None。"""
     try:
-        if HOOK_KINDS[agent] == KIND_ZCODE:
+        if HOOK_KINDS[agent] == KIND_ZCODE or isinstance(block.get("args"), list):
             cmd = str(block.get("command") or "")
             args = [str(a) for a in (block.get("args") or [])]
             if not cmd or not args:
@@ -165,12 +232,13 @@ def _parse_block(agent: str, block: dict) -> dict | None:
                 i = args.index("--listen-root")
                 if i + 1 < len(args):
                     root = args[i + 1]
-            return {"python": cmd, "script": args[0], "listen_root": root}
+            return {"python": cmd, "script": args[0], "listen_root": root,
+                    "recall": "--recall" in args}
         cmd = str(block.get("command") or "")
         if not cmd:
             return None
         try:
-            parts = shlex.split(cmd)
+            parts = _command_parts(cmd)
         except ValueError:
             parts = cmd.split()
         if len(parts) < 2:
@@ -181,16 +249,17 @@ def _parse_block(agent: str, block: dict) -> dict | None:
             if i + 1 < len(parts):
                 root = parts[i + 1].strip('"')
         return {"python": parts[0].strip('"'), "script": parts[1].strip('"'),
-                "listen_root": root}
+                "listen_root": root, "recall": "--recall" in parts,
+                "shell_mismatch": agent == "codex" and os.name == "nt" and cmd.startswith('"')}
     except Exception:  # noqa: BLE001
         return None
 
 
 def _norm(p: str | Path) -> str:
     try:
-        return str(Path(str(p)).resolve()).replace("\\", "/").lower()
+        return os.path.normcase(str(Path(str(p)).resolve()))
     except Exception:  # noqa: BLE001
-        return str(p).replace("\\", "/").lower()
+        return os.path.normcase(str(p))
 
 
 # ---------------------------------------------------------------- 公共接口
@@ -198,20 +267,22 @@ def supported_agents() -> list[str]:
     return list(HOOK_KINDS)
 
 
-def install(agent: str, listen_root: Path | None = None) -> dict:
+def install(agent: str, listen_root: Path | None = None, *, recall: bool = False) -> dict:
     """写入/更新我们的 hook 条目（UserPromptSubmit + Stop）；不改任何开关。"""
     if agent not in HOOK_KINDS:
         return {"agent": agent, "installed": False, "supported": False,
                 "note": f"{agent} 暂不支持被动监听（无 hook 机制）；"
                         "可用 MCP listen_turn 工具或 REST /api/listen/turn 上报。"}
     from lmem.listener.paths import resolve_listen_root
+    if recall and agent not in {"claude-code", "codex"}:
+        raise ValueError(f"{agent} 不支持答前回忆")
     root = resolve_listen_root(explicit=listen_root)
     kind = HOOK_KINDS[agent]
     path = hook_config_path(agent)
     data = autoconfig._read_json(path) if path.exists() else {}
     events = _event_lists(kind, data)
     events = _strip_ours(events)
-    block = _hook_block(agent, root)
+    block = _hook_block(agent, root, recall=recall)
     for ev in _EVENTS:
         events.setdefault(ev, [])
         events[ev].append({"hooks": [block]})
@@ -224,6 +295,7 @@ def install(agent: str, listen_root: Path | None = None) -> dict:
             "cn": HOOK_CN.get(agent, agent), "config_path": str(path),
             "backup": backup, "installed": st["installed"],
             "path_status": st["path_status"],
+            "auto_recall": st["auto_recall"], "review_hint": st["review_hint"],
             "events": st["events"],
             "note": "监听 hook 已写入。请完全退出并重新打开该 Agent 后生效；"
                     "开关不因安装而改变。"}
@@ -245,8 +317,10 @@ def uninstall(agent: str) -> dict:
         return {"agent": agent, "removed": False, "absent": True,
                 "note": "原本就未安装。"}
     cleaned = _strip_ours(events)
-    removed = len(cleaned) != len(events) or any(
-        len(cleaned.get(k, [])) != len(v) for k, v in events.items())
+    removed = cleaned != events
+    if not removed:
+        return {"agent": agent, "removed": False, "absent": True,
+                "config_path": str(path), "note": "原本就未安装。"}
     # 事件全空 → 摘掉空容器（enabled 留给用户自己的其他 hooks）
     if not cleaned:
         if kind == KIND_CLAUDE:
@@ -281,6 +355,8 @@ def status(agent: str, listen_root: Path | None = None) -> dict:
     path = hook_config_path(agent)
     base = {"agent": agent, "supported": True, "config_path": str(path),
             "update_available": False, "diagnostics": [],
+            "review_hint": ("请在 Codex 的 /hooks 或桌面设置的 Hooks 中审阅并信任新配置。"
+                            if agent == "codex" else ""),
             "note": ""}
     found_events: dict[str, dict] = {}
     error = ""
@@ -304,7 +380,7 @@ def status(agent: str, listen_root: Path | None = None) -> dict:
         path_status = PATH_INCOMPLETE
     elif complete:
         blks = [found_events[ev] for ev in _EVENTS]
-        if any(b.get("_malformed") for b in blks):
+        if any(b.get("_malformed") or b.get("shell_mismatch") for b in blks):
             path_status = PATH_MALFORMED
             base["diagnostics"].append({"channel": "hook", "kind": "malformed",
                                         "actual": "", "expected": ""})
@@ -341,6 +417,7 @@ def status(agent: str, listen_root: Path | None = None) -> dict:
     base.update({
         "present": present, "complete": complete, "events": events_flag,
         "installed": installed, "path_status": path_status,
+        "auto_recall": bool(installed and all(found_events[ev].get("recall") for ev in _EVENTS)),
         "needs_reinstall": (present and not installed)
         or path_status in _REINSTALL_PATHS,
         "note": error,

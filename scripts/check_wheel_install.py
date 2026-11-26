@@ -48,6 +48,7 @@ for name in ("index.html", "app.js", "dial.js", "fx.js", "endfield.css"):
 resources = importlib.resources.files("lmem")
 for name in ("schemas/config.schema.json", "assets/lmem.ico",
              "assets/isla-avatar.png", "assets/lmem-isla.ico",
+             "assets/isla-avatar-v2.png", "assets/lmem-isla-v2.ico",
              "assets/fonts/Saira-w112-400.ttf", "assets/fonts/OFL-Saira.txt"):
     assert resources.joinpath(name).is_file(), name
 entries = {p.name for p in importlib.metadata.distribution("lmem").entry_points}
@@ -122,6 +123,7 @@ try:
     base = f"http://127.0.0.1:{server.server_address[1]}"
     for path in ("/", "/app.js", "/endfield.css", "/assets/lmem.ico",
                  "/assets/isla-avatar.png", "/assets/lmem-isla.ico",
+                 "/assets/isla-avatar-v2.png", "/assets/lmem-isla-v2.ico",
                  "/assets/fonts/Saira-w112-400.ttf"):
         with urllib.request.urlopen(base + path, timeout=10) as response:
             assert response.status == 200 and response.read(), path
@@ -138,8 +140,20 @@ try:
     post("/api/config", {"document": snapshot["document"], "revision": snapshot["revision"]})
     updated = json.loads(cli("lmem", "--config", str(configuration), "config", "show"))
     assert updated["listener"]["rounds_per_store"] == 12
-    started = post("/api/start", {})
+    database = root / "memory.sqlite3"
+    before_trial = database.read_bytes()
+    trial = post("/api/try-offline", {})
+    assert trial["query"] in trial["result"] and database.read_bytes() == before_trial
+    with urllib.request.urlopen(base + "/api/state", timeout=10) as response:
+        assert not json.loads(response.read())["running"]
+    saved = post("/api/note", {"text": "Wednesday: collect the sunflower print."})
+    assert saved["status"] == "inserted" and saved["persistent"], saved
+    with urllib.request.urlopen(base + "/api/state", timeout=10) as response:
+        started = json.loads(response.read())
     assert started["llm"] == "mock" and started["embed"].startswith("none"), started
+    with urllib.request.urlopen(base + "/api/records?q=sunflower", timeout=10) as response:
+        matches = json.loads(response.read())["rows"]
+        assert any(row["id"] == saved["id"] for row in matches), matches
     added = post("/api/ingest", {"text": "I like coffee.",
                                 "conversation_id": "wheel-desktop"})
     assert added["sessions"] == 1 and added["cards"] > started["cards"], added

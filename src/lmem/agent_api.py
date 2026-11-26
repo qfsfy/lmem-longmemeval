@@ -71,6 +71,12 @@ def create_app(memory, *, owns_memory: bool = False) -> "FastAPI":  # noqa: F821
         if token and authorization != f"Bearer {token}":
             raise HTTPException(status_code=401, detail="invalid token")
 
+    def _conversation_options(payload: dict) -> dict[str, str]:
+        conversation_id = payload.get("conversation_id")
+        if conversation_id is not None and not isinstance(conversation_id, str):
+            raise HTTPException(status_code=422, detail="conversation_id must be a string")
+        return {"conversation_id": conversation_id} if conversation_id else {}
+
     @app.get("/health")
     def health():
         out = {"status": "ok", "service": "lmem-memory"}
@@ -108,6 +114,7 @@ def create_app(memory, *, owns_memory: bool = False) -> "FastAPI":  # noqa: F821
 
     @app.post("/memory/search")
     def memory_search(payload: dict, authorization: Optional[str] = Header(default=None)):
+        """Search memory with optional conversation context for typed retrieval."""
         _auth(authorization)
         q = (payload or {}).get("query", "").strip()
         if not q:
@@ -116,7 +123,7 @@ def create_app(memory, *, owns_memory: bool = False) -> "FastAPI":  # noqa: F821
             k = int(payload.get("k", 8))
         except (TypeError, ValueError):
             raise HTTPException(status_code=422, detail="k must be an integer")
-        rows = memory.search(q, k)
+        rows = memory.search(q, k, **_conversation_options(payload))
         sid = _whitelist.put([r["id"] for r in rows])
         return {"query": q, "search_id": sid, "results": rows}
 
@@ -163,12 +170,16 @@ def create_app(memory, *, owns_memory: bool = False) -> "FastAPI":  # noqa: F821
 
     @app.post("/chat")
     def chat(payload: dict, authorization: Optional[str] = Header(default=None)):
+        """Answer with optional conversation context for typed retrieval."""
         _auth(authorization)
         q = (payload or {}).get("question", "").strip()
         if not q:
             raise HTTPException(status_code=400, detail="question is required")
-        out = memory.answer(q, payload.get("as_of"))
-        return {"answer": out["answer"], "evidence": out["evidence"], "meta": out["meta"]}
+        axes = {k: payload[k] for k in ("valid_at", "known_at") if payload.get(k)}
+        try:
+            return memory.answer(q, payload.get("as_of"), **axes, **_conversation_options(payload))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/memory/delete")
     def memory_delete(payload: dict, authorization: Optional[str] = Header(default=None)):

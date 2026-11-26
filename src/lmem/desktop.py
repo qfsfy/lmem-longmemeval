@@ -36,6 +36,9 @@ DEMO_TEXT = """2024-01-10 | My name is Xiaoming. I live in Beijing and I work as
 
 2024-05-20 | I finished reading The Three-Body Problem in two weeks. Planning a trip to Japan this summer for the cherry blossoms."""
 
+_TRIAL_NOTE = "周六上午去图书馆取预约的书。"
+_TRIAL_QUERY = "图书馆"
+
 _CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -54,6 +57,18 @@ class HTTPError(Exception):
     def __init__(self, code: int, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+def offline_trial() -> dict:
+    """Exercise the product kernel against an isolated, locally searchable note."""
+    from lmem.runtime import RuntimeConfig
+
+    with RuntimeConfig(store_path=":memory:").create_memory() as memory:
+        note = memory.save_note(_TRIAL_NOTE)
+        hits = memory.search(_TRIAL_QUERY, k=1)
+        if not hits or hits[0]["id"] != note["id"]:
+            raise RuntimeError("未能找回试用笔记")
+        return {"query": _TRIAL_QUERY, "result": hits[0]["content"]}
 
 
 # ---------------------------------------------------------------- 共享状态
@@ -265,10 +280,10 @@ class State:
                 pass
         notice = ""
         if not running:
-            notice = "系统未启动：在「连接」页选好连接与嵌入档位后，到「总览」页点击「启动系统」。"
+            notice = "保存笔记时会启动当前空间。默认可在本地记录和搜索，无需 API 密钥。"
         elif llm == "mock":
             # P2-8（design §3.10 第 1 条）：配置状态，不是入库失败
-            notice = "正在使用离线规则（Mock）：可保存和检索记忆；回答以已有证据为准。"
+            notice = "正在使用离线规则（Mock），可保存和检索记忆。"
         degradation = []
         if st.get("degraded_to"):
             degraded_label = {"fallback": "备用模型", "rules": "本地规则写入",
@@ -291,6 +306,7 @@ class State:
             "configured_space": configured_space,
             "space_override": self._space_override,
             "persistent": persistent,
+            "derived_only": bool(config and config.memory.derived_only),
             "sessions": sessions, "by_kind": by_kind,
             "llm": llm, "embed": embed_running, "embed_tier": embed_tier,
             "embedding": {"base_url": self.embedding.get("base_url", ""),
@@ -462,11 +478,11 @@ class State:
                 raise RuntimeError("Memory system is not started")
             return self.memory.purge_session(session_id, preview=not execute)
 
-    def ask(self, question: str, as_of: str = "") -> dict:
+    def ask(self, question: str, as_of: str = "", **axes) -> dict:
         with self.lock:
             if self.memory is None:
                 raise RuntimeError("系统未启动，请先点「启动系统」")
-            out = self.memory.answer(question, as_of or None)
+            out = self.memory.answer(question, as_of or None, **axes)
             self.qa += 1
             out["cards"] = self.memory.stats()["cards"]
             return out
@@ -484,24 +500,37 @@ class State:
 
     def demo(self, *, expected_view: str | None = None) -> dict:
         """载入示例记忆：系统未启动时自动用当前连接与档位启动（含嵌入服务）。"""
+        return self._write_to_view(expected_view, lambda: self.ingest(DEMO_TEXT))
+
+    def save_note(self, text: str, *, expected_view: str | None = None) -> dict:
+        if not isinstance(text, str) or not text.strip():
+            raise HTTPError(400, "请填写笔记内容")
+
+        def save():
+            try:
+                out = self.memory.save_note(text)
+            except ValueError as exc:
+                raise HTTPError(422, str(exc)) from exc
+            return {**out, "memory_revision": self.memory_revision}
+
+        return self._write_to_view(expected_view, save)
+
+    def _write_to_view(self, expected_view, write):
         # The caller may refer to an unopened target. Validate that identity
-        # before starting, then keep lifecycle ownership through ingestion.
+        # before starting, then keep lifecycle ownership through the write.
         # Never stop/join a listener while holding State.lock.
         with self._lifecycle_lock:
             with self.lock:
                 self.assert_view(expected_view)
-                needs_start = self.memory is None
-            if not needs_start:
-                with self.lock:
-                    self.assert_view(expected_view)
-                    return self.ingest(DEMO_TEXT)
+                if self.memory is not None:
+                    return write()
             if not self.listener.stop_background():
                 raise HTTPError(409, "监听入库尚未结束，请稍后重试启动")
             try:
                 with self.lock:
                     self.assert_view(expected_view)
                     self._start_locked()
-                    return self.ingest(DEMO_TEXT)
+                    return write()
             finally:
                 self.listener.start_background()
 
@@ -829,6 +858,58 @@ class State:
                 self.listener.start_background()
             return cfg
 
+    def assistant_setup(self, action: str, body: dict, view: str | None) -> dict:
+        from lmem import onboarding
+        agent = body.get("agent", "")
+        mode = body.get("mode", "")
+        if action not in ("apply", "status", "probe"):
+            raise ValueError("未知助手接入操作")
+        onboarding.validate(agent, mode if action == "apply" else None)
+        with self._lifecycle_lock:
+            with self.lock:
+                if not view:
+                    raise HTTPError(409, "请刷新空间状态后再接入助手")
+                self.assert_view(view)
+                self._reload_config()
+                runtime = None if self._legacy_state else self._runtime_config()
+                space = runtime.space if runtime else "default"
+                if body.get("space") != space:
+                    raise HTTPError(409, "选中的记忆空间已改变，请刷新后重新接入")
+                if self.memory and (getattr(self.memory, "space", "default") != space
+                                    or runtime and runtime.effective_store_path != self.store_path):
+                    raise HTTPError(409, "请到总览启动新选中的空间，再接入助手")
+                if (runtime.effective_store_path if runtime else self.store_path) == ":memory:":
+                    raise HTTPError(409, "请先选用持久存储，临时空间无法跨会话记忆")
+                if action == "apply" and mode == "automatic" and runtime and runtime.memory.derived_only:
+                    raise HTTPError(409, "该空间仅保存派生记忆。自动监听需要写入对话队列，请选择按需记忆。")
+                moved = runtime is not None and runtime.listen_root() != self.listen_root
+                if moved and (action != "apply" or self.memory):
+                    raise HTTPError(409, "监听目录已切换，请先到总览启动当前空间")
+                if action == "status":
+                    return onboarding.status(self, agent, space)
+                if action == "probe":
+                    probe_env = self.connection_env()
+                start_kernel = (mode == "automatic" and self.memory is None) or moved
+            if action == "probe":
+                return onboarding.probe(agent, probe_env, space)
+            if start_kernel:
+                if not self.listener.stop_background():
+                    raise HTTPError(409, "监听入库尚未结束，请稍后重试")
+                try:
+                    with self.lock:
+                        self.assert_view(view)
+                        self._start_locked()
+                finally:
+                    self.listener.start_background()
+            with self.lock:
+                self._reload_config()
+                if not self._legacy_state and self._runtime_config().space != space:
+                    raise HTTPError(409, "选中的记忆空间已改变，请刷新后重新接入")
+                result = onboarding.configure(self, agent, mode, self.connection_env())
+                self._listen_cache = (0.0, None)
+                result["memory_revision"] = self.view_revision()
+                return result
+
     def listen_install(self, agent: str) -> dict:
         from lmem.listener import hooks_install
         out = hooks_install.install(agent, self.listen_root)
@@ -841,7 +922,7 @@ class State:
                 out["metadata_error"] = str(e)[:120]
             out["note"] = ("监听 hook 已写入（两个事件齐全、路径健康）。"
                            "请完全退出并重新打开该 Agent 后生效；"
-                           "安装不会自动打开监听开关。")
+                           "安装不会自动打开监听开关。") + (out.get("review_hint") or "")
         return out
 
     def listen_uninstall(self, agent: str) -> dict:
@@ -1208,6 +1289,9 @@ def make_handler() -> type:
                     sts = autoconfig.detect_all()
                     self._json({"agents": sts,
                                 "configured": sum(1 for s in sts if s["configured"])})
+                elif u.path == "/api/onboarding/status":
+                    query = {k: vs[0] for k, vs in parse_qs(u.query).items()}
+                    self._json(STATE.assistant_setup("status", query, self.headers.get("X-LMem-View")))
                 elif u.path == "/api/listen":
                     # Lifecycle prevents the queue root changing, without
                     # keeping State.lock while reading listener diagnostics.
@@ -1261,7 +1345,8 @@ def make_handler() -> type:
                     q = (body.get("question") or "").strip()
                     if not q:
                         raise RuntimeError("问题不能为空")
-                    self._json(STATE.ask(q, body.get("as_of") or ""))
+                    axes = {k: body[k] for k in ("valid_at", "known_at") if body.get(k)}
+                    self._json(STATE.ask(q, body.get("as_of") or "", **axes))
                 elif u.path == "/api/ingest":
                     text = body.get("text") or ""
                     if not isinstance(text, str) or not text.strip():
@@ -1269,6 +1354,11 @@ def make_handler() -> type:
                     conversation_id = body.get("conversation_id") or ""
                     self._json(STATE.ingest(text, conversation_id=conversation_id)
                                if conversation_id else STATE.ingest(text))
+                elif u.path == "/api/note":
+                    self._json(STATE.save_note(body.get("text"),
+                                               expected_view=self.headers.get("X-LMem-View")))
+                elif u.path == "/api/try-offline":
+                    self._json(offline_trial())
                 elif u.path == "/api/demo":
                     out = STATE.demo(expected_view=self.headers.get("X-LMem-View"))
                     self._json(out)
@@ -1317,6 +1407,9 @@ def make_handler() -> type:
                     self._json(STATE.list_models(body.get("draft") or {}))
                 elif u.path == "/api/status":
                     self._json(STATE.api_status())
+                elif u.path in ("/api/onboarding/apply", "/api/onboarding/probe"):
+                    self._json(STATE.assistant_setup(u.path.rsplit("/", 1)[-1], body,
+                                                     self.headers.get("X-LMem-View")))
                 elif u.path == "/api/agents/connect":
                     agent = body.get("agent") or ""
                     out = autoconfig.connect(agent, embed=STATE.embed_tier,
@@ -1338,14 +1431,16 @@ def make_handler() -> type:
                 elif u.path == "/api/listen/source":
                     self._json(STATE.listen_source(body))
                 elif u.path == "/api/listen/install":
+                    from lmem.listener.hooks_install import HOOK_KINDS
                     agent = body.get("agent") or ""
-                    if agent not in ("zcode", "claude-code"):
-                        raise HTTPError(400, "hook 仅支持 zcode / claude-code")
+                    if agent not in HOOK_KINDS:
+                        raise HTTPError(400, "此助手不支持自动监听")
                     self._json(STATE.listen_install(agent))
                 elif u.path == "/api/listen/uninstall":
+                    from lmem.listener.hooks_install import HOOK_KINDS
                     agent = body.get("agent") or ""
-                    if agent not in ("zcode", "claude-code"):
-                        raise HTTPError(400, "hook 仅支持 zcode / claude-code")
+                    if agent not in HOOK_KINDS:
+                        raise HTTPError(400, "此助手不支持自动监听")
                     self._json(STATE.listen_uninstall(agent))
                 elif u.path == "/api/listen/turn":
                     self._json(STATE.listen_turn(body))

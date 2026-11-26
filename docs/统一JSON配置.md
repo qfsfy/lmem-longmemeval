@@ -62,7 +62,46 @@ lmem-mcp --config ./my-settings/lmem.json
 
 ### 记忆策略
 
+归档空间可设置 `memory.source_excerpts=true`，将按问题检索的短原文与事实卡一起纳入证据预算。默认值为 `false`。仅保存派生事实的空间使用 `memory.derived_only=true`，须关闭原文摘录。详见[存储与评测接口](接口文档.md#评测契约)。
+
+`memory.excerpt_ranking` 默认为 `passage`。可设置为 `dialogue`，让排序兼顾说话人、同一会话相邻轮次及多个相关会话。这两种策略的 `memory.excerpt_limit` 默认为 6，可设为 1 到 14。超过 6 时，搜索与问答均启用完整会话保护。每个摘录最多 480 字符，最终提示仍受 `memory.evidence_tokens` 约束。
+
+`memory.typed_memory` 默认关闭。开启后，内核按查询对事实卡与情节证据重排。同一对话的读接口可传入写入时的 `conversation_id`，配合 `memory.source_excerpts` 召回近距离追问所需的近期发言。详见[记忆类型与检索实验](记忆类型实验.md)。
+
+`dialogue_fused` 先选择最多 12 个不同来源轮，再从这些轮次中选择最多 4 个补充摘录，适合包含长列表或数量的回答。每轮最多 3 段，各段之间保留至少一个完整词或非拉丁文字字符。补充摘录不会把该会话的引用字符比例推过 90%。每个摘录单独保留角色、日期与原文偏移，事实卡及摘录共用总证据预算。
+
+安装 wheel 的 `embeddings` 可选依赖后，可使用随包的 BGE16 预设。它选择本地 BGE-small 英文嵌入、16 个摘录位置及 3200 个估算证据 tokens。模型运行需要可用的 FastEmbed 模型缓存，缓存路径可通过 `FASTEMBED_CACHE_PATH` 指定。预设可与现有共享配置合并，保留其中的生成模型与存储位置。
+
+```python
+import json
+from importlib.resources import files
+from pathlib import Path
+from lmem.runtime import RuntimeConfig
+
+path = Path("lmem.json").resolve()
+settings = json.loads(path.read_text(encoding="utf-8"))
+preset = json.loads(files("lmem").joinpath("presets", "bge16.json").read_text(encoding="utf-8"))
+for section in ("embedding", "memory"):
+    settings.setdefault(section, {}).update(preset[section])
+
+with RuntimeConfig.from_document(settings, config_path=path).create_memory() as memory:
+    result = memory.answer("What figures did we record for the workshop?")
+    for item in result["evidence"]:
+        print(item["content"], item.get("source_refs", []))
+```
+
+若只运行来源检索对照，可通过 `memory.capture_source_session(session)` 导入经授权的会话原文。一般写入入口 `memory.ingest_session(session)` 还会派生事实卡。`meta.source_excerpt_retrieval.mode` 返回实际走到的路径，`hybrid` 表示向量与词法检索均成功，`bm25_fallback` 表示本次采用词法回退。
+
 `memory.verify=null` 使用内核默认值：真实模型开启证据核验，离线规则关闭。`evidence_tokens=6000` 是启发式证据预算；`capacity=400` 是记忆卡容量，设为 `null` 可关闭容量淘汰。`supersede_on_conflict=true` 允许冲突信息按既有规则替换；`touch_on_answer=true` 记录回答中的使用触达。
+
+`memory.verification_strategy` 选择核验方式。两种设置共用首答提示和证据预算。`memory.verify=false` 会跳过模型核验。
+
+| 设置 | 开启模型核验时的行为 |
+|---|---|
+| `legacy`（默认） | 普通问答将草稿和本次证据一起核验，明确否决时展示检索记录。兼容入口 `MemoryHarness` 沿用已配置的覆盖率和置信度门限。 |
+| `claims` | 按结论核对标注的来源，检查未归属的正文。明确发现问题时可用同一批证据修订一次。普通问答和 `MemoryHarness` 均支持。 |
+
+Python 可用 `memory.answer(question, verification_strategy="claims")` 仅切换本次查询。旧 Harness YAML 在顶层设置 `verification_strategy`。普通问答的 `meta.reader_verification` 和 Harness 的 `reader_verification` 返回所用策略及核验、修订结果。
 
 `memory.decay` 包含 `enabled=false`、`temperature_days=180`、`retention_floor=0.05`、`utility_alpha=0.2`。衰减改变检索排序，不直接删除记忆。共享文件存在后，这些设置不再被旧 `LMEM_DECAY_*` 覆盖。
 

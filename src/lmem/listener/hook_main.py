@@ -4,9 +4,8 @@
     python hook_main.py --agent zcode --listen-root <abs>
 
 职责刻意压到最小（hook 内联执行，阻塞即阻塞 Agent）：
-读 stdin 事件 JSON → 策略预检 → spool.append_event_result（policy.lock 内
-复查授权）→ 记丢弃计数 → 退出。零 stdout、永远 exit 0——监听通道绝不能
-让 Agent 对话出问题。
+读 stdin 事件 JSON → 策略预检 → 入队时复查授权。仅在已启用答前回忆的
+UserPromptSubmit 返回宿主规定的上下文 JSON；其他事件安静退出。
 
 v2 语义：
 - 关闭/来源未选：不创建 inbox/原文文件，计 suppressed；
@@ -156,6 +155,7 @@ def _now_iso() -> str:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("--agent", default="unknown")
+    ap.add_argument("--recall", action="store_true")
     ap.add_argument("--listen-root", default=None,
                     help="安装时烘焙的绝对监听根目录（防止 Agent cwd 漂移分库）")
     args, _unknown = ap.parse_known_args(argv if argv is not None else sys.argv[1:])
@@ -175,10 +175,18 @@ def main(argv: list[str] | None = None) -> int:
     event = str(data.get("hook_event_name") or data.get("event") or "")
     event = {"userpromptsubmit": "user_prompt", "stop": "stop"}.get(
         event.lower(), event.lower())
+    agent = normalize_agent(args.agent)
+    auto_memory = args.recall and agent in {"claude-code", "codex"}
+    if auto_memory and (data.get("agent_id") or
+                        data.get("hook_event_name") not in ("UserPromptSubmit", "Stop")):
+        return 0
     prompt = str(data.get("prompt") or data.get("text") or "")
-    sid = (str(data.get("session_id") or "").strip()
-           or os.environ.get("CLAUDE_SESSION_ID")
-           or os.environ.get("ZCODE_SESSION_ID") or "unknown")
+    sid = str(data.get("session_id") or "").strip()
+    if not sid or (auto_memory and not isinstance(data.get("session_id"), str)):
+        if auto_memory or agent == "codex":
+            return 0   # 无法归属会话的事件不能与其他会话共用一个缓冲
+        sid = (os.environ.get("CLAUDE_SESSION_ID")
+               or os.environ.get("ZCODE_SESSION_ID") or "unknown")
 
     # 廉价预检（锁-free 读）：策略关闭/版本异常直接丢弃，不进锁
     cfg, status = ListenConfig.load_with_status(root / "config.json")
@@ -208,17 +216,23 @@ def main(argv: list[str] | None = None) -> int:
         "session_id": sid,
         "event": event or ("user_prompt" if prompt else "unknown"),
         "prompt": prompt,
-        "transcript_path": str(data.get("transcript_path") or ""),
+        # Codex promises a final message on Stop when available. Its transcript
+        # is an unstable internal format that can also contain developer context.
+        "transcript_path": "" if agent == "codex" else str(data.get("transcript_path") or ""),
     }
+    if agent == "codex" and isinstance(data.get("turn_id"), str):
+        ev["turn_id"] = data["turn_id"]
     if ev["event"] == "stop":
         from lmem.listener.transcripts import last_exchange_with_status
-        inline = str(data.get("last_assistant_message") or "")
-        if inline.strip() and normalize_agent(args.agent) in {"claude-code", "codex"}:
+        inline = data.get("last_assistant_message")
+        if isinstance(inline, str) and inline.strip() and agent in {"claude-code", "codex"}:
             assistant, read_status = inline, f"ok:{len(inline)}"
+            reply_source = "last_assistant_message"
         else:
+            reply_source = "transcript"
             assistant, read_status = _transcript_read_field(
                 last_exchange_with_status(ev["transcript_path"]), cap=0)
-        if not assistant.strip():
+        if not assistant.strip() and agent != "codex":
             # §2.8 stdin 探针真机证实（2026-10-30，runs/listener/
             # hook-input-schema.jsonl）：ZCode Stop stdin 含非空回复字段
             # responseText / last_assistant_message（与快照正文等长）。
@@ -230,8 +244,12 @@ def main(argv: list[str] | None = None) -> int:
             if inline.strip():
                 assistant = inline
                 read_status = f"ok:{len(assistant)}"
+                reply_source = "stdin_fallback"
         ev["assistant"] = assistant
         ev["transcript_read"] = read_status
+        ev["reply_source"] = reply_source if assistant else "unavailable"
+        if auto_memory:
+            ev["auto_memory"] = True
 
     result = spool.append_event_result(
         root, ev, wait_budget_s=spool.HOOK_BUDGET_S, from_hook=True)
@@ -240,6 +258,15 @@ def main(argv: list[str] | None = None) -> int:
         if ev["event"] == "stop":
             _capture_transcript_once(root, ev["transcript_path"])
             _stdin_schema_probe(root, ev["event"], data)
+        elif auto_memory and ev["event"] == "user_prompt" and prompt.strip():
+            try:
+                from lmem.listener.recall import recall_context
+                context = recall_context(root, agent, sid, prompt)
+                if context:
+                    print(json.dumps({"hookSpecificOutput": {
+                        "hookEventName": "UserPromptSubmit", "additionalContext": context}}))
+            except Exception:  # Fail open. Never put a query, retrieved text or paths in logs.
+                spool.log_hook_error(root, f"recall_unavailable agent={agent}")
     else:
         hook_metrics.record_drop(root, args.agent, result.reason)
     return 0   # 永远成功：监听不能影响 Agent

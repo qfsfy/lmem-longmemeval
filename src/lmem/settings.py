@@ -18,6 +18,7 @@ from typing import Annotated, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from lmem.verification import DEFAULT_VERIFICATION_STRATEGY, VerificationStrategy
 from lmem.listener.fileops import LockTimeout, atomic_write_json, file_lock
 from lmem.listener.paths import data_root
 from systems.model_catalog import normalize_base_url
@@ -133,12 +134,31 @@ class DecayDocument(_StrictModel):
 
 
 class MemoryDocument(_StrictModel):
+    model_config = ConfigDict(json_schema_extra={
+        "if": {"properties": {"excerpt_limit": {"minimum": 15}}, "required": ["excerpt_limit"]},
+        "then": {"properties": {"excerpt_ranking": {"const": "dialogue_fused"}},
+                 "required": ["excerpt_ranking"]},
+    })
     verify: bool | None = None
+    verification_strategy: VerificationStrategy = DEFAULT_VERIFICATION_STRATEGY
     evidence_tokens: Annotated[int, Field(ge=64, le=1000000)] = 6000
+    derived_only: bool = False
+    source_excerpts: bool = False
+    excerpt_ranking: Literal["passage", "dialogue", "dialogue_fused"] = "passage"
+    excerpt_limit: Annotated[int, Field(strict=True, ge=1, le=16)] = 6
+    typed_memory: bool = False
     capacity: Annotated[int, Field(ge=1)] | None = 400
     supersede_on_conflict: bool = True
     touch_on_answer: bool = True
     decay: DecayDocument = Field(default_factory=DecayDocument)
+
+    @model_validator(mode="after")
+    def check_excerpt_storage(self):
+        if self.excerpt_limit > 14 and self.excerpt_ranking != "dialogue_fused":
+            raise ValueError("excerpt_limit above 14 requires dialogue_fused ranking")
+        if self.source_excerpts and self.derived_only:
+            raise ValueError("source_excerpts requires archive storage (derived_only=false)")
+        return self
 
 
 class ListenerDocument(_StrictModel):

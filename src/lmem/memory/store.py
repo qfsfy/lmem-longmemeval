@@ -26,10 +26,11 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .schema import (CARD_COLUMNS, PREDICATE_ALIASES, MemoryCard, canonical_predicate, fact_key,
-                     normalize_card_dates, same_fact, card_fact_key)
+from . import bitemporal
+from .schema import (CARD_COLUMNS, PREDICATE_ALIASES, MemoryCard, canonical_predicate, current_interval_status,
+                     normalize_card_dates, legacy_tombstone_match, card_fact_key)
 from .strength import DecayConfig, rerank_in_place, utility_ema
-from .timebase import normalize_day, today_iso
+from .timebase import normalize_day, query_dates, today_iso
 from ..textutils import tokenize
 
 _DDL = """
@@ -44,6 +45,9 @@ CREATE TABLE IF NOT EXISTS sessions(
   session_id TEXT PRIMARY KEY, date TEXT, n_turns INTEGER
 );
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS source_storage_mode(
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1), derived_only INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS forget_requests(
   request_id TEXT PRIMARY KEY, request_sha256 TEXT, request_len INTEGER,
   request_type TEXT, status TEXT, created_at TEXT, decided_at TEXT,
@@ -61,9 +65,9 @@ CREATE TABLE IF NOT EXISTS forget_plans(
 CREATE TABLE IF NOT EXISTS forget_tombstones(
   fact_key TEXT PRIMARY KEY, forgotten_date TEXT, request_id TEXT,
   created_at TEXT, revive_attempts INTEGER DEFAULT 0, relearned_at TEXT,
-  predicate TEXT, value TEXT
+  predicate TEXT, value TEXT, match_version INTEGER NOT NULL DEFAULT 1
 );
-"""
+""" + bitemporal.SCHEMA
 
 # Match the defaults used by MemoryCard.from_row for older rows.
 _SLOT_SCOPE = "COALESCE(NULLIF(scope, ''), 'personal')"
@@ -82,6 +86,8 @@ _SLOT_PREDICATE = (
 _INDEX_DDL = f"""
 CREATE INDEX IF NOT EXISTS idx_cards_forget ON cards(forget_request_id);
 CREATE INDEX IF NOT EXISTS idx_cards_session ON cards(session_id);
+CREATE INDEX IF NOT EXISTS idx_legacy_tombstones_slot ON forget_tombstones(predicate, subject, scope)
+  WHERE match_version=1;
 CREATE INDEX IF NOT EXISTS idx_cards_fact_slot ON cards(subject, {_SLOT_SCOPE}, {_SLOT_PREDICATE})
   WHERE {_SLOT_FACT};
 CREATE TABLE IF NOT EXISTS card_index_revision(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
@@ -100,6 +106,8 @@ END;
 
 # 旧库（15 列）→ 新库（20 列）的加列迁移：列名 → DDL 片段
 _ADDED_COLUMNS = {
+    "retrieval_count": "INTEGER NOT NULL DEFAULT 0",
+    "use_count": "INTEGER NOT NULL DEFAULT 0",
     "last_accessed": "TEXT DEFAULT ''",
     "access_count": "INTEGER DEFAULT 0",
     "utility": "REAL",
@@ -221,6 +229,7 @@ class MemoryStore:
         self._closed = False
         self._in_write_batch = False
         self.conn = sqlite3.connect(str(path), check_same_thread=False)
+        self.conn.create_function("current_interval_status", 5, current_interval_status, deterministic=True)
         self.conn.execute("PRAGMA busy_timeout=5000")
         if path != ":memory:":
             # 文件库允许多进程共享（桌面版与 agent 的 MCP 服务用同一记忆库）。
@@ -254,6 +263,8 @@ class MemoryStore:
         # 存量墓碑为 NULL——精确 fact_key 路径仍生效，不回溯重写历史。
         tomb_cols = {r[1] for r in self.conn.execute(
             "PRAGMA table_info(forget_tombstones)")}
+        if "match_version" not in tomb_cols:
+            self.conn.execute("ALTER TABLE forget_tombstones ADD COLUMN match_version INTEGER NOT NULL DEFAULT 1")
         for col in ("predicate", "value"):
             if col not in tomb_cols:
                 self.conn.execute(
@@ -286,6 +297,7 @@ class MemoryStore:
                                   (*updates.values(), rid))
             if invalid:
                 report["invalid_date_cards"].append(rid)
+        bitemporal.migrate(self.conn)
         self.conn.commit()
         return report
 
@@ -324,39 +336,36 @@ class MemoryStore:
     def _add_card_locked(self, card: MemoryCard) -> str:
         card = normalize_card_dates(card)
         key = card_fact_key(card)
-        # 评审 Bug3：墓碑键精确匹配之外，再按「同事实」匹配（谓词别名 + 值
-        # token 归一）——否则 forget 掉 lives_in/Beijing 后，系统自己认定为
-        # 同事实的 located_in/"Beijing, China" 重放会绕过防复活漏斗。
-        match_key = key
-        tomb = self.conn.execute(
-            "SELECT forgotten_date FROM forget_tombstones WHERE fact_key=?", (key,)
-        ).fetchone()
-        if tomb is None:
+        # Old requests keep the equivalence boundary in force at the time of
+        # forgetting. New requests use the strict, canonical fingerprint even
+        # after a purge scrubs their plaintext. Check all matching cutoffs.
+        matches = dict(self.conn.execute(
+            "SELECT fact_key,forgotten_date FROM forget_tombstones WHERE "
+            "(match_version=2 AND fact_key=?) OR (match_version=1 AND fact_key=?)",
+            (key, card_fact_key(card, legacy=True))))
+        if card.predicate and card.value:
             canon = canonical_predicate(card.predicate)
-            if canon and card.value:
-                for tkey, tfd, tpred, tval in self.conn.execute(
-                        "SELECT fact_key, forgotten_date, predicate, value "
-                        "FROM forget_tombstones WHERE predicate=? AND subject=? AND scope=?"
-                        " AND assertion_type=? AND condition=?",
-                        (canon, card.subject, card.scope, card.assertion_type, card.condition)):
-                    if same_fact(tpred, tval, card.predicate, card.value):
-                        match_key, tomb = tkey, (tfd,)
-                        break
-        if tomb is not None:
+            for old_key, forgotten, value in self.conn.execute(
+                    "SELECT fact_key,forgotten_date,value FROM forget_tombstones WHERE match_version=1 "
+                    "AND predicate=? AND subject=? AND scope=? AND assertion_type=? AND condition=?",
+                    (canon, card.subject, card.scope, card.assertion_type, card.condition)):
+                if legacy_tombstone_match(canon, value, card.value):
+                    matches[old_key] = forgotten
+        if matches:
             from .timebase import parse_day
-            fd, obs = parse_day(tomb[0]), parse_day(card.observed_at)
-            if obs is None or (fd is None and str(tomb[0] or "").strip() != "") \
-                    or (fd is not None and obs <= fd):
-                # 空日期按旧数据 fail-closed；同日重述也阻断
-                self.conn.execute(
-                    "UPDATE forget_tombstones SET revive_attempts=revive_attempts+1 "
-                    "WHERE fact_key=?", (match_key,))
+            obs = parse_day(card.observed_at)
+            blocked = []
+            for matched, raw in matches.items():
+                cutoff = parse_day(raw)
+                if obs is None or (str(raw or "").strip() and cutoff is None) or (cutoff and obs <= cutoff):
+                    blocked.append((matched,))
+            if blocked:
+                self.conn.executemany("UPDATE forget_tombstones SET revive_attempts=revive_attempts+1 "
+                                      "WHERE fact_key=?", blocked)
                 self.commit_write()
                 return "skipped_tombstone"
-            # observed_at > forgotten_date：允许再学习，墓碑仍挡旧重放
-            self.conn.execute(
-                "UPDATE forget_tombstones SET relearned_at=? WHERE fact_key=?",
-                (_now_ts(), match_key))
+            self.conn.executemany("UPDATE forget_tombstones SET relearned_at=? WHERE fact_key=?",
+                                  [(_now_ts(), matched) for matched in matches])
             self.commit_write()
 
         if card.utility is None:
@@ -367,7 +376,7 @@ class MemoryStore:
             "SELECT 1 FROM cards WHERE id=?", (card.id,)).fetchone() is not None
         placeholders = ",".join("?" * len(CARD_COLUMNS))
         # upsert：业务列更新；强度、遗忘和更正记录保留库内现值。
-        preserved = ("last_accessed", "access_count", "utility",
+        preserved = ("last_accessed", "access_count", "retrieval_count", "use_count", "utility",
                      "forget_request_id", "forgotten_at", "corrected_by")
         update_cols = [c for c in CARD_COLUMNS if c not in preserved and c != "id"]
         assignments = ", ".join(f"{c}=excluded.{c}" for c in update_cols)
@@ -472,17 +481,14 @@ class MemoryStore:
         _retry_on_locked(_op)
 
     def supersede(self, old_id: str, new_id: str, date: str) -> None:
-        """旧卡失效：valid_to 置为新卡观测日期（保留历史，支持 as-of 查询）。"""
-        def _op() -> None:
-            with self._lock:
-                date_n = normalize_day(date) or str(date or "")
-                self.conn.execute(
-                    "UPDATE cards SET valid_to=?, superseded_by=?, version=version+1 "
-                    "WHERE id=?", (date_n, new_id, old_id),
-                )
-                self.commit_write()
-                self._dirty = True
-        _retry_on_locked(_op)
+        """Close a factual interval and retain the day this transition was known."""
+        def _op(cur):
+            date_n = normalize_day(date) or str(date or "")
+            cur.execute("UPDATE cards SET valid_to=?, superseded_by=?, version=version+1 "
+                        "WHERE id=?", (date_n, new_id, old_id))
+            bitemporal.record_transition(cur, old_id, new_id, "supersede", date_n)
+            self._dirty = True
+        self._txn_immediate(_op)
 
     def correct(self, old_id: str, new_id: str) -> bool:
         """Mark an earlier claim as corrected while keeping its recorded dates."""
@@ -490,20 +496,23 @@ class MemoryStore:
             return False
 
         def _op(cur) -> bool:
-            return cur.execute(
+            changed = cur.execute(
                 "UPDATE cards SET corrected_by=?, version=COALESCE(version,1)+1 "
                 "WHERE id=? AND corrected_by='' AND forget_request_id IS NULL "
                 "AND EXISTS(SELECT 1 FROM cards replacement WHERE replacement.id=? "
                 "AND replacement.corrected_by='' AND replacement.forget_request_id IS NULL)",
                 (new_id, old_id, new_id),
             ).rowcount == 1
+            if changed:
+                bitemporal.record_transition(cur, old_id, new_id, "correct", "")
+            return changed
 
         return self._txn_immediate(_op)
 
     # ---------------------------------------------------------- touch（REQ-1）
 
     def touch(self, card_ids, now_day: str | None = None,
-              quality=0.5, utility_alpha: float | None = None) -> dict:
+              quality=0.5, utility_alpha: float | None = None, *, retrieved_ids=()) -> dict:
         """引用即强化：单事务批量去重更新（design §3.2）。
 
         - active 且未 forgotten：access_count+1、last_accessed=now、utility EMA
@@ -515,11 +524,14 @@ class MemoryStore:
         now = normalize_day(now_day) or today_iso()
         alpha = self.decay_cfg.utility_alpha if utility_alpha is None else utility_alpha
         ids = list(dict.fromkeys(card_ids))     # 去重保持顺序
+        exposed = tuple(dict.fromkeys(retrieved_ids))
         qmap = quality if isinstance(quality, dict) else {}
         holder: dict = {}
 
         def _op(cur) -> None:
             # 每次重试从零计数（失败尝试的增量不得累加进最终回报）
+            cur.executemany("UPDATE cards SET retrieval_count=retrieval_count+1 "
+                            "WHERE id=? AND forget_request_id IS NULL", ((cid,) for cid in exposed))
             out = {"touched": 0, "skipped_forgotten": 0, "historical_touch": 0,
                    "unknown": 0, "effective_now": now}
             for cid in ids:
@@ -535,20 +547,20 @@ class MemoryStore:
                     out["skipped_forgotten"] += 1
                     continue
                 if valid_to is not None or corrected_by:
+                    cur.execute("UPDATE cards SET use_count=use_count+1 WHERE id=?", (cid,))
                     out["historical_touch"] += 1
                     continue
                 q = float(qmap.get(cid, quality
                                    if not isinstance(quality, dict) else 0.5))
                 new_util = utility_ema(util, q, alpha)
                 cur.execute(
-                    "UPDATE cards SET access_count=access_count+1, "
+                    "UPDATE cards SET access_count=access_count+1, use_count=use_count+1, "
                     "last_accessed=?, utility=? WHERE id=?",
                     (now, new_util, cid))
                 out["touched"] += 1
             holder["out"] = out
 
         self._txn_immediate(_op)                # Bug1：锁竞争有界重试 + 事务安全回滚
-        self._dirty = True
         return holder["out"]
 
     # ---------------------------------------------------------- 读取/五视图
@@ -587,12 +599,24 @@ class MemoryStore:
                         self.conn.execute(f"DELETE FROM {t}")
             self._dirty = True
 
+    def temporal_cards(self, valid_at, known_at=None, *, legacy_as_of=False):
+        """Return a fact-date snapshot from currently retained cards."""
+        _, valid_at, known_at = query_dates(None, valid_at, known_at)
+        if not (valid_at or known_at):
+            raise ValueError("valid_at or known_at is required")
+        valid_at = valid_at or known_at
+        if known_at is None:
+            return [c for c in self.candidate_cards("AS_OF", as_of=valid_at)
+                    if c.forget_request_id is None]
+        with self._lock:
+            return bitemporal.snapshot(self.conn, valid_at, known_at, legacy_as_of=legacy_as_of)
+
     def candidate_cards(self, visibility: str = "CURRENT", as_of=None,
                         kinds: list[str] | None = None) -> list[MemoryCard]:
         """统一可见性候选池（design §6.1）——同一 allowed ids 供 BM25 与 dense。
 
         | 视图 | 规则 |
-        | CURRENT | 排除 valid_to 非空与 forgotten（默认） |
+        | CURRENT | 当日已生效，排除已遗忘、已更正和手动作废的卡（默认） |
         | AS_OF | parsed 事实有效期满足 as_of 且 forgotten_at 空或 as_of<forgotten_at |
         | HISTORY | current+superseded+manual_invalid；遗忘后排除，遗忘前 as_of 可见 |
         | MANAGE | 全卡（管理/恢复/审计） |
@@ -610,7 +634,8 @@ class MemoryStore:
         elif visibility == "FORGET_CANDIDATE":
             pool = [c for c in cards if c.forget_request_id is None]
         elif visibility == "CURRENT":
-            pool = [c for c in cards if c.active_at(None)]
+            today = today_iso()
+            pool = [c for c in cards if c.current_status(today) == "active"]
         elif visibility == "AS_OF":
             if as_of is None:
                 raise ValueError("AS_OF 视图需要 as_of 日期")
@@ -665,6 +690,7 @@ class MemoryStore:
     def stats(self) -> dict:
         with self._lock:            # Bug1③：桌面 UI 锁外 stats 与监听写并发的串行化
             cards = self.all_cards()
+            today = today_iso()
             by_kind: dict[str, int] = {}
             for c in cards:
                 by_kind[c.kind] = by_kind.get(c.kind, 0) + 1
@@ -672,7 +698,7 @@ class MemoryStore:
                 "sessions": len(self.sessions()),
                 "cards": len(cards),
                 "by_kind": by_kind,
-                "active": sum(1 for c in cards if c.active_at(None)),
+                "active": sum(c.current_status(today) == "active" for c in cards),
                 "forgotten": sum(1 for c in cards if c.forget_request_id is not None),
             }
 
@@ -681,8 +707,9 @@ class MemoryStore:
         with self._lock:
             cards = self.conn.execute("SELECT COUNT(*) FROM cards").fetchone()[0]
             active = self.conn.execute(
-                "SELECT COUNT(*) FROM cards WHERE valid_to IS NULL "
-                "AND forget_request_id IS NULL AND corrected_by=''").fetchone()[0]
+                "SELECT COUNT(*) FROM cards WHERE forget_request_id IS NULL AND COALESCE(corrected_by,'')='' "
+                "AND current_interval_status(valid_from,valid_to,superseded_by,assertion_type,?)='active'",
+                (today_iso(),)).fetchone()[0]
             forgotten = self.conn.execute(
                 "SELECT COUNT(*) FROM cards WHERE forget_request_id IS NOT NULL"
             ).fetchone()[0]
@@ -700,6 +727,13 @@ class MemoryStore:
         self._index.rebuild(self.conn.execute("SELECT id, content FROM cards").fetchall())
         self._lexical_revision = revision
         self._dirty = False
+
+    def rank_lexical(self, query, k, by_id):
+        """Rank caller-selected cards without replacing their historical projections."""
+        with self._lock:
+            self._ensure_index()
+            hits = self._index.search(query, k, by_id.keys())
+        return [(by_id[cid], score) for cid, score in hits]
 
     def search(
         self, query: str, k: int, date: str | None = None, kinds: list[str] | None = None,
@@ -724,12 +758,8 @@ class MemoryStore:
         pool = self.candidate_cards(visibility, as_of=as_of, kinds=kinds)
         if allowed_ids is not None:
             pool = [c for c in pool if c.id in allowed_ids]
-        allowed = {c.id for c in pool}
-        with self._lock:
-            self._ensure_index()
-            hits = self._index.search(query, k, allowed)
         by_id = {c.id: c for c in pool}
-        out = [(by_id[cid], s) for cid, s in hits if cid in by_id]
+        out = self.rank_lexical(query, k, by_id)
         if apply_decay and self.decay_cfg.enabled:
             # design §4.3.4：只重排顺序，返回分数保持原始 BM25 分
             # （拒答门控/RRF 只依赖排名与原始信号，不被 R 污染）
@@ -742,6 +772,10 @@ class MemoryStore:
 
     # ---------------------------------------------------------- forget 存储（REQ-4）
 
+    def _derived_only(self):
+        row = self.conn.execute("SELECT derived_only FROM source_storage_mode WHERE singleton=1").fetchone()
+        return bool(row and row[0])
+
     def insert_forget_request(self, request_id: str, request_text: str,
                               request_type: str, status: str,
                               candidate_ids: list[str], selected_ids: list[str],
@@ -752,17 +786,20 @@ class MemoryStore:
 
         def _op() -> None:
             with self._lock:
+                strict = self._derived_only()
+                audit_type = request_type if not strict or request_type in ("factual", "temporal", "replacement") else "other"
+                audit_error = error_class.split(":", 1)[0] if strict else error_class
                 self.conn.execute(
                     "INSERT OR REPLACE INTO forget_requests "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     (request_id,
                      hashlib.sha256(request_text.encode("utf-8")).hexdigest(),
-                     len(request_text), request_type, status, _now_ts(), "",
+                     len(request_text), audit_type, status, _now_ts(), "",
                      json.dumps(candidate_ids, ensure_ascii=False),
                      json.dumps(selected_ids, ensure_ascii=False),
-                     scope_model, error_class,
+                     scope_model, audit_error,
                      # 仅显式 opt-in 才保留敏感原文（管理员导出需提示含被遗忘内容）
-                     request_text if (store_text or os.environ.get(
+                     request_text if not strict and (store_text or os.environ.get(
                          "LMEM_FORGET_AUDIT_REQUEST_TEXT") == "1") else None),
                 )
                 self.conn.commit()
@@ -824,6 +861,7 @@ class MemoryStore:
 
         def _op(cur) -> None:
             applied: list[str] = []
+            strict = self._derived_only()
             for cid in card_ids:
                 row = cur.execute(
                     "SELECT forget_request_id FROM cards WHERE id=?", (cid,)).fetchone()
@@ -837,7 +875,7 @@ class MemoryStore:
                 if cid in applied:
                     cur.execute(
                         "INSERT OR REPLACE INTO forget_items VALUES(?,?,?)",
-                        (request_id, cid, span))
+                        (request_id, cid, hashlib.sha256(span.encode()).hexdigest() if strict else span))
             for cid in applied:
                 card = self.get(cid)
                 if card is None:
@@ -852,8 +890,8 @@ class MemoryStore:
                 cur.execute(
                     "INSERT INTO forget_tombstones"
                     "(fact_key, forgotten_date, request_id, created_at, revive_attempts,"
-                    " predicate, value, subject, scope, assertion_type, condition)"
-                    " VALUES(?,?,?,?,0,?,?,?,?,?,?) "
+                    " predicate, value, subject, scope, assertion_type, condition, match_version)"
+                    " VALUES(?,?,?,?,0,?,?,?,?,?,?,2) "
                     "ON CONFLICT(fact_key) DO UPDATE SET "
                     "forgotten_date=excluded.forgotten_date, "
                     "request_id=excluded.request_id, "
@@ -877,18 +915,16 @@ class MemoryStore:
 
         def _op(cur) -> None:
             restored: list[str] = []
-            rows = cur.execute(
-                "SELECT id, subject, predicate, value, content FROM cards "
-                "WHERE forget_request_id=?", (request_id,)).fetchall()
-            for rid, sub, pred, val, content in rows:
+            rows = cur.execute("SELECT id FROM cards WHERE forget_request_id=?", (request_id,)).fetchall()
+            for (rid,) in rows:
                 cur.execute(
                     "UPDATE cards SET forget_request_id=NULL, forgotten_at=NULL "
                     "WHERE id=?", (rid,))
                 restored.append(rid)
                 card = self.get(rid)
-                key = card_fact_key(card) if card is not None else fact_key(sub, pred, val, content)
                 cur.execute("DELETE FROM forget_tombstones WHERE request_id=? "
-                            "AND fact_key=?", (request_id, key))
+                            "AND fact_key IN (?,?)", (request_id, card_fact_key(card),
+                                                      card_fact_key(card, legacy=True)))
                 if self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                                      "AND name='source_forget_barriers'").fetchone():
                     cur.execute("DELETE FROM source_forget_barriers WHERE request_id=? AND card_id=?",

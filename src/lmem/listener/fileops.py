@@ -44,12 +44,24 @@ def atomic_write_json(path: Path, data: dict, indent: int | None = None) -> None
 
     项目内所有 JSON 配置/状态落盘的唯一原子写实现（indent 供用户可读配置）。
     """
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=indent))
+
+
+def atomic_write_text(path: Path, payload: str) -> None:
+    """Replace a complete configuration, retaining file permissions across edits."""
+    import stat
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + f".tmp-{os.getpid()}-{time.monotonic_ns()}")
-    payload = json.dumps(data, ensure_ascii=False, indent=indent)
     try:
-        with open(tmp, "w", encoding="utf-8") as fh:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        mode = 0o600
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            if os.name != "nt":
+                os.fchmod(fh.fileno(), mode)
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())

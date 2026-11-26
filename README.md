@@ -1,240 +1,84 @@
-<div align="center">
-  <img src="src/lmem/assets/isla-avatar.png" width="144" height="144" alt="《可塑性记忆》艾拉的 Q 版头像，LMem 项目图标" />
-  <h1>LMem · 长交互式 AI 记忆系统</h1>
-  <p><strong>让对话留下可追溯的记忆。</strong></p>
-  <p>本地存储 · 共享 JSON 配置 · CLI / 桌面 / MCP / REST · 离线降级</p>
-  <p>
-    <img src="https://img.shields.io/badge/version-0.2.1-5b78b8" alt="版本 0.2.1" />
-    <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB" alt="Python 3.10 及以上" />
-    <img src="https://img.shields.io/badge/config-JSON-78a18c" alt="JSON 配置" />
-    <img src="https://img.shields.io/badge/license-MIT-a18abb" alt="MIT 许可证" />
-  </p>
-  <p>
-    <a href="#快速安装">快速安装</a> ·
-    <a href="#第一次使用">第一次使用</a> ·
-    <a href="#一份-json多个入口">JSON 配置</a> ·
-    <a href="#接入-ai-助手">Agent 接入</a> ·
-    <a href="docs/安装部署.md">完整部署手册</a>
-  </p>
-</div>
+<img src="src/lmem/assets/isla-avatar-v2.png" align="right" width="104" alt="LMem 的艾拉头像">
 
----
+# LMem · 长交互式 AI 记忆系统
 
-LMem 把对话原文和派生记忆保存在本地 SQLite 中，为 AI 助手提供写入、检索、更新、带证据回答和遗忘能力。CLI、桌面版、MCP 和 REST 使用相同的记忆内核；指向同一个 JSON 文件即可共享配置和数据库。
+给 Codex、Claude Code 和自建助手提供可追溯的跨会话记忆。对话和记忆卡存入本地 SQLite，可按来源检查、更新、隔离或遗忘。
 
-**没有模型密钥也能开始。** 默认使用离线规则抽取与 BM25 关键词检索。配置远程模型或独立嵌入服务后可增强效果；服务失败时继续保存来源文本，并按配置降级。生成不可用时会明确提供检索证据。
+**[下载与启动](#下载与启动)** · [接入 AI 助手](#接入-ai-助手) · [实验结果](#实验结果) · [接口文档](docs/接口文档.md)
 
-## 选择你的入口
+## 下载与启动
 
-| 你想做什么 | 建议入口 | 可选依赖 |
-|---|---|---|
-| 管理记忆、模型连接和完整配置 | 桌面版 `lmem-desktop` | `desktop`；窗口不可用时回退浏览器 |
-| 在终端写入、查询与导入文本 | CLI `lmem` | 基础依赖 |
-| 让 AI 助手调用记忆工具 | MCP `lmem-mcp` | `mcp` |
-| 给 bot 或程序提供 HTTP 接口 | REST `lmem api` | `api` |
-| 使用对话式网页界面 | Gradio `lmem serve` | `ui`；并行 REST 另需 `api` |
+1. **获取。** 下载源码 ZIP，或在 Windows 10/11 x64 上构建内置 Python 的安装版和便携版。[下载源码 ZIP](https://github.com/qfsfy/lmem-longmemeval/archive/refs/heads/main.zip) · [源码与 wheel 安装](#源码与-wheel) · [Windows 构建方法](#构建和验证)
+2. **打开。** 安装版运行向导后，从开始菜单打开 **LMem**。便携版解压后双击 **`LMem.exe`**。从源码启动时，Windows 双击 **`LMem桌面版.bat`**，macOS / Linux 安装后运行 `lmem-desktop`。
+3. **试用。** 在 **总览** 点击 **离线试用**，在临时内存体验保存和搜索。要保存自己的内容，点击 **记录一条记忆** 和 **保存笔记**，再到 **记忆库** 搜索关键词。
 
-> 当前版本 **0.2.1**。wheel 是 Python 安装包，需要 Python 运行环境。默认安装不下载模型、GPU 工具或评测数据。
+Windows 构建会在指定目录生成 `lmem-0.2.1-windows-x64-setup.exe`、`lmem-0.2.1-windows-x64-portable.zip` 和 SHA-256 清单。原生窗口使用系统 WebView2，窗口不可用时回退浏览器。
 
-## 快速安装
+需要 Gradio 网页界面时，构建时追加 `--windows-web-ui` 生成 `lmem-0.2.1-windows-x64-setup-with-web.exe`。向导会显示依赖与离线状态，勾选网页界面后才在安装目录展开独立的 Python 和 Gradio 环境。两个界面默认共用同一份配置和记忆库。[可选组件与依赖](docs/安装部署.md#可选组件与依赖)
 
-准备 **Python 3.10 及以上**，建议使用 Python 3.12。选择 wheel 或源码安装中的一种即可。首次安装依赖需要网络，离线规则模式不需要模型服务。
+保存笔记会自动启动当前记忆空间。配置生成模型后，系统可以根据检索证据作答。生成服务不可用时，界面会标明状态并提供检索证据。
 
-### 方式 A：安装干净软件包
+![在 LMem 记忆库中用关键词找到刚保存的一条笔记](docs/assets/lmem-first-note.png)
 
-把 `lmem-0.2.1-py3-none-any.whl` 放入安装目录。发布产物包括 wheel、源码 ZIP、源码分发包和 SHA-256 清单。
+## 能力
 
-**Windows / PowerShell：**
+| 能做什么 | 实际行为 |
+| --- | --- |
+| 记住对话 | 导入文本、通过 API 写入，或在支持的助手上启用自动记忆。默认保存本地原文与派生卡，亦可在配置中选择仅保留派生记忆。 |
+| 找到证据 | 用 BM25 检索记忆，按需配置独立的嵌入服务。开启原文摘录后，回答可引用有出处的会话片段。 |
+| 处理变化与更正 | 保留事实有效时间和系统获知时间，支持查询历史状态，也能区分信息变化与口误更正。[时间状态更新实测](docs/时间状态更新实测.md) |
+| 控制记忆范围 | 用独立空间区分工作和个人记忆。支持按条遗忘、恢复和按会话清除。[记忆空间与隔离](docs/记忆空间与隔离.md) |
+| 使用多种入口 | 桌面、CLI、MCP、REST 和 Gradio 复用记忆内核。指向同一份配置和空间即可共享数据库。 |
 
-~~~powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install "./lmem-0.2.1-py3-none-any.whl[mcp,api,desktop]"
-.\.venv\Scripts\lmem.exe --version
-.\.venv\Scripts\lmem-desktop.exe --config .\state\lmem.json
-~~~
+**数据与模型。** SQLite 和监听数据留在本机。启用外部模型或嵌入服务时，系统按配置向该服务发送用于抽取、检索或作答的内容。助手自动监听由使用者开启。[使用说明书](docs/使用说明书.md)
 
-**Linux / macOS：**
+## 实验结果
 
-~~~bash
-python3 -m venv .venv
-.venv/bin/python -m pip install "./lmem-0.2.1-py3-none-any.whl[mcp,api]"
-.venv/bin/lmem --version
-.venv/bin/lmem-desktop --config ./state/lmem.json
-~~~
+记忆分型会按问题调整工作记忆、事件记忆和事实记忆在证据包中的顺序。下面比较相同语料、预算和评测口径下关闭与开启分型的结果。
 
-Linux/macOS 的上述安装使用系统浏览器打开桌面页面。需要原生窗口时另装 `desktop` 可选依赖及操作系统所需图形组件，见 [部署手册](docs/安装部署.md#桌面窗口与浏览器模式)。
+| 测试 | 指标 | 关闭 | 开启 |
+| --- | --- | ---: | ---: |
+| 12 道合成同会话追问 | 正确证据排第一 | 2/12 | **9/12** |
+| 12 道合成同会话追问 | 本机 Qwen 作答命中目标值且避开干扰值 | 2/12 | **4/12** |
+| LongMemEval Oracle 500 题 | 搜索前八条覆盖的金标轮次 | 767/896 | 769/896 |
+| LongMemEval Oracle 500 题 | 最终证据覆盖的金标轮次 | 871/896 | 871/896 |
+| LongMemEval Oracle 分层抽样 60 题 | 同一本机 Qwen 代判通过 | 41/60 | 39/60 |
 
-下文的 `lmem`、`lmem-mcp`、`lmem-desktop` 均指安装虚拟环境中的命令。可以激活该环境，也可以继续使用完整路径。PowerShell 无法执行激活脚本时，直接使用 `.\.venv\Scripts\lmem.exe` 即可。
+12 题使用手写的同会话指代和词法干扰，Oracle 没有当前会话 ID。分型在同会话专项改善了取证，长期问答的提升仍待验证。该开关默认关闭。[评测设置、局限与复现命令](docs/记忆类型实验.md)
 
-### 方式 B：从源码安装
-
-克隆仓库，或解压干净源码 ZIP 后进入含 `pyproject.toml` 的目录：
-
-~~~bash
-git clone https://github.com/qfsfy/lmem-longmemeval.git
-cd lmem-longmemeval
-~~~
-
-| 系统 | 安装命令 | 启动命令 |
-|---|---|---|
-| Windows | `scripts\install.bat --with-agent --with-desktop --with-web` | 双击 `LMem桌面版.bat` |
-| Linux/macOS | `bash scripts/install.sh --with-agent --with-web` | `.venv/bin/lmem-desktop --config ./state/lmem.json` |
-
-Windows 首次双击 `LMem桌面版.bat` 会自动安装 MCP 和桌面依赖；`启动记忆系统.bat` 提供 Gradio 入口。已有虚拟环境时启动器复用它，可重新执行安装脚本补齐可选依赖。
-
-| 安装选项 | 用途 |
-|---|---|
-| 不加选项 | CLI 与基础内核 |
-| `--with-agent` | MCP |
-| `--with-desktop` | pywebview 原生桌面窗口 |
-| `--with-web` | Gradio 与 REST |
-| `--with-embeddings` | CPU 嵌入依赖，首次启用可能下载模型 |
-| `--dev` | 构建工具 |
-
-`--data` 和 `--with-gpu-embed` 供本地 GPU 模型或数据迁移使用，普通安装无需选择。完整参数可通过安装脚本的 `--help` 查看。
-
-## 第一次使用
-
-### 桌面版
-
-1. 启动 `lmem-desktop --config ./state/lmem.json`。
-2. 在「总览」点击 **启动系统**；首次默认是离线规则与 BM25。
-3. 在「记忆库」导入文本或载入示例记忆，再检索关键词。
-4. 在「连接」设置模型，在「接入」连接 AI 助手，在「配置」编辑、校验和导入导出完整 JSON。
-
-「连接」页支持通用 OpenAI 兼容、Anthropic、Ollama 和自托管模板。填写服务地址及其需要的密钥后，点击 **查询模型**，无需先填写模型名。嵌入服务使用独立地址、密钥和 **查询嵌入模型** 按钮；服务不提供列表时可手动输入 ID。
-
-保存配置后，在总览重新启动系统以加载变更；独立 CLI、MCP 或 Agent 进程需要重启。
-
-### 命令行
-
-~~~text
-lmem --config ./state/lmem.json config init
-lmem --config ./state/lmem.json ingest "2026-11-10 | 我喜欢茉莉花茶。" --conversation-id first-run
-lmem --config ./state/lmem.json chat
-~~~
-
-交互终端支持：
-
-~~~text
-你> :记忆 我的猫叫布丁。
-你> 我的猫叫什么？
-你> /stats
-你> /quit
-~~~
-
-`config init` 只用于尚未初始化的配置，已有文件可直接使用。演示会写入示例数据，建议放在独立目录：
-
-~~~text
-lmem --config ./demo-state/lmem.json --llm mock --embed none demo
-~~~
-
-## 一份 JSON，多个入口
-
-统一使用同一个绝对配置路径，避免因启动目录不同而连接到另一份数据库：
-
-~~~text
-lmem --config /absolute/path/lmem.json chat
-lmem-desktop --config /absolute/path/lmem.json
-lmem-mcp --config /absolute/path/lmem.json
-lmem --config /absolute/path/lmem.json api --port 8000
-~~~
-
-配置文件选择优先级为 **`--config` → `LMEM_CONFIG` → 数据目录下的 `lmem.json`**。有效 JSON 存在后，旧模型环境变量不再覆盖它；显式 CLI 模型参数只影响本次运行。
-
-最小离线配置：
-
-~~~json
-{
-  "version": 1,
-  "active_profile": null,
-  "embedding": { "tier": "none" },
-  "storage": { "path": "interactive.sqlite3" }
-}
-~~~
-
-缺失字段补齐默认值。`storage.path` 相对于 **JSON 文件所在目录** 解析，上例数据库保存在配置旁边。全部字段见 [完整模板](configs/lmem.example.json) 和 [配置文档](docs/统一JSON配置.md)。
-
-| 配置节 | 作用 |
-|---|---|
-| `profiles` / `active_profile` | 连接与当前模型，`null` 表示离线 |
-| `embedding` | 独立嵌入服务，`tier: "none"` 使用 BM25 |
-| `fallback` | 显式启用的备用模型 |
-| `resilience` | 超时、故障冷却、索引等待与重试 |
-| `memory` | 容量、证据预算、冲突替换、触达与衰减 |
-| `storage` | 基础数据库路径与记忆空间 |
-| `listener` | 总开关、来源开关和批量入库策略 |
-
-密钥可以写为 `ENV:MY_LLM_KEY`，从启动环境读取。普通查看和导出默认隐藏密钥。脱敏占位符只适合回填同名、同协议、同端点的原连接；迁移到新机器需重新配置密钥或环境变量。
-
-~~~text
-lmem --config ./state/lmem.json config validate
-lmem --config ./state/lmem.json config show
-lmem --config ./state/lmem.json config set resilience.llm_timeout_s 20
-lmem --config ./state/lmem.json config export ./lmem-export.json
-lmem --config ./state/lmem.json config import ./lmem-export.json
-lmem config schema --output ./lmem.schema.json
-~~~
-
-桌面配置页提供相同的校验与保存能力，并检测其他进程修改造成的修订冲突。配置 HTTP 接口见 [统一 JSON 配置](docs/统一JSON配置.md)。
-
-## 按记忆空间隔离
-
-个人、工作、项目等记忆可以放入独立空间。旧数据库继续属于 `default`；新空间不会自动继承旧记忆。
-
-~~~text
-lmem --config ./state/lmem.json --space personal ingest "我喜欢茉莉花茶。"
-lmem --config ./state/lmem.json --space work ingest "项目 Alpha 周五发布。"
-lmem --config ./state/lmem.json --space personal chat
-lmem --config ./state/lmem.json spaces
-~~~
-
-JSON 的 `storage.space` 保存默认选择，桌面「配置」页可选择已有空间或填写新空间。CLI、桌面、MCP、REST、Gradio 和 Python 内核均在启动时绑定空间；原文、检索、遗忘、清空及监听队列按空间隔离。详见 [调研与使用说明](docs/记忆空间与隔离.md)。
+试用时把配置中的 `memory.typed_memory` 和 `memory.source_excerpts` 都设为 `true`，并在同一对话的写入和读取中传入相同的 `conversation_id`。[开启方法](docs/记忆类型实验.md#开启方法)
 
 ## 接入 AI 助手
 
-### MCP：桌面 AI 与编码助手
+### Claude Code 与 Codex
 
-安装 `mcp` 依赖，在桌面「接入」页选择目标，或执行：
+1. 在桌面选定记忆空间，打开 **助手接入**，选择目标助手和 **自动记忆**，点击 **开启自动记忆**。向导会备份并合并配置，再验证本机服务。
+2. 重启助手。Codex 要求审阅时，在 `/hooks` 或桌面 Hooks 设置中核对本次安装的两项 Hook。
+3. 让助手记住一条可核对的事实，等 **最近写入** 出现后，新建会话提问。可在 **最近自动回忆** 确认是否实际向助手送入了卡片。
 
-~~~text
+按需使用可选择 **按需记忆**。自动模式在一轮对话结束后提取记忆，随后按相关性返回少量卡片。[跨会话验收](docs/助手跨会话验收.md)
+
+### MCP
+
+桌面接入向导支持 Claude Code、Claude Desktop、Cursor、Codex CLI、OpenCode、Trae、ZCode 和自定义 MCP JSON。也可用 CLI 查看状态或接入。
+
+~~~sh
 lmem --config ./state/lmem.json connect status
 lmem --config ./state/lmem.json connect claude-code
-~~~
-
-支持 Claude Code、Claude Desktop、Cursor、Codex CLI、OpenCode、Trae、ZCode 和自定义 MCP JSON。接入时合并配置并备份原文件，完成后重启目标 Agent。
-
-通用 MCP 手动配置示例，路径替换为本机绝对路径：
-
-~~~json
-{
-  "mcpServers": {
-    "lmem": {
-      "command": "C:/apps/lmem/.venv/Scripts/python.exe",
-      "args": ["-m", "lmem.mcp_server", "--config", "D:/lmem-state/lmem.json"]
-    }
-  }
-}
-~~~
-
-Linux/macOS 的 `command` 改为实际虚拟环境的 Python 绝对路径。使用 `ENV:` 密钥引用时，确保 Agent 启动的子进程可读取对应环境变量。
-
-核心工具包括 `add_memory`、`search_memory`、`answer_question`、`memory_stats`，另有状态、来源、触达和遗忘工具。自检：
-
-~~~text
 lmem-mcp --config ./state/lmem.json --selfcheck
 ~~~
 
-### REST：bot 与后台服务
+常用工具有 `add_memory`、`search_memory`、`answer_question` 和 `memory_stats`。手动配置时使用虚拟环境的 Python 绝对路径，以 `-m lmem.mcp_server --config <绝对配置路径>` 启动。[手动配置与部署](docs/安装部署.md#mcp)
 
-~~~text
+### REST
+
+~~~sh
 lmem --config ./state/lmem.json api --host 127.0.0.1 --port 8000
 ~~~
 
-访问 `http://127.0.0.1:8000/docs` 查看交互接口。设置 `LMEM_API_TOKEN` 后，业务请求需带 `Authorization: Bearer <token>`，`/health` 保留存活检查。
+在服务运行后打开 [OpenAPI 文档](http://127.0.0.1:8000/docs)。可用以下请求写入和检索记忆。
 
 ~~~bash
-curl http://127.0.0.1:8000/health
 curl -X POST http://127.0.0.1:8000/memory/add \
   -H "Content-Type: application/json" \
   -d '{"text":"I like jasmine tea.","conversation_id":"bot-demo"}'
@@ -243,104 +87,71 @@ curl -X POST http://127.0.0.1:8000/memory/search \
   -d '{"query":"jasmine tea","k":5}'
 ~~~
 
-上例在 Bash 中运行；启用鉴权后增加 Bearer 请求头。PowerShell 示例、systemd 常驻部署与 SSH 访问见 [完整部署手册](docs/安装部署.md)。REST 默认校验本机 Host，远程访问可使用 SSH 端口转发。
+配置 `LMEM_API_TOKEN` 后，业务请求需携带 `Authorization: Bearer <token>`。服务默认校验本机 Host。Python 接口、时间查询、遗忘及证据字段见 [接口文档](docs/接口文档.md)。
 
-### 主动监听：默认关闭
+## 源码与 wheel
 
-「监听」页需要同时打开 **来源开关** 和 **总开关**。安装 hook 不会自动启用捕获。ZCode 与 Claude Code 支持 hook，其他 Agent 通过 MCP 或 REST 主动上报。监听数据、消费进度和日志属于运行数据，备份时需一并考虑，见 [使用说明书](docs/使用说明书.md)。
+源码与 wheel 安装依赖 Python 3.10+。首次安装需获取 pip 依赖，已有本地依赖包时可完全离线安装。[各平台安装与离线安装](docs/安装部署.md)
 
-桌面「监听」的 **记忆系统关闭时继续采集** 默认关闭。开启后，已接入且允许的 Agent Hook 可以把新事件暂存到本机。记忆内核运行后，消费者按全局批次间隔分批入库，默认每批相隔 30 秒。
-
-## 部署、升级与备份
-
-| 场景 | 做法 |
-|---|---|
-| 个人桌面使用 | 安装 wheel，指定固定 `--config`，在界面设置连接 |
-| Linux 后台服务 | 安装 `mcp,api`，使用 systemd 启动 REST |
-| Gradio 网页 | 安装 `ui,api` 后执行 `lmem … serve --host 127.0.0.1 --port 7860` |
-| 多入口共享记忆 | 指向同一份配置与数据库，变更后重启相关进程 |
-| 更换机器 | 停止写入，复制配置、数据库与监听数据，调整绝对路径及密钥 |
-| 版本升级 | 先备份，在原虚拟环境安装新版 wheel，校验配置后重启 |
-
-源码运行默认数据目录是仓库 `runs/`，wheel 安装默认使用用户应用数据目录。部署时建议显式指定 `LMEM_DATA_DIR` 和 `--config`。平台路径、备份边界及恢复步骤见 [部署手册](docs/安装部署.md)。
-
-## 故障与降级
-
-| 情况 | 系统行为或处理 |
-|---|---|
-| 没有模型或密钥 | 离线规则写入与 BM25 检索 |
-| 主模型失败 | 尝试显式备用；仍失败则规则写入、返回证据并注明生成失败 |
-| 嵌入失败 | 使用 BM25，按配置冷却并重试 |
-| 配置校验失败 | 保留可验证的存储路径和空间并离线运行；身份未知时仅使用不持久化的临时内存库 |
-| 已初始化配置被删除 | 保持离线，不重新启用旧监听授权，需显式修复 |
-| 桌面窗口打不开 | 自动回退浏览器，地址见终端输出 |
-| 数据库损坏、磁盘满或无权限 | 如实报错，需要修复存储环境 |
-
-修复操作先备份损坏原文，再写入离线配置：
-
-~~~text
-lmem --config ./state/lmem.json config repair --force
+~~~sh
+git clone https://github.com/qfsfy/lmem-longmemeval.git
+cd lmem-longmemeval
 ~~~
 
-修复后检查数据库路径，重新配置服务和监听授权，再重启相关进程。
+| 系统 | 源码安装 | 打开桌面 |
+| --- | --- | --- |
+| Windows | `scripts\install.bat --with-agent --with-desktop --with-web` | 双击 `LMem桌面版.bat` |
+| macOS / Linux | `bash scripts/install.sh --with-agent --with-web` | `.venv/bin/lmem-desktop --config ./state/lmem.json` |
 
-<details>
-<summary><strong>常见安装问题</strong></summary>
+也可在虚拟环境用 `python -m pip install` 安装已有的 wheel，按需选择 `mcp,api,desktop,ui` 依赖组。安装 `ui` 后可用 `lmem serve --no-api` 打开 Gradio。要同时开启 REST，可安装 `ui,api` 后运行 `lmem serve`。桌面无法打开原生窗口时会回退到系统浏览器。
 
-- **找不到命令**：使用虚拟环境里的完整路径，或激活该环境。
-- **缺少 mcp、fastapi 或 gradio**：向同一虚拟环境安装相应可选依赖。
-- **WebView2 / 图形组件不可用**：使用浏览器模式；无桌面的服务器使用 REST 或 MCP。
-- **查询模型返回 401/403**：核对服务地址、密钥和权限，模型名可以先留空。
-- **模型列表中存在多种用途**：聊天和嵌入需分别选择支持对应接口的模型。
-- **配置修改未生效**：检查所有入口的 `--config`，重新启动系统与独立 Agent。
-- **config init 提示文件已存在**：通过配置页、`config set` 或 `config import` 修改。
+从终端试用时，先激活安装所在的虚拟环境。下例把示例记忆写入独立的演示配置目录。
 
-</details>
+~~~sh
+lmem --config ./demo-state/lmem.json --llm mock --embed none demo
+~~~
 
-## 重新打包与安装验证
+## 配置与维护
 
-在源码目录执行：
+桌面、CLI、MCP 与 REST 可以指向同一个绝对配置路径。配置选择顺序是 `--config`、`LMEM_CONFIG`、数据目录中的 `lmem.json`。JSON 中的相对 `storage.path` 以配置文件所在目录为基准。
 
-~~~text
+~~~sh
+lmem --config ./state/lmem.json config init
+lmem --config ./state/lmem.json config validate
+lmem --config ./state/lmem.json --space personal chat
+~~~
+
+已有配置直接用 `config validate` 校验。模型连接和独立嵌入端点可在桌面 **连接** 页配置。密钥支持 `ENV:MY_LLM_KEY` 形式，常规查看和导出会隐藏密钥。配置字段和修复方法见 [JSON 配置参考](docs/统一JSON配置.md) 与 [配置模板](configs/lmem.example.json)。
+
+迁移或升级前先停止写入并备份配置、数据库和监听数据。运行 `config repair --force` 会先备份损坏的配置，再写入离线配置。Linux 常驻部署、鉴权、恢复和卸载见 [部署手册](docs/安装部署.md)。
+
+Windows 安装版与便携版默认使用同一份 `%LOCALAPPDATA%\lmem` 用户数据。需要独立数据目录时可显式设置 `LMEM_DATA_DIR`。
+
+### 构建和验证
+
+~~~sh
 python -m pip install -e ".[dev,mcp,api]"
-python scripts/build_release.py --output dist/release-0.2.1
-python scripts/check_wheel_install.py --wheel-dir dist/release-0.2.1
+python scripts/build_release.py --output dist/release-build
+python scripts/check_wheel_install.py --wheel-dir dist/release-build
 ~~~
 
-构建按白名单生成四项产物，排除真实配置、密钥、数据库、监听记录、模型、外部 bot 集成及个人音频素材。安装验证会新建虚拟环境，从仓库外运行 CLI、MCP、桌面 HTTP、共享 JSON 与数据库检查。
+构建脚本按白名单打包 wheel、源码 ZIP、源码分发包和 SHA-256 清单。安装检查会在仓库外的新虚拟环境验证 CLI、MCP、桌面 HTTP、共享配置与数据库。
 
-## 项目结构
+在 Windows x64 上可额外构建安装版和便携版。准备与构建 Python 相同主次版本的官方 x64 嵌入式 Python ZIP，以及 Inno Setup 的 `ISCC.exe`，将下面的路径替换为本机路径。
 
-~~~text
-src/lmem/
-  settings.py        # JSON 配置、校验、迁移、原子保存与锁
-  runtime.py         # 各入口共享运行时与内核装配
-  desktop.py         # 桌面本地 HTTP 服务与原生窗口
-  cli.py             # 配置、导入、交互与服务启动
-  mcp_server.py      # MCP 工具
-  agent_api.py       # REST API
-  memory/            # 来源、记忆、SQLite 和遗忘
-  webui/             # 桌面静态页面
-  schemas/           # JSON Schema
-systems/             # 检索、嵌入、模型适配与历史策略
-configs/             # 配置示例
-docs/                # 使用、部署、配置与隔离
-scripts/             # 安装、构建与安装验证
+~~~powershell
+python scripts/build_release.py --windows --embedded-python "C:\tools\python-embed-amd64.zip" --iscc "C:\tools\Inno Setup 6\ISCC.exe" --output dist/windows-build
 ~~~
 
-## 文档导航
+构建带可选 Gradio 环境的安装器时追加 `--windows-web-ui`。构建阶段准备两个运行环境，目标机安装时直接从 EXE 展开选中的组件。
 
-| 文档 | 内容 |
-|---|---|
-| [安装部署](docs/安装部署.md) | 各平台安装、常驻服务、鉴权、远程访问、升级、备份与卸载 |
-| [使用说明书](docs/使用说明书.md) | 桌面、Gradio、记忆管理、监听与 Agent |
-| [统一 JSON 配置](docs/统一JSON配置.md) | 字段、优先级、迁移、密钥、修复与配置 API |
-| [记忆空间与隔离](docs/记忆空间与隔离.md) | 调研取舍、空间配置、各入口使用与隔离边界 |
-| [架构设计文档](docs/架构设计文档.md) | 分层架构、数据模型、写入/检索/降级与监听流程 |
-| [项目架构与短板](docs/项目架构与短板.md) | 可缩放架构图、信息更新路径及 Work 与陪伴场景的适用范围 |
-| [时间状态更新实测](docs/时间状态更新实测.md) | 真实变化、追溯更正、疑似口误的成对测试及复现入口 |
-| [接口文档](docs/接口文档.md) | Python、MCP 和 REST |
+## 文档
 
-源代码按 [MIT 许可证](LICENSE) 发布。本项目独立设计记忆系统。
+| 想了解 | 文档 |
+| --- | --- |
+| 界面、记忆管理与监听 | [使用说明书](docs/使用说明书.md) · [助手验收](docs/助手跨会话验收.md) |
+| 安装、服务、数据迁移 | [安装部署](docs/安装部署.md) · [统一 JSON 配置](docs/统一JSON配置.md) |
+| 数据模型、来源和检索链路 | [架构设计](docs/架构设计文档.md) · [项目架构与短板](docs/项目架构与短板.md) |
+| 评测设置与局限 | [记忆类型实验](docs/记忆类型实验.md) |
 
-项目头像为《可塑性记忆》艾拉的 AI 生成非官方二创。
+源代码使用 [MIT 许可证](LICENSE)。项目头像为《可塑性记忆》艾拉的 AI 生成非官方二创。

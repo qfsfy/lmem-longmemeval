@@ -281,7 +281,11 @@ class ListenConfig:
                 reference = _shared_reference(path)
                 if reference is None or not _reference_matches(reference, result.document, target):
                     return cls(schema_status=SCHEMA_CORRUPT), SCHEMA_CORRUPT
-                return cls.from_dict(result.document["listener"])
+                listener = result.document["listener"]
+                if result.document.get("memory", {}).get("derived_only"):
+                    # The spool persists raw turns before extraction.
+                    listener = {**listener, "enabled": False}
+                return cls.from_dict(listener)
             raw = fileops.read_json_with_retry(Path(path))
         except (fileops.LockTimeout, OSError, ValueError, KeyError):
             # 共享冲突重试耗尽（如杀毒/外部进程占用）：按"暂不可读"失败

@@ -1,0 +1,16 @@
+LMem · Windows 快速开始
+
+安装版：完成安装后，在「开始」菜单打开 LMem。
+便携版：解压整个 ZIP，在解压后的文件夹里打开 LMem.exe。
+
+软件使用 Windows 自带或已安装的 Microsoft Edge WebView2 打开桌面窗口。
+内置 Python 和离线试用功能。连接云端或本地模型服务的设置在应用内完成。
+
+安装版和便携版默认在 %LOCALAPPDATA%\lmem 保存设置和记忆。
+卸载软件或删除便携文件夹后，这些数据仍然保留。
+需要独立的数据目录时，在启动前设置 LMEM_DATA_DIR。
+
+命令行用法：在终端中打开本文件所在的文件夹，运行
+    .\lmem-cli.cmd --help
+
+源码和文档：https://github.com/qfsfy/lmem-longmemeval

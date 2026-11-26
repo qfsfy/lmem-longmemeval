@@ -14,6 +14,8 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Mapping
 
+from lmem.verification import DEFAULT_VERIFICATION_STRATEGY, VerificationStrategy
+
 
 def resolve_store_path(store_path=None, *, env=None, default=None) -> str:
     """Explicit path > LMEM_STORE > shared default, independent of entrypoint."""
@@ -131,11 +133,17 @@ class DecaySettings:
 @dataclass(frozen=True)
 class MemoryConfig:
     verify: bool | None = None
+    derived_only: bool = False
     evidence_tokens: int = 6000
     capacity: int | None = 400
     supersede_on_conflict: bool = True
     touch_on_answer: bool = True
     decay: DecaySettings = field(default_factory=DecaySettings)
+    source_excerpts: bool = False
+    verification_strategy: VerificationStrategy = DEFAULT_VERIFICATION_STRATEGY
+    excerpt_ranking: str = "passage"
+    excerpt_limit: int = 6
+    typed_memory: bool = False
 
     @classmethod
     def from_document(cls, document):
@@ -258,7 +266,11 @@ class RuntimeConfig:
             space=self.space,
             fallback=self.fallback,
             resilience=self.resilience,
-            verify=self.memory.verify,
+            verify=self.memory.verify, verification_strategy=self.memory.verification_strategy,
+            derived_only=self.memory.derived_only,
+            source_excerpts=self.memory.source_excerpts,
+            excerpt_ranking=self.memory.excerpt_ranking, excerpt_limit=self.memory.excerpt_limit,
+            typed_memory=self.memory.typed_memory,
             evidence_tokens=self.memory.evidence_tokens,
             capacity=self.memory.capacity,
             supersede_on_conflict=self.memory.supersede_on_conflict,

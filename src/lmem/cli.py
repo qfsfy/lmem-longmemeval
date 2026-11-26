@@ -98,7 +98,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--port", type=int, default=8000)
 
     chat = sub.add_parser("chat", help="命令行多轮对话（REPL）")
-    chat.add_argument("--conversation-id", default="", help="关联同一对话中的多次记忆写入")
+    chat.add_argument("--conversation-id", default="", help="关联同一对话中的记忆写入和提问")
+    chat.add_argument("--as-of", help="使用兼容日期查询（YYYY-MM-DD）")
+    chat.add_argument("--valid-at", help="要查询的事实发生日期（YYYY-MM-DD）")
+    chat.add_argument("--known-at", help="只使用截至此日已知的信息（YYYY-MM-DD）")
     ingest = sub.add_parser("ingest", help="导入记忆文本（文本参数、文件或标准输入）")
     ingest.add_argument("text", nargs="?", help="要导入的文本；省略时读取标准输入")
     ingest.add_argument("--file", type=Path, help="读取 UTF-8 文本文件")
@@ -117,7 +120,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="顺带开启主动监听总开关（等同桌面版打开开关）")
     lp.add_argument("--once", action="store_true", help="只消费一轮即退出（调试）")
 
-    ep = sub.add_parser("eval", help="LongMemEval 评测（透传 systems.run_eval 参数）")
+    ep = sub.add_parser("eval", help="历史版本 LongMemEval 评测；比赛派生模式见 scripts/benchmark_product_oracle.py")
     ep.add_argument("args", nargs=argparse.REMAINDER, help="例如 -- --system v5 --backend zhipu")
 
     jp = sub.add_parser("judge", help="官方口径判分")
@@ -290,6 +293,15 @@ def cmd_api(args) -> int:
 
 
 def cmd_chat(args) -> int:
+    from lmem.memory.timebase import query_dates
+    try:
+        dates = query_dates(getattr(args, "as_of", None), getattr(args, "valid_at", None),
+                            getattr(args, "known_at", None))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    axes = {field: day for field, day in zip(("as_of", "valid_at", "known_at"), dates) if day}
+    conversation_id = getattr(args, "conversation_id", "")
+    context = {"conversation_id": conversation_id} if conversation_id else {}
     _load_env_file()
     memory = make_memory(args)
     try:
@@ -314,15 +326,14 @@ def cmd_chat(args) -> int:
                 continue
             if line.startswith(":记忆 ") or line.startswith(":m "):
                 text = line.split(" ", 1)[1]
-                conversation_id = getattr(args, "conversation_id", "")
-                print(memory.ingest_text(text, conversation_id=conversation_id)
-                      if conversation_id else memory.ingest_text(text))
+                print(memory.ingest_text(text, **context))
                 continue
-            out = memory.answer(line)
+            out = memory.answer(line, **axes, **context)
             print(f"lmem> {out['answer']}")
-            if out["evidence"]:
-                ev = "；".join(f"[{e['cite']}] {e['content'][:50]}" for e in out["evidence"][:3])
-                print(f"   依据: {ev}")
+            for claim in out.get("claim_citations", []):
+                refs = "；".join(f"[{i}] {out['evidence'][i-1]['content'][:50]}"
+                                for i in claim["citations"])
+                print(f"   {claim['claim']} — {refs}")
     finally:
         memory.close()
 

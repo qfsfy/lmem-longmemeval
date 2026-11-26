@@ -79,6 +79,20 @@ def _validate_iso(s: str) -> str | None:
         return None
 
 
+def query_dates(as_of=None, valid_at=None, known_at=None):
+    """Normalize optional query axes and reject ambiguous legacy combinations."""
+    normalized = []
+    for name, value in (("as_of/question_date", as_of), ("valid_at", valid_at), ("known_at", known_at)):
+        day = normalize_day_strict(value)
+        if day is None:
+            raise ValueError(f"非法 {name}: {value!r}（需 YYYY-MM-DD）")
+        normalized.append(day or None)
+    legacy, valid, known = normalized
+    if legacy and (valid or known):
+        raise ValueError("as_of cannot be combined with valid_at or known_at")
+    return legacy, valid, known
+
+
 def parse_day(value) -> _date | None:
     """ISO 字符串 → datetime.date；空/非法返回 None（比较方自行 fail-open/closed）。"""
     if value is None:

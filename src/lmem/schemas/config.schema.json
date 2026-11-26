@@ -198,6 +198,16 @@
     },
     "MemoryDocument": {
       "additionalProperties": false,
+      "if": {
+        "properties": {
+          "excerpt_limit": {
+            "minimum": 15
+          }
+        },
+        "required": [
+          "excerpt_limit"
+        ]
+      },
       "properties": {
         "verify": {
           "anyOf": [
@@ -211,12 +221,53 @@
           "default": null,
           "title": "Verify"
         },
+        "verification_strategy": {
+          "default": "legacy",
+          "enum": [
+            "legacy",
+            "claims"
+          ],
+          "title": "Verification Strategy",
+          "type": "string"
+        },
         "evidence_tokens": {
           "default": 6000,
           "maximum": 1000000,
           "minimum": 64,
           "title": "Evidence Tokens",
           "type": "integer"
+        },
+        "derived_only": {
+          "default": false,
+          "title": "Derived Only",
+          "type": "boolean"
+        },
+        "source_excerpts": {
+          "default": false,
+          "title": "Source Excerpts",
+          "type": "boolean"
+        },
+        "excerpt_ranking": {
+          "default": "passage",
+          "enum": [
+            "passage",
+            "dialogue",
+            "dialogue_fused"
+          ],
+          "title": "Excerpt Ranking",
+          "type": "string"
+        },
+        "excerpt_limit": {
+          "default": 6,
+          "maximum": 16,
+          "minimum": 1,
+          "title": "Excerpt Limit",
+          "type": "integer"
+        },
+        "typed_memory": {
+          "default": false,
+          "title": "Typed Memory",
+          "type": "boolean"
         },
         "capacity": {
           "anyOf": [
@@ -244,6 +295,16 @@
         "decay": {
           "$ref": "#/$defs/DecayDocument"
         }
+      },
+      "then": {
+        "properties": {
+          "excerpt_ranking": {
+            "const": "dialogue_fused"
+          }
+        },
+        "required": [
+          "excerpt_ranking"
+        ]
       },
       "title": "MemoryDocument",
       "type": "object"

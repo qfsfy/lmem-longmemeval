@@ -44,7 +44,7 @@ def budget_evidence(cards, question: str = "", *, max_tokens: int = DEFAULT_EVID
         if remaining < 64:
             break
         content = bounded_text(card.content, min(per_card_tokens, remaining - 48), question)
-        if not content:
+        if not content or (card.kind == "source_excerpt" and content != card.content):
             continue
         candidate = replace(card, content=content)
         trial = [*selected, candidate]

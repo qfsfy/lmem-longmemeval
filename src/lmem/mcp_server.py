@@ -339,6 +339,11 @@ def _serve_mcp(memory, config, default_store, FastMCP) -> None:
                   "监听上报已关闭，记忆工具仍可用", file=sys.stderr, flush=True)
     _agent_tag = normalize_agent(os.environ.get("LMEM_AGENT") or "custom")
 
+    def record_usage(action):
+        if not _listener_binding_error:
+            from lmem.listener.recall import record_mcp_usage
+            record_mcp_usage(_listen_root, _agent_tag, action)
+
     @mcp.tool()
     def listen_turn(role: str, content: str, session_id: str = "") -> str:
         """主动监听模式：上报一轮对话文本（role=user 或 assistant），按用户设定轮次自动存记忆。
@@ -412,6 +417,8 @@ def _serve_mcp(memory, config, default_store, FastMCP) -> None:
                    if conversation_id else memory.ingest_text(text, date or None))
         except Exception as exc:  # noqa: BLE001 - 暴露给 agent
             return _api_error_text(exc, "写入")
+        if any(out.get(k, 0) for k in ("atoms_added", "note_cards_added", "rule_cards_added")):
+            record_usage("write")
         msg = (f"空间 {getattr(config, 'space', 'default')}：已写入 {out['sessions']} 个会话，"
                f"落库 {out.get('atoms_added', 0)} 条记忆原子"
                f"（抽取 {out.get('atoms', 0)} 条），"
@@ -426,25 +433,29 @@ def _serve_mcp(memory, config, default_store, FastMCP) -> None:
         return msg
 
     @mcp.tool()
-    def search_memory(query: str, k: int = 8) -> str:
+    def search_memory(query: str, k: int = 8, conversation_id: str = "") -> str:
         """按语义+关键词检索记忆库（当前有效记忆，排除已失效/已遗忘）。
 
         返回 JSON：{"search_id": "...", "results": [{id, kind, date, content, score}]}。
+        开启记忆分型时，结果包含 memory_type。同一对话的查询可传入写入记忆时使用的 conversation_id。
         引用了某些条目时，请随后调用 touch_memories(search_id, [id...]) 回告
         （只传实际引用的 id，最多 20 个）——这是"引用即强化"管道的信用分配。
         search_id 30 分钟内有效，支持"搜索 A→搜索 B→综合两轮回告"。
         """
         import json as _json
         try:
-            rows = memory.search(query, k)
+            options = {"conversation_id": conversation_id} if conversation_id else {}
+            rows = memory.search(query, k, **options)
         except Exception as exc:  # noqa: BLE001
             return _api_error_text(exc, "检索")
         if not rows:
             return "记忆库中没有匹配的记忆。"
+        record_usage("read")
         sid = _whitelist.put([r["id"] for r in rows])
         return _json.dumps({"space": getattr(config, "space", "default"), "search_id": sid, "results": [
             {"id": r["id"], "kind": r["kind"], "date": r["date"],
-             "content": r["content"], "score": r["score"]} for r in rows
+             "content": r["content"], "score": r["score"],
+             **({"memory_type": r["memory_type"]} if "memory_type" in r else {})} for r in rows
         ]}, ensure_ascii=False)
 
     @mcp.tool()
@@ -507,17 +518,24 @@ def _serve_mcp(memory, config, default_store, FastMCP) -> None:
         return f"恢复未执行：{out['status']}（{out.get('reason_code', '')}）"
 
     @mcp.tool()
-    def answer_question(question: str, as_of: str = "") -> str:
-        """让记忆系统回答关于用户的问题；证据不足时自动拒答（反幻觉门控）。"""
+    def answer_question(question: str, as_of: str = "", valid_at: str = "", known_at: str = "",
+                        conversation_id: str = "") -> str:
+        """回答记忆问题。valid_at 指事实日期，known_at 指知识截止日。as_of 为兼容参数。
+
+        开启记忆分型时，同一对话的问题可传入写入记忆时使用的 conversation_id。
+        """
         try:
-            out = memory.answer(question, as_of or None)
+            options = {k: v for k, v in (("valid_at", valid_at), ("known_at", known_at),
+                                        ("conversation_id", conversation_id)) if v}
+            out = memory.answer(question, as_of or None, **options)
         except Exception as exc:  # noqa: BLE001
             return _api_error_text(exc, "回答")
+        if out.get("evidence"):
+            record_usage("read")
         head = f"答：{out['answer']}"
-        if out["evidence"]:
-            ev = "；".join(f"[{e['cite']}] {e['content'][:60]}"
-                          for e in out["evidence"][:3])
-            head += f"\n依据：{ev}"
+        for item in out.get("claim_citations", []):
+            refs = ", ".join(f"[{i}] {out['evidence'][i-1]['id']}" for i in item["citations"])
+            head += f"\n{item['claim']} — {refs}"
         # §3.9 第 5 条：只在本次确有生成（generated=True）且生成走了备用时
         # 追加该行；拒答/早退一律省略，不回落 stats()（旧降级不得冒充本次生成）
         if out.get("generated") and out.get("degraded_to"):
@@ -610,7 +628,35 @@ def _serve_mcp(memory, config, default_store, FastMCP) -> None:
             lines.append(f"处置建议：{tip}")
         return "\n".join(lines)
 
-    mcp.run(transport="stdio")
+    consumer = lookup = None
+    if (not _listener_binding_error and _agent_tag in ("codex", "claude-code")
+            and os.environ.get("LMEM_ASSISTANT_AUTOMATIC") == "1"
+            and os.environ.get("LMEM_ONBOARD_PROBE") != "1"):
+        from lmem.listener.service import ListenerService
+        candidate = ListenerService(_listen_root, ingest_fn=lambda s: memory.ingest_session(s))
+        if candidate.config.capture_allowed(_agent_tag):
+            # One heartbeat per process. The desktop and other assistant sessions share
+            # the queue's reservations, so a turn is still ingested just once.
+            candidate.start_background()
+            consumer = candidate
+            try:
+                from lmem.listener.host_lookup import start_lookup
+                lookup = start_lookup(_listen_root, _agent_tag, lambda q: memory.recall_for_host(q))
+            except (OSError, ImportError):
+                # Isolated lookup remains available where loopback is restricted.
+                pass
+    try:
+        mcp.run(transport="stdio")
+    finally:
+        if lookup is not None:
+            lookup.close()
+        if consumer is not None:
+            # Short noninteractive sessions may close stdio before the first poll.
+            # A later consumer can also finish events queued just after disconnect.
+            try:
+                consumer.poll()
+            finally:
+                consumer.stop_background()
 
 
 if __name__ == "__main__":

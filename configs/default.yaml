@@ -3,6 +3,7 @@
 # API Key 一律从环境变量读取（见 .env.example），不要写进本文件。
 
 backend: mock          # 默认离线；配置好服务后显式改为 openai（auto 仅保留旧配置兼容）
+verification_strategy: legacy  # legacy | claims
 store_path: runs/store.sqlite3
 
 flash:                 # 快/省档：写入管线、查询分析、rerank、默认生成

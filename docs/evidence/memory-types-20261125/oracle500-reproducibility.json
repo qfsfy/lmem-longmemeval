@@ -1,0 +1,14 @@
+{
+  "n": 500,
+  "score_or_evidence_differences": 0,
+  "stable_projection_sha256": "6b7f1748fb9f33dac181046f8ac5ae5f9352031c50092b567c8fe141b8fc4f43",
+  "projection": [
+    "evidence",
+    "gold_turns",
+    "search8_gold",
+    "final_gold",
+    "evidence_estimated_tokens"
+  ],
+  "first_code_sha256": "8e6431eb2240d5709357bedc7b08e109b91a960940b4d3118c03f47dce5ac2e2",
+  "final_code_sha256": "6fe57dd2a0e1817208c65911b802975f4cba4b06e57eaed5e9f401b9289af5a9"
+}

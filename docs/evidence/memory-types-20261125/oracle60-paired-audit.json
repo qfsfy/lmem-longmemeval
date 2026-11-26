@@ -1,0 +1,223 @@
+{
+  "manifest_sha256": "72973db238ad670d835e687602b8ddffb1095e714bf7d0c0304e29cb983d8b3a",
+  "records_sha256": "95d1a6b1c78476224c7271ad4f900c3a8d03a9dc751d87c4196455785bfb6f27",
+  "sensitivity_rule": "Use the baseline answer and judgment for both arms when the initial generation prompt hashes match.",
+  "groups": {
+    "all": {
+      "n": 60,
+      "same_initial_prompt": 24,
+      "both_without_initial_prompt": 0,
+      "different_final_evidence_order_or_membership": 38,
+      "different_final_evidence_membership": 0,
+      "measured": {
+        "baseline": 41,
+        "typed": 39,
+        "gains": 2,
+        "losses": 4,
+        "mcnemar_exact_p": 0.6875
+      },
+      "identical_prompt_sensitivity": {
+        "baseline": 41,
+        "typed": 40,
+        "gains": 1,
+        "losses": 2,
+        "mcnemar_exact_p": 1.0
+      },
+      "same_initial_prompt_different_answer": 3,
+      "identical_answer_different_judgment": 0,
+      "same_initial_prompt_pass_flip_count": 3
+    },
+    "answerable": {
+      "n": 48,
+      "same_initial_prompt": 21,
+      "both_without_initial_prompt": 0,
+      "different_final_evidence_order_or_membership": 29,
+      "different_final_evidence_membership": 0,
+      "measured": {
+        "baseline": 33,
+        "typed": 33,
+        "gains": 2,
+        "losses": 2,
+        "mcnemar_exact_p": 1.0
+      },
+      "identical_prompt_sensitivity": {
+        "baseline": 33,
+        "typed": 33,
+        "gains": 1,
+        "losses": 1,
+        "mcnemar_exact_p": 1.0
+      },
+      "same_initial_prompt_different_answer": 2,
+      "identical_answer_different_judgment": 0,
+      "same_initial_prompt_pass_flip_count": 2
+    },
+    "abstention": {
+      "n": 12,
+      "same_initial_prompt": 3,
+      "both_without_initial_prompt": 0,
+      "different_final_evidence_order_or_membership": 9,
+      "different_final_evidence_membership": 0,
+      "measured": {
+        "baseline": 8,
+        "typed": 6,
+        "gains": 0,
+        "losses": 2,
+        "mcnemar_exact_p": 0.5
+      },
+      "identical_prompt_sensitivity": {
+        "baseline": 8,
+        "typed": 7,
+        "gains": 0,
+        "losses": 1,
+        "mcnemar_exact_p": 1.0
+      },
+      "same_initial_prompt_different_answer": 1,
+      "identical_answer_different_judgment": 0,
+      "same_initial_prompt_pass_flip_count": 1
+    },
+    "knowledge-update": {
+      "n": 10,
+      "same_initial_prompt": 2,
+      "both_without_initial_prompt": 0,
+      "different_final_evidence_order_or_membership": 9,
+      "different_final_evidence_membership": 0,
+      "measured": {
+        "baseline": 6,
+        "typed": 4,
+        "gains": 0,
+        "losses": 2,
+        "mcnemar_exact_p": 0.5
+      },
+      "identical_prompt_sensitivity": {
+        "baseline": 6,
+        "typed": 6,
+        "gains": 0,
+        "losses": 0,
+        "mcnemar_exact_p": 1.0
+      },
+      "same_initial_prompt_different_answer": 2,
+      "identical_answer_different_judgment": 0,
+      "same_initial_prompt_pass_flip_count": 2
+    },
+    "multi-session": {
+      "n": 11,
+      "same_initial_prompt": 6,
+      "both_without_initial_prompt": 0,
+      "different_final_evidence_order_or_membership": 5,
+      "different_final_evidence_membership": 0,
+      "measured": {
+        "baseline": 4,
+        "typed": 4,
+        "gains": 0,
+        "losses": 0,
+        "mcnemar_exact_p": 1.0
+      },
+      "identical_prompt_sensitivity": {
+        "baseline": 4,
+        "typed": 4,
+        "gains": 0,
+        "losses": 0,
+        "mcnemar_exact_p": 1.0
+      },
+      "same_initial_prompt_different_answer": 0,
+      "identical_answer_different_judgment": 0,
+      "same_initial_prompt_pass_flip_count": 0
+    },
+    "single-session-assistant": {
+      "n": 3,
+      "same_initial_prompt": 2,
+      "both_without_initial_prompt": 0,
+      "different_final_evidence_order_or_membership": 1,
+      "different_final_evidence_membership": 0,
+      "measured": {
+        "baseline": 3,
+        "typed": 3,
+        "gains": 0,
+        "losses": 0,
+        "mcnemar_exact_p": 1.0
+      },
+      "identical_prompt_sensitivity": {
+        "baseline": 3,
+        "typed": 3,
+        "gains": 0,
+        "losses": 0,
+        "mcnemar_exact_p": 1.0
+      },
+      "same_initial_prompt_different_answer": 0,
+      "identical_answer_different_judgment": 0,
+      "same_initial_prompt_pass_flip_count": 0
+    },
+    "single-session-preference": {
+      "n": 6,
+      "same_initial_prompt": 4,
+      "both_without_initial_prompt": 0,
+      "different_final_evidence_order_or_membership": 2,
+      "different_final_evidence_membership": 0,
+      "measured": {
+        "baseline": 6,
+        "typed": 6,
+        "gains": 0,
+        "losses": 0,
+        "mcnemar_exact_p": 1.0
+      },
+      "identical_prompt_sensitivity": {
+        "baseline": 6,
+        "typed": 6,
+        "gains": 0,
+        "losses": 0,
+        "mcnemar_exact_p": 1.0
+      },
+      "same_initial_prompt_different_answer": 0,
+      "identical_answer_different_judgment": 0,
+      "same_initial_prompt_pass_flip_count": 0
+    },
+    "single-session-user": {
+      "n": 13,
+      "same_initial_prompt": 7,
+      "both_without_initial_prompt": 0,
+      "different_final_evidence_order_or_membership": 7,
+      "different_final_evidence_membership": 0,
+      "measured": {
+        "baseline": 12,
+        "typed": 12,
+        "gains": 1,
+        "losses": 1,
+        "mcnemar_exact_p": 1.0
+      },
+      "identical_prompt_sensitivity": {
+        "baseline": 12,
+        "typed": 11,
+        "gains": 0,
+        "losses": 1,
+        "mcnemar_exact_p": 1.0
+      },
+      "same_initial_prompt_different_answer": 1,
+      "identical_answer_different_judgment": 0,
+      "same_initial_prompt_pass_flip_count": 1
+    },
+    "temporal-reasoning": {
+      "n": 17,
+      "same_initial_prompt": 3,
+      "both_without_initial_prompt": 0,
+      "different_final_evidence_order_or_membership": 14,
+      "different_final_evidence_membership": 0,
+      "measured": {
+        "baseline": 10,
+        "typed": 10,
+        "gains": 1,
+        "losses": 1,
+        "mcnemar_exact_p": 1.0
+      },
+      "identical_prompt_sensitivity": {
+        "baseline": 10,
+        "typed": 10,
+        "gains": 1,
+        "losses": 1,
+        "mcnemar_exact_p": 1.0
+      },
+      "same_initial_prompt_different_answer": 0,
+      "identical_answer_different_judgment": 0,
+      "same_initial_prompt_pass_flip_count": 0
+    }
+  }
+}

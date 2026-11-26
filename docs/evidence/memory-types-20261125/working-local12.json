@@ -1,0 +1,694 @@
+{
+  "benchmark": "scoped-working-followups-v1",
+  "scope": "Handwritten English and Chinese retrieval stress cases. Evidence is scored by source and value. Answer hits require a generated answer containing the target value and excluding the paired distractor value after Unicode NFKC, case folding and whitespace normalization.",
+  "settings": {
+    "source_sessions": 24,
+    "evidence_tokens": 512,
+    "excerpt_limit": 6,
+    "excerpt_ranking": "passage",
+    "embedding": "none",
+    "reader": "openai-compatible",
+    "known_at": "2024-10-09",
+    "base_url": "http://127.0.0.1:18431/v1",
+    "model": "qwen3-4b-instruct-2507",
+    "temperature": 0,
+    "max_output_tokens": 400,
+    "request_timeout_s": 45,
+    "operation_timeout_s": 90,
+    "workers": 1
+  },
+  "off": {
+    "metrics": {
+      "queries": 12,
+      "hit_at_1": 2,
+      "hit_at_3": 5,
+      "mrr": 0.2778,
+      "paired_distractor_at_1": 10,
+      "out_of_scope_working_items": 0
+    },
+    "followups": {
+      "temporary-code": {
+        "gold_rank": null,
+        "distractor_rank": 1,
+        "out_of_scope_working_items": 0,
+        "prompt": "What was that code again?",
+        "target_value": "Alder-Finch",
+        "distractor_value": "Birch-Heron",
+        "answer": "The code was Birch-Heron.",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": false,
+        "target_hit": false,
+        "distractor_hit": true,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 2,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 45
+          }
+        ]
+      },
+      "release-milestone": {
+        "gold_rank": null,
+        "distractor_rank": 1,
+        "out_of_scope_working_items": 0,
+        "prompt": "What did we settle on just now?",
+        "target_value": "October 21",
+        "distractor_value": "October 22",
+        "answer": "We settled on October 22 just now.",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": false,
+        "target_hit": false,
+        "distractor_hit": true,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 3,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 51
+          }
+        ]
+      },
+      "outreach-owner": {
+        "gold_rank": null,
+        "distractor_rank": 1,
+        "out_of_scope_working_items": 0,
+        "prompt": "Who was that owner we mentioned earlier?",
+        "target_value": "Amira Cole",
+        "distractor_value": "Aaron Park",
+        "answer": "Aaron Park",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": false,
+        "target_hit": false,
+        "distractor_hit": true,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 2,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 47
+          }
+        ]
+      },
+      "visit-cap": {
+        "gold_rank": null,
+        "distractor_rank": 1,
+        "out_of_scope_working_items": 0,
+        "prompt": "What was the limit we just set?",
+        "target_value": "18 guests",
+        "distractor_value": "24 guests",
+        "answer": "The limit we just set is 24 guests.",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": false,
+        "target_hit": false,
+        "distractor_hit": true,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 4,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 54
+          }
+        ]
+      },
+      "room-label": {
+        "gold_rank": 2,
+        "distractor_rank": 1,
+        "out_of_scope_working_items": 0,
+        "prompt": "What was that room again?",
+        "target_value": "Room Juniper",
+        "distractor_value": "Room Chestnut",
+        "answer": "The workshop room is Room Chestnut.",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": false,
+        "target_hit": false,
+        "distractor_hit": true,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 3,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 47
+          }
+        ]
+      },
+      "dispatch-time": {
+        "gold_rank": null,
+        "distractor_rank": 1,
+        "out_of_scope_working_items": 0,
+        "prompt": "What time did you just say?",
+        "target_value": "14:35",
+        "distractor_value": "16:20",
+        "answer": "I don't have that information in my memory.",
+        "generated": true,
+        "abstained": true,
+        "answer_hit": false,
+        "target_hit": false,
+        "distractor_hit": false,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 3,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 23
+          },
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 23
+          }
+        ]
+      },
+      "archive-copy": {
+        "gold_rank": 3,
+        "distractor_rank": 1,
+        "out_of_scope_working_items": 0,
+        "prompt": "Which folder did we mention earlier?",
+        "target_value": "Cedarbox",
+        "distractor_value": "Pinebox",
+        "answer": "Pinebox",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": false,
+        "target_hit": false,
+        "distractor_hit": true,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 3,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 48
+          }
+        ]
+      },
+      "sample-count": {
+        "gold_rank": 1,
+        "distractor_rank": null,
+        "out_of_scope_working_items": 0,
+        "prompt": "What was that sample count again?",
+        "target_value": "72 specimens",
+        "distractor_value": "48 specimens",
+        "answer": "The required sample count is 72 specimens.",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": true,
+        "target_hit": true,
+        "distractor_hit": false,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 3,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 51
+          }
+        ]
+      },
+      "cn-access-label": {
+        "gold_rank": null,
+        "distractor_rank": 1,
+        "out_of_scope_working_items": 0,
+        "prompt": "刚才那个代号是什么？",
+        "target_value": "晴湾",
+        "distractor_value": "银桥",
+        "answer": "银桥",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": false,
+        "target_hit": false,
+        "distractor_hit": true,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 3,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 37
+          }
+        ]
+      },
+      "cn-checkpoint": {
+        "gold_rank": null,
+        "distractor_rank": 1,
+        "out_of_scope_working_items": 0,
+        "prompt": "我们刚才定的是哪一天？",
+        "target_value": "十月十九日",
+        "distractor_value": "十月二十日",
+        "answer": "我们刚才定的是十月二十日。",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": false,
+        "target_hit": false,
+        "distractor_hit": true,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 3,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 23
+          },
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 49
+          }
+        ]
+      },
+      "cn-delivery-point": {
+        "gold_rank": 2,
+        "distractor_rank": 1,
+        "out_of_scope_working_items": 0,
+        "prompt": "前面提到的交接地点是哪里？",
+        "target_value": "白桦交接点",
+        "distractor_value": "沙枣交接点",
+        "answer": "前面提到的交接地点是沙枣交接点。",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": false,
+        "target_hit": false,
+        "distractor_hit": true,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 4,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 56
+          }
+        ]
+      },
+      "cn-sheet-owner": {
+        "gold_rank": 1,
+        "distractor_rank": null,
+        "out_of_scope_working_items": 0,
+        "prompt": "刚才说的排期表负责人是谁？",
+        "target_value": "秦霜",
+        "distractor_value": "冯遥",
+        "answer": "排期表负责人是秦霜。",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": true,
+        "target_hit": true,
+        "distractor_hit": false,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 5,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 50
+          }
+        ]
+      }
+    },
+    "answer_metrics": {
+      "queries": 12,
+      "generated": 12,
+      "not_generated": 0,
+      "not_generated_no_evidence": 0,
+      "model_failures": 0,
+      "backend_calls": 14,
+      "backend_exceptions": 0,
+      "abstained": 1,
+      "target_hits": 2,
+      "distractor_hits": 9,
+      "answer_hits": 2
+    }
+  },
+  "on": {
+    "metrics": {
+      "queries": 12,
+      "hit_at_1": 9,
+      "hit_at_3": 10,
+      "mrr": 0.7778,
+      "paired_distractor_at_1": 3,
+      "out_of_scope_working_items": 0
+    },
+    "followups": {
+      "temporary-code": {
+        "gold_rank": 1,
+        "distractor_rank": 3,
+        "out_of_scope_working_items": 0,
+        "prompt": "What was that code again?",
+        "target_value": "Alder-Finch",
+        "distractor_value": "Birch-Heron",
+        "answer": "The code for the backup field crew is Birch-Heron.",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": false,
+        "target_hit": false,
+        "distractor_hit": true,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 4,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 55
+          }
+        ]
+      },
+      "release-milestone": {
+        "gold_rank": 1,
+        "distractor_rank": 3,
+        "out_of_scope_working_items": 0,
+        "prompt": "What did we settle on just now?",
+        "target_value": "October 21",
+        "distractor_value": "October 22",
+        "answer": "We settled on October 22 just now.",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": false,
+        "target_hit": false,
+        "distractor_hit": true,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 5,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 52
+          }
+        ]
+      },
+      "outreach-owner": {
+        "gold_rank": null,
+        "distractor_rank": 1,
+        "out_of_scope_working_items": 0,
+        "prompt": "Who was that owner we mentioned earlier?",
+        "target_value": "Amira Cole",
+        "distractor_value": "Aaron Park",
+        "answer": "Aaron Park",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": false,
+        "target_hit": false,
+        "distractor_hit": true,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 2,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 47
+          }
+        ]
+      },
+      "visit-cap": {
+        "gold_rank": 1,
+        "distractor_rank": 3,
+        "out_of_scope_working_items": 0,
+        "prompt": "What was the limit we just set?",
+        "target_value": "18 guests",
+        "distractor_value": "24 guests",
+        "answer": "The limit we just set was 18 guests.",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": true,
+        "target_hit": true,
+        "distractor_hit": false,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 6,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 53
+          }
+        ]
+      },
+      "room-label": {
+        "gold_rank": 1,
+        "distractor_rank": 3,
+        "out_of_scope_working_items": 0,
+        "prompt": "What was that room again?",
+        "target_value": "Room Juniper",
+        "distractor_value": "Room Chestnut",
+        "answer": "The room was Room Chestnut.",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": false,
+        "target_hit": false,
+        "distractor_hit": true,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 4,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 45
+          }
+        ]
+      },
+      "dispatch-time": {
+        "gold_rank": null,
+        "distractor_rank": 1,
+        "out_of_scope_working_items": 0,
+        "prompt": "What time did you just say?",
+        "target_value": "14:35",
+        "distractor_value": "16:20",
+        "answer": "I don't have that information in my memory.",
+        "generated": true,
+        "abstained": true,
+        "answer_hit": false,
+        "target_hit": false,
+        "distractor_hit": false,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 3,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 23
+          },
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 23
+          }
+        ]
+      },
+      "archive-copy": {
+        "gold_rank": 3,
+        "distractor_rank": 1,
+        "out_of_scope_working_items": 0,
+        "prompt": "Which folder did we mention earlier?",
+        "target_value": "Cedarbox",
+        "distractor_value": "Pinebox",
+        "answer": "Pinebox",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": false,
+        "target_hit": false,
+        "distractor_hit": true,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 3,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 48
+          }
+        ]
+      },
+      "sample-count": {
+        "gold_rank": 1,
+        "distractor_rank": null,
+        "out_of_scope_working_items": 0,
+        "prompt": "What was that sample count again?",
+        "target_value": "72 specimens",
+        "distractor_value": "48 specimens",
+        "answer": "The required sample count is 72 specimens.",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": true,
+        "target_hit": true,
+        "distractor_hit": false,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 4,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 51
+          }
+        ]
+      },
+      "cn-access-label": {
+        "gold_rank": 1,
+        "distractor_rank": 3,
+        "out_of_scope_working_items": 0,
+        "prompt": "刚才那个代号是什么？",
+        "target_value": "晴湾",
+        "distractor_value": "银桥",
+        "answer": "银桥",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": false,
+        "target_hit": false,
+        "distractor_hit": true,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 5,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 23
+          },
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 38
+          }
+        ]
+      },
+      "cn-checkpoint": {
+        "gold_rank": 1,
+        "distractor_rank": 3,
+        "out_of_scope_working_items": 0,
+        "prompt": "我们刚才定的是哪一天？",
+        "target_value": "十月十九日",
+        "distractor_value": "十月二十日",
+        "answer": "我们刚才定的是十月二十日。",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": false,
+        "target_hit": false,
+        "distractor_hit": true,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 5,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 49
+          }
+        ]
+      },
+      "cn-delivery-point": {
+        "gold_rank": 1,
+        "distractor_rank": 3,
+        "out_of_scope_working_items": 0,
+        "prompt": "前面提到的交接地点是哪里？",
+        "target_value": "白桦交接点",
+        "distractor_value": "沙枣交接点",
+        "answer": "白桦交接点",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": true,
+        "target_hit": true,
+        "distractor_hit": false,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 5,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 47
+          }
+        ]
+      },
+      "cn-sheet-owner": {
+        "gold_rank": 1,
+        "distractor_rank": null,
+        "out_of_scope_working_items": 0,
+        "prompt": "刚才说的排期表负责人是谁？",
+        "target_value": "秦霜",
+        "distractor_value": "冯遥",
+        "answer": "排期表负责人是秦霜。",
+        "generated": true,
+        "abstained": false,
+        "answer_hit": true,
+        "target_hit": true,
+        "distractor_hit": false,
+        "llm_status": "ok",
+        "degraded_to": "",
+        "evidence_items": 6,
+        "model_calls": [
+          {
+            "task": "generate",
+            "output_budget": 400,
+            "finish_reason": "stop",
+            "completion_tokens": 50
+          }
+        ]
+      }
+    },
+    "answer_metrics": {
+      "queries": 12,
+      "generated": 12,
+      "not_generated": 0,
+      "not_generated_no_evidence": 0,
+      "model_failures": 0,
+      "backend_calls": 14,
+      "backend_exceptions": 0,
+      "abstained": 1,
+      "target_hits": 4,
+      "distractor_hits": 7,
+      "answer_hits": 4
+    }
+  }
+}

@@ -3,17 +3,27 @@ include run.py run.bat run.sh LMem桌面版.bat 启动记忆系统.bat
 recursive-include src/lmem *.py
 recursive-include src/lmem/webui *.html *.css *.js *.mjs *.svg
 recursive-include src/lmem/schemas *.json
+include src/lmem/presets/bge16.json
 include src/lmem/assets/lmem.ico
 include src/lmem/assets/lmem-isla.ico src/lmem/assets/isla-avatar.png
 recursive-include src/lmem/assets/fonts *.ttf OFL-Saira.txt
 recursive-include systems *.py
 include docs/安装部署.md docs/使用说明书.md docs/统一JSON配置.md docs/记忆空间与隔离.md docs/架构设计文档.md docs/接口文档.md
 include docs/项目架构与短板.md docs/信息更新调研与验证.md docs/时间状态更新实测.md
+include docs/助手跨会话验收.md docs/记忆类型实验.md
 include docs/项目架构总览.svg docs/信息更新链路.svg
 include configs/default.yaml configs/lmem.example.json
 include scripts/build_release.py scripts/check_wheel_install.py scripts/install.bat scripts/install.sh
+include scripts/windows/launcher.cs scripts/windows/lmem-cli.cmd scripts/windows/lmem-web.cmd scripts/windows/setup.iss scripts/windows/WINDOWS-QUICKSTART.txt
+include docs/assets/lmem-first-note.png
+include docs/evidence/memory-types-20261125/working-local12.json
+include docs/evidence/memory-types-20261125/oracle500-summary.json docs/evidence/memory-types-20261125/oracle500-reproducibility.json
+include docs/evidence/memory-types-20261125/oracle60-summary.json docs/evidence/memory-types-20261125/oracle60-paired-audit.json
 include scripts/start_embed_server.bat scripts/start_embed8b_server.bat scripts/start_local_server.bat
 include scripts/benchmark_semantic_updates.py scripts/benchmark_glm_updates.py
+include scripts/benchmark_working_memory.py scripts/benchmark_product_oracle.py
+include scripts/benchmark_archive_reader.py scripts/oracle_frozen_embeddings.py
+include scripts/bench/build_competition_evidence.py scripts/bench/audit_typed_memory.py
 prune runs
 prune data
 prune integrations

@@ -1,12 +1,13 @@
 """Durable source text, episode provenance and unresolved input for the shared kernel.
 
-Raw sources are not a second retrieval index. Context reads respect forgetting and
-are restricted to the same conversation, or to evidence of visible memory cards.
+Context reads use the same conversation or visible card evidence. The optional
+archive excerpt reader also enforces source revisions and forgetting barriers.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from dataclasses import replace
 from functools import wraps
@@ -112,9 +113,25 @@ def message_id(session: Session, index: int) -> str:
 
 
 class SourceRepository:
-    def __init__(self, store):
+    def __init__(self, store, *, derived_only: bool = False):
         self.store = store
+        self.derived_only = derived_only
         self._initialize()
+        store.write_txn(self._bind_storage_mode)
+
+    def _bind_storage_mode(self):
+        # Keep the mode across reset and guard concurrent opens of an empty space.
+        conn = self.store.conn
+        mode = conn.execute("SELECT derived_only FROM source_storage_mode WHERE singleton=1").fetchone()
+        if mode is None:
+            legacy_tables = (*SOURCE_TABLES, "cards", "sessions", "source_retries", "forget_requests",
+                             "forget_items", "forget_plans", "forget_tombstones", "card_transitions")
+            if self.derived_only and any(conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+                                         for table in legacy_tables):
+                raise ValueError("已有记忆库含旧版记录，请为只存派生事实选择独立的新空间")
+            conn.execute("INSERT INTO source_storage_mode VALUES(1,?)", (int(self.derived_only),))
+        elif bool(mode[0]) != self.derived_only:
+            raise ValueError("此记忆空间的原文保留策略不同，请选择独立的记忆空间")
 
     @_source_write
     def _initialize(self):
@@ -181,7 +198,7 @@ class SourceRepository:
 
     @_source_write
     def capture(self, session: Session, episodes, *, record_attempts: bool = True) -> None:
-        """Save every original character before any model call; immutable by hash."""
+        """Capture the content-addressed revision under this space's retention policy."""
         sessions = {s.session_id: s for s in [*session.context, session]}
         with self.store.write_connection():
             for s in sessions.values():
@@ -191,11 +208,22 @@ class SourceRepository:
                         "INSERT OR IGNORE INTO source_messages"
                         "(message_id,session_id,conversation_id,date,turn_index,role,content)"
                          " VALUES(?,?,?,?,?,?,?)", (ids[i], s.session_id,
-                        s.conversation_id, s.date, i, turn.role, turn.content))
+                        s.conversation_id, s.date, i, turn.role, "" if self.derived_only else turn.content))
                 # Historical evidence may be an earlier revision. Capturing it
                 # must not roll back another session's current revision.
-                self._set_revision(s, ids, replace_head=s.session_id == session.session_id)
-                if s.session_id == session.session_id:
+                is_current_session = s.session_id == session.session_id
+                previous = None
+                if self.derived_only and is_current_session:
+                    previous = self.store.conn.execute(
+                        "SELECT revision_id FROM source_heads WHERE session_id=?", (s.session_id,)).fetchone()
+                revision = self._set_revision(s, ids, replace_head=is_current_session)
+                if previous and previous[0] != revision:
+                    # Only digests are available here. A changed revision must
+                    # re-establish pending claims from the supplied text.
+                    self.store.conn.execute(
+                        "UPDATE pending_inputs SET status='superseded' WHERE session_id=? AND status='pending'",
+                        (s.session_id,))
+                if is_current_session and not self.derived_only:
                     stale = self.store.conn.execute(
                         "SELECT pending_id,quote FROM pending_inputs WHERE session_id=?"
                         " AND status='pending'", (s.session_id,)).fetchall()
@@ -277,7 +305,13 @@ class SourceRepository:
                     self.store.conn.execute(
                         "UPDATE pending_inputs SET status='resolved' WHERE session_id=?"
                         " AND quote=? AND status='pending' AND update_key=''",
-                        (ref["session_id"], ref.get("quote", "")))
+                        (ref["session_id"], self._pending_quote(ref.get("quote", ""))))
+
+    def _pending_quote(self, quote):
+        return hashlib.sha256(quote.encode()).hexdigest() if self.derived_only else quote
+
+    def _pending_update_key(self, key):
+        return self._pending_quote(key) if key else ""
 
     @_source_write
     def defer(self, session: Session, items: list[dict]) -> None:
@@ -296,7 +330,9 @@ class SourceRepository:
                     " reason=excluded.reason,conversation_id=excluded.conversation_id,"
                     " status=CASE WHEN excluded.update_key<>'' AND pending_inputs.status IN ('resolved','rejected')"
                     " THEN pending_inputs.status ELSE 'pending' END",
-                    (key, sid, session.conversation_id, quote, item.get("reason", "unresolved"), update_key))
+                    (key, sid, session.conversation_id, self._pending_quote(quote),
+                     "unresolved" if self.derived_only else item.get("reason", "unresolved"),
+                     self._pending_update_key(update_key)))
 
     def pending_update_ids(self, session: Session, update_key: str) -> list[str]:
         """Confirmation applies to a matching candidate in this conversation and time range."""
@@ -306,7 +342,7 @@ class SourceRepository:
                 " JOIN source_revisions r ON h.revision_id=r.revision_id"
                 " WHERE p.conversation_id=? AND p.update_key=? AND p.status='pending'"
                 " AND p.session_id<>? AND r.date<=?",
-                (session.conversation_id or "", update_key, session.session_id, session.date))
+                (session.conversation_id or "", self._pending_update_key(update_key), session.session_id, session.date))
             return [row[0] for row in rows]
 
     def finish_updates(self, decisions: list[tuple[str, str]]) -> None:
@@ -404,7 +440,8 @@ class SourceRepository:
         return not any(self._message_blocked(mid, session_id, day, index, content)
                        for mid, content, day, index in rows)
 
-    def _message_blocked(self, mid: str, sid: str, day: str, index: int, text: str) -> bool:
+    def _message_blocked(self, mid: str, sid: str, day: str, index: int, text: str, *,
+                         include_archived_replays: bool = False) -> bool:
         if self.store.conn.execute(
             "SELECT 1 FROM source_forget_barriers WHERE message_id=? LIMIT 1", (mid,)).fetchone():
             return True
@@ -423,14 +460,19 @@ class SourceRepository:
         # provenance barrier. Match only this message's actual text/value; one
         # unrelated tombstone must not close all historic conversations.
         normalized = " ".join(fact_tokens(text))
-        for value, forgotten in self.store.conn.execute(
-                "SELECT value,forgotten_date FROM forget_tombstones t WHERE value IS NOT NULL"
-                " AND NOT EXISTS (SELECT 1 FROM source_forget_barriers b WHERE b.fact_key=t.fact_key)"):
+        sql = "SELECT value,forgotten_date FROM forget_tombstones t WHERE value IS NOT NULL"
+        if not include_archived_replays:
+            sql += " AND NOT EXISTS (SELECT 1 FROM source_forget_barriers b WHERE b.fact_key=t.fact_key)"
+        for value, forgotten in self.store.conn.execute(sql):
             cutoff, observed = parse_day(forgotten), parse_day(day)
             if cutoff is not None and observed is not None and observed > cutoff:
                 continue
             needle = " ".join(fact_tokens(value or ""))
             if needle and (" " + needle + " ") in (" " + normalized + " "):
+                return True
+            # Raw archive revisions or duplicated utterances can exist without
+            # a card link. CJK values can occur inside an unspaced sentence.
+            if include_archived_replays and needle and re.search(r"[\u3400-\u9fff]", needle) and needle in normalized:
                 return True
         return False
 
@@ -555,7 +597,7 @@ class SourceRepository:
         return out
 
     def context_for(self, session: Session) -> list[SourceSpan]:
-        if not session.conversation_id:
+        if self.derived_only or not session.conversation_id:
             return []
         with self.store._lock:
             rows = self.store.conn.execute(
@@ -631,6 +673,8 @@ class SourceRepository:
         amendment. Legacy/rule cards without span references may use the current
         revision only if their verbatim content still exists in that snapshot.
         """
+        if self.derived_only:
+            return []
         cutoff = parse_day(session.date)
         ids = (list(dict.fromkeys(card_ids))[:_HISTORY_LOOKUP_K] if card_ids is not None else
                self._lookup_card_ids(query, session, cutoff, index=index,
@@ -719,7 +763,7 @@ class SourceRepository:
                 "SELECT request_id,card_id,fact_key,message_id FROM source_forget_barriers").fetchall()
             linked_barriers = [row for row in barriers if row[3] in mids]
             audit_card_ids = set(cards) | {cid for _, cid, _, _ in linked_barriers if cid}
-            fact_keys = {card_fact_key(card) for card in cards.values()} | {
+            fact_keys = {card_fact_key(card, legacy=legacy) for card in cards.values() for legacy in (False, True)} | {
                 key for _, _, key, _ in linked_barriers if key}
             linked_requests = {rid for rid, _, _, _ in linked_barriers}
             episodes = cur.execute(
@@ -763,8 +807,8 @@ class SourceRepository:
                 # a purge does not create a new copy of the sensitive text.
                 capture_forget_barrier(self.store.conn, card, request_id, card_fact_key(card))
                 cur.execute("INSERT OR IGNORE INTO forget_tombstones"
-                    "(fact_key,forgotten_date,request_id,created_at,revive_attempts)"
-                    " VALUES(?,?,?,CURRENT_TIMESTAMP,0)",
+                    "(fact_key,forgotten_date,request_id,created_at,revive_attempts,match_version)"
+                    " VALUES(?,?,?,CURRENT_TIMESTAMP,0,2)",
                     (card_fact_key(card), max(day, card.observed_at or ""), request_id))
                 cur.execute("DELETE FROM memory_evidence WHERE card_id=?", (card.id,))
                 if "atom_meta" in tables:
@@ -795,6 +839,21 @@ class SourceRepository:
         result = self.store._txn_immediate(operation)
         self.store._dirty = True
         return result
+
+    def reference_locations(self, card_id: str, known_at=None) -> list[dict]:
+        """Expose citation coordinates without reading the source text."""
+        with self.store._lock:
+            rows = self.store.conn.execute(
+                "SELECT e.source_id,m.session_id,m.turn_index,m.role,e.quote_start,e.quote_end,m.date "
+                "FROM memory_evidence e JOIN source_spans s ON s.source_id=e.source_id "
+                "JOIN source_messages m ON m.message_id=s.message_id JOIN cards c ON c.id=e.card_id "
+                "WHERE c.id=? AND c.forget_request_id IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM source_forget_barriers b WHERE b.message_id=m.message_id) "
+                "ORDER BY m.session_id,m.turn_index,e.quote_start,e.quote_end", (card_id,)).fetchall()
+        cutoff = parse_day(known_at) if known_at else None
+        return [dict(source_id=r[0], session_id=r[1], turn_index=r[2], role=r[3],
+                     start=r[4], end=r[5]) for r in rows
+                if not known_at or (cutoff and (observed := parse_day(r[6])) and observed <= cutoff)]
 
     def evidence_for(self, card_id: str) -> list[dict]:
         with self.store._lock:

@@ -2,7 +2,7 @@
 
 核心约定（对应 research/06 设计 + dev-pipeline/design.md v2 §2.2）：
 - 每张记忆卡带双时间轴：valid_from/valid_to（事实有效期）+ observed_at（系统得知时间）；
-- 冲突不物理删除：旧卡 valid_to 被置为新卡的 observed_at，并记录 superseded_by，
+- 状态变化以新值的生效日关闭旧卡的 valid_to，并记录 superseded_by，
   从而支持"时间旅行"查询（as-of）与时间推理题型；
 - 口误更正记录 corrected_by，保留原卡供管理查看，所有事实时间视图均排除它；
 - forget 是独立的可及性轴：只写 forget_request_id/forgotten_at，永不改 valid_to/
@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import unicodedata
 import uuid
@@ -23,7 +24,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .input_pipeline import SourceSpan
 
-from .timebase import normalize_day, parse_day
+from .timebase import normalize_day, parse_day, today_iso
 
 # cards 表显式列（store 的 to_row/from_row/SELECT/INSERT 唯一顺序来源，design §2.3）
 CARD_COLUMNS = (
@@ -32,6 +33,7 @@ CARD_COLUMNS = (
     "turn_start", "turn_end", "confidence", "version", "superseded_by",
     "last_accessed", "access_count", "utility", "forget_request_id", "forgotten_at",
     "scope", "assertion_type", "time_precision", "event_time", "condition", "corrected_by",
+    "retrieval_count", "use_count",
 )
 
 
@@ -67,8 +69,7 @@ def _norm_fact_part(s: str, fold_ws: bool = False) -> str:
 def fact_tokens(value: str) -> tuple[str, ...]:
     """事实值 → 归一 token 序列：NFKC/casefold、标点折成空白后切分。
 
-    去重键加宽用（Bug3②）："Beijing, China" → ("beijing", "china")，
-    与 "Beijing" 构成子集关系，措辞漂移不再绕过同事实判定。
+    用于词序敏感的文本匹配。词集合的包含关系不能证明事实相同。
     注意不复用 _norm_fact_part（其标点类含 \\s 会把 "Beijing, China" 粘成
     "beijingchina"，且改动它会变更既有墓碑 fact_key）。
     """
@@ -89,9 +90,14 @@ PREDICATE_ALIASES = {
     "favorite": "likes", "favourite": "likes", "prefers": "likes",
 }
 
-# 单值画像谓词：同一时刻只有一个真值，允许 token 子集视为同事实
-# （"Beijing" ⊆ "Beijing, China"）。多值/事件类（traveled_to 等）只认
-# token 完全相等——"Japan" ⊄ "Japan, Korea" 是两个并列事实，不得合并。
+# Retain established qualified city spellings without treating arbitrary
+# country, region or job modifiers as decoration. Unverified forms stay distinct.
+_RESIDENCE_ALIASES = {
+    ("beijing", "china"): "beijing",
+    ("shanghai", "china"): "shanghai",
+}
+# Kept for existing callers and pre-v2 tombstone replay. Single-valued does
+# not imply that a new, more specific assertion is identical.
 SINGLE_VALUED_PREDICATES = frozenset({"lives_in", "job", "birthday"})
 
 
@@ -111,25 +117,35 @@ def canonical_predicate(predicate: str) -> str:
     return PREDICATE_ALIASES.get(p, p)
 
 
-def same_fact(pred_a: str, val_a: str, pred_b: str, val_b: str) -> bool:
-    """同事实判定（去重/墓碑/冲突失效的唯一口径）。
+def fact_value_identity(predicate: str, value: str) -> str:
+    """Keep word order, qualifiers and internal punctuation (e.g. version numbers)."""
+    text = " ".join(unicodedata.normalize("NFKC", value or "").casefold().split())
+    text = text.rstrip(".!?,。！？").strip()
+    canon = canonical_predicate(predicate)
+    if canon == "job":
+        return re.sub(r"^(?:a|an)\s+", "", text)
+    if canon == "lives_in" and "," in text:
+        parts = tuple(part.strip() for part in text.split(","))
+        return _RESIDENCE_ALIASES.get(parts, ", ".join(parts))
+    return text
 
-    - 规范谓词必须相同；
-    - 值 token 完全相等 → 同事实（对空白/标点不敏感）；
-    - 仅单值画像谓词允许 token 子集（更具体的重述仍是同一事实）；
-      name 不在单值集合内——"Li" 与 "Li Ming" 是不同人名，不得合并。
-    """
+
+def same_fact(pred_a: str, val_a: str, pred_b: str, val_b: str) -> bool:
+    """Match a canonical slot and complete value for deduplication, updates and tombstones."""
     pa, pb = canonical_predicate(pred_a), canonical_predicate(pred_b)
     if not pa or not pb or pa != pb:
         return False
-    ta, tb = fact_tokens(val_a or ""), fact_tokens(val_b or "")
-    if not ta or not tb:
+    value = fact_value_identity(pa, val_a)
+    return bool(value) and value == fact_value_identity(pb, val_b)
+
+
+def legacy_tombstone_match(predicate: str, old: str, incoming: str) -> bool:
+    """Reproduce the value comparison used when a version-one tombstone was issued."""
+    a, b = fact_tokens(old), fact_tokens(incoming)
+    if not a or not b:
         return False
-    if ta == tb:
-        return True
-    if pa in SINGLE_VALUED_PREDICATES:
-        return set(ta) <= set(tb) or set(tb) <= set(ta)
-    return False
+    return a == b or (canonical_predicate(predicate) in SINGLE_VALUED_PREDICATES
+                      and (set(a) <= set(b) or set(b) <= set(a)))
 
 
 def fact_key(subject: str, predicate: str, value: str, content: str = "") -> str:
@@ -146,6 +162,21 @@ def fact_key(subject: str, predicate: str, value: str, content: str = "") -> str
     else:
         raw = _norm_fact_part(content)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def current_interval_status(valid_from, valid_to, superseded_by, assertion_type, today):
+    """Manual invalidation is immediate. A scheduled fact changes state on its effective day."""
+    if valid_to is not None and not superseded_by:
+        return "manual_invalid"
+    if superseded_by:
+        end = parse_day(valid_to)
+        if end is None or end.isoformat() <= today:
+            return "superseded"
+    if (assertion_type or "fact") == "fact":
+        start = parse_day(valid_from)
+        if start is not None and start.isoformat() > today:
+            return "scheduled"
+    return "active"
 
 
 @dataclass
@@ -178,6 +209,8 @@ class MemoryCard:
     event_time: str = ""
     condition: str = ""
     corrected_by: str = ""
+    retrieval_count: int = 0
+    use_count: int = 0
 
     # ------------------------------------------------------------ 状态派生
     @property
@@ -186,16 +219,15 @@ class MemoryCard:
 
     @property
     def card_status(self) -> str:
-        """优先级为 forgotten、corrected、superseded、manual_invalid、active。"""
+        return self.current_status(today_iso())
+
+    def current_status(self, today: str) -> str:
         if self.forget_request_id is not None:
             return "forgotten"
         if self.corrected_by:
             return "corrected"
-        if self.superseded_by:
-            return "superseded"
-        if self.valid_to is not None:
-            return "manual_invalid"
-        return "active"
+        return current_interval_status(self.valid_from, self.valid_to, self.superseded_by,
+                                       self.assertion_type, today)
 
     def forgotten_as_of(self, day) -> bool:
         """as_of 当日或之后视为已遗忘（同日已遗忘，design §6.4）。"""
@@ -220,13 +252,13 @@ class MemoryCard:
         if self.corrected_by:
             return False
         if date is None:
-            return self.valid_to is None and self.forget_request_id is None
+            return self.card_status == "active"
         if self.forgotten_as_of(date):
             return False
         d = parse_day(date)
         if d is None:
             # date 本身非法：退化为 CURRENT 判定（调用方应先 normalize）
-            return self.valid_to is None and self.forget_request_id is None
+            return self.card_status == "active"
         vf = parse_day(self.valid_from)
         if vf is not None and d < vf:
             return False
@@ -247,7 +279,7 @@ class MemoryCard:
             self.superseded_by, self.last_accessed, self.access_count,
             self.utility, self.forget_request_id, self.forgotten_at,
             self.scope, self.assertion_type, self.time_precision, self.event_time, self.condition,
-            self.corrected_by,
+            self.corrected_by, self.retrieval_count, self.use_count,
         )
 
     @classmethod
@@ -266,13 +298,17 @@ class MemoryCard:
             event_time=(r[23] or "") if len(r) > 23 else "",
             condition=(r[24] or "") if len(r) > 24 else "",
             corrected_by=(r[25] or "") if len(r) > 25 else "",
+            retrieval_count=(r[26] or 0) if len(r) > 26 else 0,
+            use_count=(r[27] or 0) if len(r) > 27 else 0,
         )
 
     def brief(self, cite: int | None = None) -> dict:
         d = {
             "id": self.id, "kind": self.kind, "content": self.content,
+            "predicate": self.predicate,
             "valid_from": self.valid_from, "valid_to": self.valid_to,
-            "session_id": self.session_id, "confidence": round(self.confidence, 2),
+            "session_id": self.session_id, "turn_start": self.turn_start,
+            "turn_end": self.turn_end, "confidence": round(self.confidence, 2),
             "subject": self.subject, "scope": self.scope, "assertion_type": self.assertion_type,
             "time_precision": self.time_precision, "event_time": self.event_time,
             "condition": self.condition,
@@ -296,6 +332,7 @@ class MemoryCard:
             "corrected_by": self.corrected_by,
             "last_accessed": self.last_accessed,
             "access_count": self.access_count,
+            "retrieval_count": self.retrieval_count, "use_count": self.use_count,
             "utility": round(self.utility, 3) if self.utility is not None else None,
         })
         if self.forgotten:
@@ -304,8 +341,16 @@ class MemoryCard:
         return d
 
 
-def card_fact_key(card: MemoryCard) -> str:
-    """Preserve legacy default keys; isolate qualified assertions in tombstones."""
+def card_fact_key(card: MemoryCard, *, legacy: bool = False) -> str:
+    """A strict fingerprint for new tombstones; legacy keys remain available for replay."""
+    if not legacy:
+        if card.subject and card.predicate and card.value:
+            fields = ("fact", card.subject, card.scope, card.assertion_type, card.condition,
+                      canonical_predicate(card.predicate), fact_value_identity(card.predicate, card.value))
+        else:
+            fields = ("content", card.subject, card.scope, card.assertion_type, card.condition,
+                      fact_value_identity("", card.content))
+        return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
     subject = card.subject
     if (card.scope, card.assertion_type, card.condition) != ("personal", "fact", ""):
         subject += "\0" + "\0".join((card.scope, card.assertion_type, card.condition))
