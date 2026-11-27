@@ -1,24 +1,26 @@
-<img src="src/lmem/assets/isla-avatar-v2.png" align="right" width="104" alt="LMem 的艾拉头像">
-
-# LMem · 长交互式 AI 记忆系统
-
-给 Codex、Claude Code 和自建助手提供可追溯的跨会话记忆。对话和记忆卡存入本地 SQLite，可按来源检查、更新、隔离或遗忘。
-
-**[下载与启动](#下载与启动)** · [接入 AI 助手](#接入-ai-助手) · [实验结果](#实验结果) · [接口文档](docs/接口文档.md)
+<p align="center">
+  <img src="src/lmem/assets/isla-avatar-v2.png" width="88" height="88" alt="LMem 的艾拉头像">
+</p>
+<h1 align="center">LMem · 长交互式 AI 记忆系统</h1>
+<p align="center">为 Codex、Claude Code 和自建助手提供可追溯的跨会话记忆</p>
+<p align="center">
+  <a href="#下载与启动">快速上手</a> ·
+  <a href="#接入-ai-助手">接入助手</a> ·
+  <a href="#实验结果">实验结果</a> ·
+  <a href="docs/接口文档.md">接口文档</a>
+</p>
 
 ## 下载与启动
 
-1. **获取。** 下载源码 ZIP，或在 Windows 10/11 x64 上构建内置 Python 的安装版和便携版。[下载源码 ZIP](https://github.com/qfsfy/lmem-longmemeval/archive/refs/heads/main.zip) · [源码与 wheel 安装](#源码与-wheel) · [Windows 构建方法](#构建和验证)
-2. **打开。** 安装版运行向导后，从开始菜单打开 **LMem**。便携版解压后双击 **`LMem.exe`**。从源码启动时，Windows 双击 **`LMem桌面版.bat`**，macOS / Linux 安装后运行 `lmem-desktop`。
-3. **试用。** 在 **总览** 点击 **离线试用**，在临时内存体验保存和搜索。要保存自己的内容，点击 **记录一条记忆** 和 **保存笔记**，再到 **记忆库** 搜索关键词。
+**[下载源码 ZIP](https://github.com/qfsfy/lmem-longmemeval/archive/refs/heads/main.zip)** · [各平台安装](#源码与-wheel) · [构建 Windows 安装包](#构建和验证)
 
-Windows 构建会在指定目录生成 `lmem-0.2.1-windows-x64-setup.exe`、`lmem-0.2.1-windows-x64-portable.zip` 和 SHA-256 清单。原生窗口使用系统 WebView2，窗口不可用时回退浏览器。
+1. **启动 LMem。** Windows 从源码双击 `LMem桌面版.bat`，或从已解压的便携目录打开 `LMem.exe`。安装版可从开始菜单打开。macOS / Linux 安装后运行 `lmem-desktop`。
+2. **离线试用。** 在 **总览** 点击 **离线试用**，用临时内存体验保存和搜索。
+3. **保存笔记。** 点击 **记录一条记忆 → 保存笔记**，再到 **记忆库** 搜索关键词。保存时会自动启动当前空间。
 
-需要 Gradio 网页界面时，构建时追加 `--windows-web-ui` 生成 `lmem-0.2.1-windows-x64-setup-with-web.exe`。向导会显示依赖与离线状态，勾选网页界面后才在安装目录展开独立的 Python 和 Gradio 环境。两个界面默认共用同一份配置和记忆库。[可选组件与依赖](docs/安装部署.md#可选组件与依赖)
-
-保存笔记会自动启动当前记忆空间。配置生成模型后，系统可以根据检索证据作答。生成服务不可用时，界面会标明状态并提供检索证据。
-
-![在 LMem 记忆库中用关键词找到刚保存的一条笔记](docs/assets/lmem-first-note.png)
+<p align="center">
+  <img src="docs/assets/lmem-first-note.png" width="680" alt="在 LMem 记忆库用关键词查找刚保存的笔记">
+</p>
 
 ## 能力
 
@@ -31,6 +33,8 @@ Windows 构建会在指定目录生成 `lmem-0.2.1-windows-x64-setup.exe`、`lme
 | 使用多种入口 | 桌面、CLI、MCP、REST 和 Gradio 复用记忆内核。指向同一份配置和空间即可共享数据库。 |
 
 **数据与模型。** SQLite 和监听数据留在本机。启用外部模型或嵌入服务时，系统按配置向该服务发送用于抽取、检索或作答的内容。助手自动监听由使用者开启。[使用说明书](docs/使用说明书.md)
+
+配置生成模型后，LMem 可根据检索证据作答。生成服务不可用时，界面会标明状态并提供检索证据。
 
 ## 实验结果
 
@@ -140,10 +144,15 @@ python scripts/check_wheel_install.py --wheel-dir dist/release-build
 在 Windows x64 上可额外构建安装版和便携版。准备与构建 Python 相同主次版本的官方 x64 嵌入式 Python ZIP，以及 Inno Setup 的 `ISCC.exe`，将下面的路径替换为本机路径。
 
 ~~~powershell
-python scripts/build_release.py --windows --embedded-python "C:\tools\python-embed-amd64.zip" --iscc "C:\tools\Inno Setup 6\ISCC.exe" --output dist/windows-build
+python scripts/build_release.py --windows `
+  --embedded-python "C:\tools\python-embed-amd64.zip" `
+  --iscc "C:\tools\Inno Setup 6\ISCC.exe" `
+  --output dist/windows-build
 ~~~
 
-构建带可选 Gradio 环境的安装器时追加 `--windows-web-ui`。构建阶段准备两个运行环境，目标机安装时直接从 EXE 展开选中的组件。
+Windows 10/11 x64 构建生成 `lmem-0.2.1-windows-x64-setup.exe`、`lmem-0.2.1-windows-x64-portable.zip` 和 SHA-256 清单。原生窗口使用系统 WebView2，窗口不可用时回退浏览器。
+
+追加 `--windows-web-ui` 可构建 `lmem-0.2.1-windows-x64-setup-with-web.exe`。向导会显示依赖和离线状态，勾选网页界面后才展开独立的 Python 和 Gradio 环境。两种界面默认共用配置和记忆库。[可选组件与依赖](docs/安装部署.md#可选组件与依赖)
 
 ## 文档
 
