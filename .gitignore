@@ -6,6 +6,7 @@ build/
 dist/
 .venv/
 .pytest_cache/
+.ruff_cache/
 
 # 运行产物与数据
 runs/
@@ -17,6 +18,8 @@ data/longmemeval/*.jsonl
 
 # 密钥
 .env
+.env.*
+!.env.example
 reference/
 runs/
 .models/
@@ -58,6 +61,8 @@ deliverables/lmem-clean-*/
 !/tests/test_working_memory.py
 !/tests/test_desktop_first_use.py
 !/tests/test_release_sources.py
+!/tests/test_network_security.py
+!/tests/test_api_validation.py
 /reports/
 /research/
 /deliverables/
@@ -92,3 +97,24 @@ deliverables/lmem-clean-*/
 /艾拉语音包/
 /integrations/
 /examples/
+
+# Local project defense delivery bundle
+/LMem-结项答辩交付包.zip
+/LMem-结项交付包-轻量版.zip
+/LMem-结项答辩交付包/
+/LMem-结项交付包/
+
+# Local research scripts depend on unpublished readers and evaluation data.
+/scripts/audit_competition_rescue.py
+/scripts/bench/audit_competition_evidence.py
+/scripts/bench/audit_memory_submission.py
+/scripts/bench/build_memory_review.py
+/scripts/bench/compare_memory_scores.py
+/scripts/compare_archive_readers.py
+/scripts/competition_quantity.py
+/scripts/competition_rescue.py
+/scripts/run_memory_submission.py
+
+# User data created by the documented quick starts.
+/state/
+/demo-state/

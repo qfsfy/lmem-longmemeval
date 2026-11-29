@@ -3,7 +3,7 @@ setlocal DisableDelayedExpansion
 chcp 65001 >nul
 set PYTHONIOENCODING=utf-8
 title LMem Desktop (Endfield UI)
-cd /d "%~dp0"
+cd /d "%~dp0" || exit /b 1
 if not exist .venv\Scripts\python.exe (
   echo [First run] Installing dependencies...
   call scripts\install.bat --with-agent --with-desktop

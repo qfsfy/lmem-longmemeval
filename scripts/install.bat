@@ -52,10 +52,11 @@ if not exist ".venv\Scripts\python.exe" (
   echo [1/3] Creating .venv ...
   python -m venv .venv || goto error
 )
-".venv\Scripts\python.exe" -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 'Python 3.10 or later is required')" || goto error
+".venv\Scripts\python.exe" -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 'Python 3.11 or later is required')" || goto error
 set "INSTALL_TARGET=."
 if defined EXTRAS set "INSTALL_TARGET=.[%EXTRAS:~0,-1%]"
 echo [2/3] Installing %INSTALL_TARGET% from pyproject.toml ...
+".venv\Scripts\python.exe" -m pip install --upgrade "pip>=26.2" || goto error
 ".venv\Scripts\python.exe" -m pip install -e "%INSTALL_TARGET%" || goto error
 
 if defined GPU_EMBED call :gpu

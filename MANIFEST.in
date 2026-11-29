@@ -1,16 +1,18 @@
-include README.md LICENSE pyproject.toml MANIFEST.in .env.example .gitignore .gitattributes
-include run.py run.bat run.sh LMem桌面版.bat 启动记忆系统.bat
+include README.md SECURITY.md THIRD_PARTY_NOTICES.md LICENSE pyproject.toml MANIFEST.in .env.example .gitignore .gitattributes
+include run.py run.bat run.sh start_desktop.bat start_web.bat
 recursive-include src/lmem *.py
 recursive-include src/lmem/webui *.html *.css *.js *.mjs *.svg
 recursive-include src/lmem/schemas *.json
 include src/lmem/presets/bge16.json
 include src/lmem/assets/lmem.ico
 include src/lmem/assets/lmem-isla.ico src/lmem/assets/isla-avatar.png
+include src/lmem/assets/lmem-isla-v2.ico src/lmem/assets/isla-avatar-v2.png
 recursive-include src/lmem/assets/fonts *.ttf OFL-Saira.txt
 recursive-include systems *.py
 include docs/安装部署.md docs/使用说明书.md docs/统一JSON配置.md docs/记忆空间与隔离.md docs/架构设计文档.md docs/接口文档.md
 include docs/项目架构与短板.md docs/信息更新调研与验证.md docs/时间状态更新实测.md
 include docs/助手跨会话验收.md docs/记忆类型实验.md
+include docs/release-audit-2026-11-29.md
 include docs/项目架构总览.svg docs/信息更新链路.svg
 include configs/default.yaml configs/lmem.example.json
 include scripts/build_release.py scripts/check_wheel_install.py scripts/install.bat scripts/install.sh
@@ -34,10 +36,18 @@ prune research
 prune reports
 prune deliverables
 prune tests
+include tests/test_api_validation.py tests/test_assistant_onboarding.py tests/test_attribution_and_derived.py tests/test_bitemporal_queries.py
+include tests/test_bounded_evidence.py tests/test_desktop_first_use.py tests/test_dialogue_retrieval.py
+include tests/test_extraction_cooldown.py tests/test_fused_excerpts.py tests/test_host_lookup.py
+include tests/test_host_memory_hooks.py tests/test_host_recall.py tests/test_memory_types.py
+include tests/test_network_security.py tests/test_product_oracle_eval.py tests/test_reader_grounding.py
+include tests/test_release_sources.py tests/test_source_excerpt_channel.py tests/test_typed_memory_interfaces.py
+include tests/test_verification_strategy.py tests/test_working_memory.py tests/test_write_identity.py
 prune .zcode
 prune tts-assets
 prune 艾拉语音包
 prune 答辩材料
 prune .models
 prune .tools
+exclude src/lmem/pipeline/competition_reader.py src/lmem/pipeline/v82_reader.py
 global-exclude *.py[cod] __pycache__ *.sqlite3 *.sqlite3-wal *.sqlite3-shm *.gguf *.log .env

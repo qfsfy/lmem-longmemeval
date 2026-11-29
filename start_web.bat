@@ -2,7 +2,7 @@
 setlocal DisableDelayedExpansion
 set "PYTHONIOENCODING=utf-8"
 chcp 65001 >nul
-cd /d "%~dp0"
+cd /d "%~dp0" || exit /b 1
 if not exist ".venv\Scripts\python.exe" (
   call scripts\install.bat --with-web --with-agent
   if errorlevel 1 exit /b 1

@@ -19,26 +19,20 @@ import sys
 import sysconfig
 import tarfile
 import tempfile
+import tomllib
 import zipfile
 
-try:
-    import tomllib
-except ImportError:  # Python 3.10
-    import tomli as tomllib
-
+LAUNCHERS = frozenset({"run.py", "run.bat", "run.sh", "start_desktop.bat", "start_web.bat"})
 ROOT_FILES = frozenset({
-    "README.md", "LICENSE", "pyproject.toml", "MANIFEST.in", ".env.example",
-    ".gitignore", ".gitattributes", "run.py", "run.bat", "run.sh",
-    "LMem桌面版.bat", "启动记忆系统.bat",
-})
+    "README.md", "SECURITY.md", "THIRD_PARTY_NOTICES.md", "LICENSE", "pyproject.toml",
+    "MANIFEST.in", ".env.example", ".gitignore", ".gitattributes",
+}) | LAUNCHERS
 BENCH_SCRIPTS = frozenset({"benchmark_working_memory.py", "benchmark_product_oracle.py",
                            "benchmark_archive_reader.py", "oracle_frozen_embeddings.py"})
 SCRIPTS = frozenset({
     "build_release.py", "check_wheel_install.py", "install.bat", "install.sh",
     "start_embed_server.bat", "start_embed8b_server.bat", "start_local_server.bat",
     "benchmark_semantic_updates.py", "benchmark_glm_updates.py",
-    "audit_input_oracle.py", "audit_source_context.py", "smoke_input_oracle.py",
-    "sanitize_transcript_fixture.py",
 }) | BENCH_SCRIPTS
 WINDOWS_SOURCES = frozenset({"launcher.cs", "lmem-cli.cmd", "lmem-web.cmd", "setup.iss", "WINDOWS-QUICKSTART.txt"})
 BENCH_SOURCES = frozenset({"build_competition_evidence.py", "audit_typed_memory.py"})
@@ -93,14 +87,15 @@ BLOCKED_DIRS = frozenset({
 })
 MAX_FILE_BYTES = 2 * 1024 * 1024
 REQUIRED_FILES = frozenset({
-    "pyproject.toml", "MANIFEST.in", "README.md", "LICENSE",
+    "pyproject.toml", "MANIFEST.in", "README.md", "LICENSE", "SECURITY.md",
+    "THIRD_PARTY_NOTICES.md",
     "src/lmem/__init__.py", "src/lmem/settings.py",
     "src/lmem/schemas/config.schema.json", "configs/lmem.example.json",
     "src/lmem/presets/bge16.json", "src/lmem/memory/context_slices.py",
     "src/lmem/assets/fonts/OFL-Saira.txt",
     "src/lmem/assets/fonts/Saira-w112-400.ttf", "src/lmem/webui/index.html",
     "scripts/build_release.py", "scripts/check_wheel_install.py",
-}) | {f"src/lmem/assets/{name}" for name in BRAND_ASSETS} | {
+}) | LAUNCHERS | {f"src/lmem/assets/{name}" for name in BRAND_ASSETS} | {
     f"scripts/windows/{name}" for name in WINDOWS_SOURCES} | {
     f"scripts/bench/{name}" for name in BENCH_SOURCES} | PUBLIC_EVIDENCE | {
     f"scripts/{name}" for name in BENCH_SCRIPTS} | {"docs/助手跨会话验收.md", "docs/记忆类型实验.md"}
@@ -320,6 +315,7 @@ def build_windows(staging: Path, built: Path, wheel: Path, prefix: str, version:
 
     templates = staging / "scripts" / "windows"
     shutil.copy2(staging / "LICENSE", payload / "LICENSE.txt")
+    shutil.copy2(staging / "THIRD_PARTY_NOTICES.md", payload / "THIRD_PARTY_NOTICES.md")
     for name in ("lmem-cli.cmd", "WINDOWS-QUICKSTART.txt"):
         shutil.copy2(templates / name, payload / name)
     icon = staging / "src" / "lmem" / "assets" / "lmem-isla-v2.ico"

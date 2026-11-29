@@ -296,7 +296,8 @@ class ZhipuEmbedder(_ClosableEmbedder):
         self._init_cache(cache_path)
 
     def _hash(self, text: str) -> str:
-        return hashlib.md5((self.name + "\x00" + text).encode("utf-8")).hexdigest()
+        cache_key = (self.name + "\x00" + text).encode("utf-8")
+        return hashlib.md5(cache_key, usedforsecurity=False).hexdigest()
 
     def _embed_remote(self, texts: list[str]) -> list[list[float]]:
         # D4：GPU 嵌入服务冷启动/槽位争用偶发超时——首次快速重试一次再进退避
@@ -386,8 +387,8 @@ class LlamaCppEmbedder(_ClosableEmbedder):
         self._init_cache(cache_path)
 
     def _hash(self, side: str, text: str) -> str:
-        return hashlib.md5((self.name + "\x00" + side + "\x00" + text)
-                           .encode("utf-8")).hexdigest()
+        cache_key = (self.name + "\x00" + side + "\x00" + text).encode("utf-8")
+        return hashlib.md5(cache_key, usedforsecurity=False).hexdigest()
 
     def _embed_remote(self, texts: list[str]) -> list[list[float]]:
         # D4：GPU 冷启动/槽位争用偶发超时——首次快速重试一次再进退避
@@ -448,13 +449,12 @@ class LlamaCppEmbedder(_ClosableEmbedder):
 
 def embed_server_alive(url: str | None = None, timeout: float = 1.5) -> bool:
     """探测本地 GPU 嵌入服务（llama.cpp --embedding, 端口 8322）是否在线。"""
-    import os
-    import urllib.request
+    import httpx
+
     base = url or os.environ.get("LLAMACPP_EMBED_URL", "http://127.0.0.1:8322")
     try:
-        with urllib.request.urlopen(base.rstrip("/").removesuffix("/v1") + "/health",
-                                    timeout=timeout) as response:
-            return response.status == 200
+        response = httpx.get(base.rstrip("/").removesuffix("/v1") + "/health", timeout=timeout)
+        return response.status_code == 200
     except Exception:
         return False
 

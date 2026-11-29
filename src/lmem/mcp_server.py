@@ -68,50 +68,54 @@ class SearchWhitelist:
         self.capacity = capacity
         self.ttl_s = ttl_s
         self._entries: dict[str, dict] = {}   # 有序：最早在前
-        self._touched: set[tuple[str, str]] = set()
+        self._lock = threading.Lock()
 
     def put(self, ordered_ids: list[str]) -> str:
         import secrets as _secrets
         import time as _time
         sid = "sr-" + _secrets.token_hex(8)
-        self._entries[sid] = {"ids": list(ordered_ids), "created_at": _time.time()}
-        while len(self._entries) > self.capacity:     # LRU 淘汰最旧
-            self._entries.pop(next(iter(self._entries)))
+        with self._lock:
+            self._entries[sid] = {"ids": list(ordered_ids), "created_at": _time.monotonic(),
+                                  "touched": set()}
+            while len(self._entries) > self.capacity:
+                self._entries.pop(next(iter(self._entries)))
         return sid
 
     def get(self, search_id: str) -> list[str] | None:
+        with self._lock:
+            entry = self._get_locked(search_id)
+            return list(entry["ids"]) if entry is not None else None
+
+    def _get_locked(self, search_id: str) -> dict | None:
         import time as _time
         entry = self._entries.get(search_id)
         if entry is None:
             return None
-        if _time.time() - entry["created_at"] > self.ttl_s:
-            self._entries.pop(search_id, None)
+        if _time.monotonic() - entry["created_at"] > self.ttl_s:
+            del self._entries[search_id]
             return None
-        return entry["ids"]
+        return entry
 
     def touch(self, memory, search_id: str, card_ids: list[str]) -> dict:
         ids = list(dict.fromkeys(card_ids))[:20] if card_ids else []
-        allowed = self.get(search_id)
         out = {"touched": 0, "already_touched": 0, "rejected": 0, "unknown": 0}
-        if allowed is None:
-            out["rejected"] = len(ids)
-            out["reason"] = "unknown_or_expired_search_id"
-            return out
-        subset = [i for i in ids if i in set(allowed)]
-        out["rejected"] = len(ids) - len(subset)
-        fresh, seen_again = [], 0
-        for cid in subset:
-            if (search_id, cid) in self._touched:
-                seen_again += 1
-            else:
-                fresh.append(cid)
-        out["already_touched"] = seen_again
-        if fresh:
-            res = memory.store.touch(fresh)
-            out["touched"] = res["touched"]
-            out["unknown"] = res["unknown"]
-            for cid in fresh:
-                self._touched.add((search_id, cid))
+        with self._lock:
+            entry = self._get_locked(search_id)
+            if entry is None:
+                out["rejected"] = len(ids)
+                out["reason"] = "unknown_or_expired_search_id"
+                return out
+            allowed = set(entry["ids"])
+            confirmed = entry["touched"]
+            subset = [cid for cid in ids if cid in allowed]
+            fresh = [cid for cid in subset if cid not in confirmed]
+            out["rejected"] = len(ids) - len(subset)
+            out["already_touched"] = len(subset) - len(fresh)
+            if fresh:
+                res = memory.store.touch(fresh)
+                out["touched"] = res["touched"]
+                out["unknown"] = res["unknown"]
+                confirmed.update(fresh)
         return out
 
 

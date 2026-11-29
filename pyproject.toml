@@ -1,30 +1,36 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=84.1.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "lmem"
-version = "0.2.1"
+version = "0.2.2"
 description = "Portable long-interaction memory middleware with shared JSON configuration and offline fallback"
 readme = "README.md"
-requires-python = ">=3.10"
-license = { text = "MIT" }
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 dependencies = [
     "openai>=1.40",
     "pydantic>=2.7",
     "PyYAML>=6.0",
     "numpy>=1.24",
     "httpx>=0.27",
-    "tomli>=2.0; python_version < '3.11'",
+    "certifi>=2026.10.19",
 ]
 
 [project.optional-dependencies]
-ui = ["gradio>=4.40"]
-mcp = ["mcp>=1.0,<2"]
-api = ["fastapi>=0.110", "uvicorn>=0.29"]
-desktop = ["pywebview>=5.0", "mcp>=1.0,<2"]
-embeddings = ["fastembed>=0.3", "onnxruntime>=1.17", "tokenizers>=0.19"]
-dev = ["build>=1.2", "tomli>=2.0; python_version < '3.11'"]
+# Security floors are intentional: older UI/embedding versions cap Pillow below
+# the repaired release. Keep these bounds when updating optional dependencies.
+ui = [
+    "gradio>=6.32.0,<7", "Pillow>=13.0.0", "filelock>=4.2.1", "Brotli>=1.2.1",
+    "opentelemetry-api>=1.45.2", "starlette>=1.3.1", "python-multipart>=0.0.31",
+]
+mcp = ["mcp>=1.30.0,<2", "starlette>=1.3.1", "python-multipart>=0.0.31", "PyJWT>=2.15.0"]
+api = ["fastapi>=0.146.0", "uvicorn>=0.29", "opentelemetry-api>=1.45.2", "starlette>=1.3.1"]
+desktop = ["pywebview>=5.0", "mcp>=1.30.0,<2", "starlette>=1.3.1", "python-multipart>=0.0.31", "PyJWT>=2.15.0"]
+embeddings = ["fastembed>=0.9.1,<1", "onnxruntime>=1.17", "tokenizers>=0.19", "Pillow>=13.0.0", "filelock>=4.2.1"]
+dev = ["build>=1.2", "pytest>=9.0.3"]
 
 [project.scripts]
 lmem = "lmem.cli:main"

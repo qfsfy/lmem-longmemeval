@@ -327,11 +327,7 @@ class MemoryStore:
           forget_request_id/forgotten_at）。
         - 新卡：utility 缺省填 confidence，last_accessed 缺省填 observed_at。
         """
-        def _op() -> str:
-            with self._lock:
-                return self._add_card_locked(card)
-        # Bug1①：写入风暴持锁时（>busy_timeout）有界重试至锁释放，不裸抛丢写入
-        return _retry_on_locked(_op)
+        return self.write_txn(lambda: self._add_card_locked(card))
 
     def _add_card_locked(self, card: MemoryCard) -> str:
         card = normalize_card_dates(card)
@@ -362,11 +358,9 @@ class MemoryStore:
             if blocked:
                 self.conn.executemany("UPDATE forget_tombstones SET revive_attempts=revive_attempts+1 "
                                       "WHERE fact_key=?", blocked)
-                self.commit_write()
                 return "skipped_tombstone"
             self.conn.executemany("UPDATE forget_tombstones SET relearned_at=? WHERE fact_key=?",
                                   [(_now_ts(), matched) for matched in matches])
-            self.commit_write()
 
         if card.utility is None:
             card.utility = card.confidence
@@ -385,7 +379,6 @@ class MemoryStore:
             f"ON CONFLICT(id) DO UPDATE SET {assignments}",
             card.to_row(),
         )
-        self.commit_write()
         self._dirty = True
         return "updated" if existed else "inserted"
 
@@ -802,7 +795,7 @@ class MemoryStore:
                      request_text if not strict and (store_text or os.environ.get(
                          "LMEM_FORGET_AUDIT_REQUEST_TEXT") == "1") else None),
                 )
-                self.conn.commit()
+                self.commit_write()
         _retry_on_locked(_op)   # 评审：forget 链在写入风暴下同样不得裸抛丢写入
 
     def insert_forget_request_status(self, request_text: str, request_type: str,
@@ -826,7 +819,7 @@ class MemoryStore:
                     "UPDATE forget_requests SET status=?, decided_at=?, error_class=? "
                     "WHERE request_id=?",
                     (status, _now_ts(), error_class, request_id))
-                self.conn.commit()
+                self.commit_write()
         _retry_on_locked(_op)
 
     def insert_forget_plan(self, plan_hash: str, request_id: str,
@@ -837,7 +830,7 @@ class MemoryStore:
                     "INSERT OR REPLACE INTO forget_plans VALUES(?,?,?,?,?,?,?)",
                     (plan_hash, request_id, _now_ts(), expires_at,
                      json.dumps(selected_ids, ensure_ascii=False), "pending", ""))
-                self.conn.commit()
+                self.commit_write()
         _retry_on_locked(_op)
 
     def mark_plan(self, plan_hash: str, status: str, approval_hash: str = "") -> None:
@@ -846,7 +839,7 @@ class MemoryStore:
                 self.conn.execute(
                     "UPDATE forget_plans SET status=?, approval_hash=? "
                     "WHERE plan_hash=?", (status, approval_hash, plan_hash))
-                self.conn.commit()
+                self.commit_write()
         _retry_on_locked(_op)
 
     def apply_forget(self, request_id: str, card_ids: list[str],

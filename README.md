@@ -4,17 +4,23 @@
 <h1 align="center">LMem · 长交互式 AI 记忆系统</h1>
 <p align="center">为 Codex、Claude Code 和自建助手提供可追溯的跨会话记忆</p>
 <p align="center">
+  <a href="https://github.com/qfsfy/lmem-longmemeval/actions/workflows/ci.yml"><img src="https://github.com/qfsfy/lmem-longmemeval/actions/workflows/ci.yml/badge.svg" alt="构建、回归与依赖审计"></a>
+  <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&amp;logoColor=white" alt="Python 3.11+">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/Code-MIT-2f855a" alt="源代码使用 MIT 许可证"></a>
+</p>
+<p align="center">
   <a href="#下载与启动">快速上手</a> ·
   <a href="#接入-ai-助手">接入助手</a> ·
   <a href="#实验结果">实验结果</a> ·
-  <a href="docs/接口文档.md">接口文档</a>
+  <a href="docs/接口文档.md">接口文档</a> ·
+  <a href="docs/release-audit-2026-11-29.md">发布审查</a>
 </p>
 
 ## 下载与启动
 
 **[下载源码 ZIP](https://github.com/qfsfy/lmem-longmemeval/archive/refs/heads/main.zip)** · [各平台安装](#源码与-wheel) · [构建 Windows 安装包](#构建和验证)
 
-1. **启动 LMem。** Windows 从源码双击 `LMem桌面版.bat`，或从已解压的便携目录打开 `LMem.exe`。安装版可从开始菜单打开。macOS / Linux 安装后运行 `lmem-desktop`。
+1. **启动 LMem。** Windows 从源码双击 `start_desktop.bat`，或从已解压的便携目录打开 `LMem.exe`。安装版可从开始菜单打开。macOS / Linux 安装后运行 `lmem-desktop`。
 2. **离线试用。** 在 **总览** 点击 **离线试用**，用临时内存体验保存和搜索。
 3. **保存笔记。** 点击 **记录一条记忆 → 保存笔记**，再到 **记忆库** 搜索关键词。保存时会自动启动当前空间。
 
@@ -91,11 +97,11 @@ curl -X POST http://127.0.0.1:8000/memory/search \
   -d '{"query":"jasmine tea","k":5}'
 ~~~
 
-配置 `LMEM_API_TOKEN` 后，业务请求需携带 `Authorization: Bearer <token>`。服务默认校验本机 Host。Python 接口、时间查询、遗忘及证据字段见 [接口文档](docs/接口文档.md)。
+配置 `LMEM_API_TOKEN` 后，业务请求需携带 `Authorization: Bearer <token>`。非回环地址启动 REST 必须配置令牌；Host 校验用于防 DNS 重绑定，不能代替鉴权。Gradio 对外监听或使用 `--share` 时，必须设置独立的 `LMEM_UI_USERNAME` 和 `LMEM_UI_PASSWORD`。部署边界见 [安全说明](SECURITY.md)，接口字段见 [接口文档](docs/接口文档.md)。
 
 ## 源码与 wheel
 
-源码与 wheel 安装依赖 Python 3.10+。首次安装需获取 pip 依赖，已有本地依赖包时可完全离线安装。[各平台安装与离线安装](docs/安装部署.md)
+源码与 wheel 安装依赖 **Python 3.11+**。本次发布审查提高了最低版本，以使用已修复的图片处理和文件锁依赖；旧 Python 3.10 环境需要先升级。首次安装需获取 pip 依赖，已有本地依赖包时可完全离线安装。[各平台安装与离线安装](docs/安装部署.md)
 
 ~~~sh
 git clone https://github.com/qfsfy/lmem-longmemeval.git
@@ -104,7 +110,7 @@ cd lmem-longmemeval
 
 | 系统 | 源码安装 | 打开桌面 |
 | --- | --- | --- |
-| Windows | `scripts\install.bat --with-agent --with-desktop --with-web` | 双击 `LMem桌面版.bat` |
+| Windows | `scripts\install.bat --with-agent --with-desktop --with-web` | 双击 `start_desktop.bat` |
 | macOS / Linux | `bash scripts/install.sh --with-agent --with-web` | `.venv/bin/lmem-desktop --config ./state/lmem.json` |
 
 也可在虚拟环境用 `python -m pip install` 安装已有的 wheel，按需选择 `mcp,api,desktop,ui` 依赖组。安装 `ui` 后可用 `lmem serve --no-api` 打开 Gradio。要同时开启 REST，可安装 `ui,api` 后运行 `lmem serve`。桌面无法打开原生窗口时会回退到系统浏览器。
@@ -114,6 +120,39 @@ cd lmem-longmemeval
 ~~~sh
 lmem --config ./demo-state/lmem.json --llm mock --embed none demo
 ~~~
+
+### 英文运行入口
+
+| 用途 | 源码运行入口 |
+| --- | --- |
+| Windows 桌面 | `start_desktop.bat` |
+| Windows 网页界面 | `start_web.bat` |
+| CLI | Windows：`run.bat`；macOS / Linux：`bash run.sh`；通用：`python run.py` |
+| 安装依赖 | `scripts/install.bat` / `bash scripts/install.sh` |
+| 构建发布包 | `python scripts/build_release.py` |
+| 独立安装验收 | `python scripts/check_wheel_install.py` |
+
+原中文启动脚本已更名，已有快捷方式请更新目标。网页界面需要 `ui` 依赖组，CLI 和桌面命令详见 [安装部署](docs/安装部署.md)。
+
+## 项目结构
+
+```text
+lmem-longmemeval/
+├── src/lmem/           # 入口、配置与记忆领域模块
+│   ├── memory/        # 存储、来源、时间语义、遗忘与检索
+│   ├── listener/      # 助手监听、队列、Hook 与会话适配
+│   ├── llm/           # 模型连接与请求处理
+│   ├── pipeline/      # 兼容接口与证据生成流程
+│   ├── evals/         # 评测适配
+│   └── webui/, ui/    # 桌面网页资源与 Gradio 界面
+├── systems/           # 共享运行内核、索引、写入与评测实现
+├── scripts/           # 安装、构建、验收和基准脚本
+├── tests/             # 发布回归测试
+├── configs/           # 无密钥的配置示例
+└── docs/              # 使用、架构、实验及发布审查文档
+```
+
+`lmem` 与 `systems` 一起安装进 wheel。源码包按白名单收集；模型、用户数据库、原始会话、本地答辩交付副本和未发布研究脚本不进入发行包。[架构与已知短板](docs/项目架构与短板.md)
 
 ## 配置与维护
 
@@ -134,7 +173,9 @@ Windows 安装版与便携版默认使用同一份 `%LOCALAPPDATA%\lmem` 用户�
 ### 构建和验证
 
 ~~~sh
-python -m pip install -e ".[dev,mcp,api]"
+python -m pip install --upgrade "pip>=26.2"
+python -m pip install -e ".[dev,mcp,api,ui]"
+python -m pytest -q tests
 python scripts/build_release.py --output dist/release-build
 python scripts/check_wheel_install.py --wheel-dir dist/release-build
 ~~~
@@ -150,9 +191,9 @@ python scripts/build_release.py --windows `
   --output dist/windows-build
 ~~~
 
-Windows 10/11 x64 构建生成 `lmem-0.2.1-windows-x64-setup.exe`、`lmem-0.2.1-windows-x64-portable.zip` 和 SHA-256 清单。原生窗口使用系统 WebView2，窗口不可用时回退浏览器。
+Windows 10/11 x64 构建生成 `lmem-0.2.2-windows-x64-setup.exe`、`lmem-0.2.2-windows-x64-portable.zip` 和 SHA-256 清单。原生窗口使用系统 WebView2，窗口不可用时回退浏览器。
 
-追加 `--windows-web-ui` 可构建 `lmem-0.2.1-windows-x64-setup-with-web.exe`。向导会显示依赖和离线状态，勾选网页界面后才展开独立的 Python 和 Gradio 环境。两种界面默认共用配置和记忆库。[可选组件与依赖](docs/安装部署.md#可选组件与依赖)
+追加 `--windows-web-ui` 可构建 `lmem-0.2.2-windows-x64-setup-with-web.exe`。向导会显示依赖和离线状态，勾选网页界面后才展开独立的 Python 和 Gradio 环境。两种界面默认共用配置和记忆库。[可选组件与依赖](docs/安装部署.md#可选组件与依赖)
 
 ## 文档
 
@@ -162,5 +203,6 @@ Windows 10/11 x64 构建生成 `lmem-0.2.1-windows-x64-setup.exe`、`lmem-0.2.1-
 | 安装、服务、数据迁移 | [安装部署](docs/安装部署.md) · [统一 JSON 配置](docs/统一JSON配置.md) |
 | 数据模型、来源和检索链路 | [架构设计](docs/架构设计文档.md) · [项目架构与短板](docs/项目架构与短板.md) |
 | 评测设置与局限 | [记忆类型实验](docs/记忆类型实验.md) |
+| 安全边界、素材许可与发布验收 | [安全说明](SECURITY.md) · [第三方材料](THIRD_PARTY_NOTICES.md) · [最终审查](docs/release-audit-2026-11-29.md) |
 
-源代码使用 [MIT 许可证](LICENSE)。项目头像为《可塑性记忆》艾拉的 AI 生成非官方二创。
+源代码使用 [MIT 许可证](LICENSE)。字体和第三方依赖遵循各自许可。项目头像为《可塑性记忆》艾拉的 AI 生成非官方二创，按团队内部使用范围保留。[第三方材料说明](THIRD_PARTY_NOTICES.md)

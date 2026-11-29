@@ -156,11 +156,12 @@ def check_llm(protocol: str, base_url: str | None, api_key: str | None,
 
 def check_embed(url: str = "http://127.0.0.1:8322", timeout: float = 2.0) -> EndpointHealth:
     """本地 GPU 嵌入服务探活（/health）。"""
-    import urllib.request
+    import httpx
+
     try:
-        r = urllib.request.urlopen(url.rstrip("/").removesuffix("/v1") + "/health",
-                                   timeout=timeout)
-        return EndpointHealth(status="ok", http_code=r.status, backend="embed",
+        response = httpx.get(url.rstrip("/").removesuffix("/v1") + "/health", timeout=timeout)
+        response.raise_for_status()
+        return EndpointHealth(status="ok", http_code=response.status_code, backend="embed",
                               detail=url)
     except Exception as e:  # noqa: BLE001
         return EndpointHealth(status="network_error", detail=str(e)[:80],

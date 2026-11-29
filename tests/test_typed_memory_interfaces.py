@@ -1,10 +1,13 @@
 import asyncio
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
 from lmem.agent_api import create_app
-from lmem.mcp_server import _serve_mcp
+from lmem.mcp_server import SearchWhitelist, _serve_mcp
 from lmem.runtime import RuntimeConfig
 from lmem.settings import ConfigValidationError, validate_document
 
@@ -35,6 +38,46 @@ class MemoryStub:
 
     def close(self):
         pass
+
+
+def test_search_confirmation_touches_each_result_once_under_concurrency():
+    whitelist = SearchWhitelist(capacity=1)
+    first_write = threading.Event()
+    finish_write = threading.Event()
+    retry_started = threading.Event()
+    retry_finished = threading.Event()
+    writes = []
+
+    def touch(ids):
+        writes.append(ids)
+        first_write.set()
+        assert finish_write.wait(3)
+        return {"touched": len(ids), "unknown": 0}
+
+    memory = SimpleNamespace(store=SimpleNamespace(touch=touch))
+    search_id = whitelist.put(["card"])
+
+    def retry():
+        retry_started.set()
+        result = whitelist.touch(memory, search_id, ["card"])
+        retry_finished.set()
+        return result
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(whitelist.touch, memory, search_id, ["card"])
+        try:
+            assert first_write.wait(3)
+            second = pool.submit(retry)
+            assert retry_started.wait(3)
+            retry_finished.wait(0.1)
+        finally:
+            finish_write.set()
+        assert first.result()["touched"] == 1
+        assert second.result()["already_touched"] == 1
+    assert writes == [["card"]]
+    new_search_id = whitelist.put(["card"])
+    assert whitelist.touch(memory, search_id, ["card"])["rejected"] == 1
+    assert whitelist.touch(memory, new_search_id, ["card"])["touched"] == 1
 
 
 def test_typed_memory_config_defaults_off_and_enables_the_kernel():

@@ -25,13 +25,14 @@ done
 
 echo '[1/3] Creating .venv if needed ...'
 [[ -x .venv/bin/python ]] || python3 -m venv .venv
-.venv/bin/python -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 'Python 3.10 or later is required')"
+.venv/bin/python -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 'Python 3.11 or later is required')"
 target='.'
 if ((${#extras[@]})); then
   extra_list=$(IFS=,; echo "${extras[*]}")
   target=".[$extra_list]"
 fi
 echo "[2/3] Installing $target from pyproject.toml ..."
+.venv/bin/python -m pip install --upgrade 'pip>=26.2'
 .venv/bin/python -m pip install -e "$target"
 
 if "$gpu_embed"; then
@@ -42,7 +43,7 @@ if "$gpu_embed"; then
       'https://hf-mirror.com/Qwen/Qwen3-Embedding-4B-GGUF/resolve/main/Qwen3-Embedding-4B-Q8_0.gguf'
     .venv/bin/python -c "from pathlib import Path; p=Path('.models/qwen3-embedding-4b-q8_0.gguf.tmp'); f=p.open('rb'); magic=f.read(4); f.close(); assert magic == b'GGUF', 'Invalid GGUF download'; p.replace(p.with_suffix(''))"
   fi
-  echo 'Install a llama.cpp build for your platform separately; see docs/命令手册.md.'
+  echo 'Install a llama.cpp build for your platform separately; see docs/使用说明书.md.'
   echo 'This script does not install a Linux/macOS GPU server.'
 fi
 if "$download_data"; then

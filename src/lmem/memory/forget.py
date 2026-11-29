@@ -25,6 +25,7 @@ import hashlib
 import json
 import re
 import secrets
+import threading
 import time
 from typing import Optional
 
@@ -145,6 +146,7 @@ class ForgetService:
         self._now = now_fn or (lambda: time.time())
         # 确认 token 状态只在内存（进程重启后旧 token 失效，design §6.6）
         self._plans: dict[str, dict] = {}
+        self._plan_lock = threading.Lock()
 
     # ------------------------------------------------------------ 候选召回
     def gather_candidates(self, request: str) -> list[MemoryCard]:
@@ -320,12 +322,12 @@ class ForgetService:
 
         sel_sorted = sorted(selected, key=lambda s: s.id)
         sel_ids = [s.id for s in sel_sorted]
+        request_id = "fr-" + secrets.token_hex(8)         # 计划期即定，审计链闭合
         plan_hash = hashlib.sha256(
             canonical_json({"request_sha256": hashlib.sha256(
                 request.encode("utf-8")).hexdigest(),
-                "selected": sel_ids}).encode("utf-8")).hexdigest()
+                "selected": sel_ids, "request_id": request_id}).encode("utf-8")).hexdigest()
         token = secrets.token_hex(16)                     # 128 位
-        request_id = "fr-" + secrets.token_hex(8)         # 计划期即定，审计链闭合
         plan = {
             "plan_hash": plan_hash,
             "request_id": request_id,
@@ -341,14 +343,17 @@ class ForgetService:
             "attempts": 0,
             "model": getattr(self.model_cfg, "name", "") if self.model_cfg else "",
         }
-        self._plans[token] = plan
-        # 计划期即落审计行与 plan 行（request_id 定死；auto/手动确认共用同一行）
-        self.store.insert_forget_request_status(
-            request, request_type, "planned", plan["candidates"], sel_ids,
-            scope_model=plan["model"], request_id=request_id)
-        self.store.insert_forget_plan(plan_hash, request_id, sel_ids,
-                                      time.strftime("%Y-%m-%dT%H:%M:%SZ",
-                                                    time.gmtime(plan["expires_at"])))
+        def record_plan() -> None:
+            self.store.insert_forget_request_status(
+                request, request_type, "planned", plan["candidates"], sel_ids,
+                scope_model=plan["model"], request_id=request_id)
+            self.store.insert_forget_plan(plan_hash, request_id, sel_ids,
+                                          time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                        time.gmtime(plan["expires_at"])))
+
+        self.store.write_txn(record_plan)
+        with self._plan_lock:
+            self._plans[token] = plan
 
         auto = (not dry_run and confidence >= self.scope_confidence_auto
                 and 1 <= len(sel_ids) <= self.max_auto_targets
@@ -380,6 +385,11 @@ class ForgetService:
         重算值必须一致，否则拒绝（防漂移）。最多 max_confirm_attempts 次，
         过期/重用/越界均拒绝且不执行。
         """
+        with self._plan_lock:
+            return self._confirm_forget_locked(token, approved_ids, approval)
+
+    def _confirm_forget_locked(self, token: str, approved_ids: list[str] | None,
+                               approval: str | None) -> dict:
         plan = self._plans.get(token)
         if plan is None:
             return {"status": "rejected", "reason_code": "unknown_token"}
@@ -390,7 +400,7 @@ class ForgetService:
         if plan["attempts"] > self.max_confirm_attempts:
             self._plans.pop(token, None)
             return {"status": "rejected", "reason_code": "too_many_attempts"}
-        approved = sorted(set(approved_ids)) if approved_ids else list(plan["selected"])
+        approved = list(plan["selected"]) if approved_ids is None else sorted(set(approved_ids))
         if not set(approved) <= set(plan["selected"]):
             return {"status": "rejected", "reason_code": "ids_not_subset"}
         if not approved:
@@ -403,12 +413,19 @@ class ForgetService:
         # 新 id 遗留孤儿行——plan_hash↔request 逐请求可追溯（design §6.3/§6.6）。
         request_id = plan["request_id"]
         items = [(cid, plan["spans"].get(cid, "")) for cid in approved]
-        result = self.store.apply_forget(request_id, approved, items, today_iso())
-        self.store.update_forget_request(request_id, "executed")
-        self.store.mark_plan(plan["plan_hash"], "executed", expect)
+        def execute_plan() -> dict:
+            request = self.store.get_forget_request(request_id)
+            if request is None or request["status"] != "planned":
+                return {"status": "rejected", "reason_code": "unknown_token"}
+            result = self.store.apply_forget(request_id, approved, items, today_iso())
+            self.store.update_forget_request(request_id, "executed")
+            self.store.mark_plan(plan["plan_hash"], "executed", expect)
+            result.update({"status": "executed", "approval_hash": expect,
+                           "forgotten_date": result["forgotten_at"]})
+            return result
+
+        result = self.store.write_txn(execute_plan)
         self._plans.pop(token, None)                     # 一次性：不可重用
-        result.update({"status": "executed", "approval_hash": expect,
-                       "forgotten_date": result["forgotten_at"]})
         return result
 
     # ------------------------------------------------------------ 恢复

@@ -43,10 +43,11 @@ prefix = Path(sys.prefix).resolve()
 for module in (lmem, systems.interactive):
     assert Path(module.__file__).resolve().is_relative_to(prefix), module.__file__
 assets = importlib.resources.files("lmem").joinpath("webui")
-for name in ("index.html", "app.js", "dial.js", "fx.js", "endfield.css"):
+for name in ("index.html", "app.js", "dial.js", "fx.js", "endfield.css", "fonts.css",
+             "lmem.css", "contours/contour-a.svg", "contours/contour-b.svg"):
     assert assets.joinpath(name).is_file(), name
 resources = importlib.resources.files("lmem")
-for name in ("schemas/config.schema.json", "assets/lmem.ico",
+for name in ("schemas/config.schema.json", "presets/bge16.json", "assets/lmem.ico",
              "assets/isla-avatar.png", "assets/lmem-isla.ico",
              "assets/isla-avatar-v2.png", "assets/lmem-isla-v2.ico",
              "assets/fonts/Saira-w112-400.ttf", "assets/fonts/OFL-Saira.txt"):
@@ -121,7 +122,8 @@ worker = threading.Thread(target=server.serve_forever, daemon=True)
 worker.start()
 try:
     base = f"http://127.0.0.1:{server.server_address[1]}"
-    for path in ("/", "/app.js", "/endfield.css", "/assets/lmem.ico",
+    for path in ("/", "/app.js", "/endfield.css", "/fonts.css", "/lmem.css",
+                 "/contours/contour-a.svg", "/contours/contour-b.svg", "/assets/lmem.ico",
                  "/assets/isla-avatar.png", "/assets/lmem-isla.ico",
                  "/assets/isla-avatar-v2.png", "/assets/lmem-isla-v2.ico",
                  "/assets/fonts/Saira-w112-400.ttf"):
@@ -175,7 +177,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wheel-dir", type=Path, default=Path("dist"))
     parser.add_argument("--wheelhouse", type=Path,
-                        help="Optional predownloaded dependencies; disables package-index access")
+                        help="Local dependency wheels, including pip>=26.2; disables package-index access")
     parser.add_argument("--temp-root", type=Path,
                         help="Parent for the disposable installation and foreign working directory")
     args = parser.parse_args()
@@ -187,10 +189,11 @@ def main() -> int:
         environment = root / "env"
         venv.EnvBuilder(with_pip=True).create(environment)
         python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-        command = [str(python), "-m", "pip", "install", str(wheels[0]) + "[mcp,api]"]
+        command = [str(python), "-m", "pip", "install"]
         if args.wheelhouse:
             command.extend(["--no-index", "--find-links", str(args.wheelhouse.resolve())])
-        subprocess.run(command, check=True, timeout=600)
+        subprocess.run([*command, "--upgrade", "pip>=26.2"], check=True, timeout=600)
+        subprocess.run([*command, str(wheels[0]) + "[mcp,api]"], check=True, timeout=600)
         outside = root / "outside checkout"
         outside.mkdir()
         env = dict(os.environ)

@@ -1,7 +1,7 @@
 """Gradio Web GUI —— 对话 / 记忆库 / 导入 / Agent 接入 / 状态 五个标签页。
 
 易用性设计（面向电脑小白）：
-- 双击 `启动记忆系统.bat` 即用：首次自动装依赖、自动开浏览器；
+- 双击 `start_web.bat` 即用：首次自动装依赖、自动开浏览器；
 - 无 API 自动进 Mock 演示模式，一键载入示例记忆即可体验全部流程；
 - Agent 接入页自动检测 Claude Desktop / Cursor，点一次按钮完成 MCP 配置写入
   （自动备份原配置），另有自检按钮验证服务可用。
@@ -10,8 +10,11 @@
 from __future__ import annotations
 
 import json
+import os
 from contextlib import nullcontext
 from typing import Optional
+
+from lmem.agent_api import is_loopback_host
 
 DEMO_TEXT = """2024-01-10 | My name is Xiaoming. I live in Beijing and I work as a software engineer. I love hiking on weekends and my favorite color is blue.
 
@@ -50,6 +53,13 @@ def _connection_env(memory, *, redact_keys: bool = False) -> dict[str, str]:
 
 def launch(memory, host: str = "127.0.0.1", port: int = 7860,
            share: bool = False, api_port: Optional[int] = None) -> None:
+    username = os.environ.get("LMEM_UI_USERNAME", "").strip()
+    password = os.environ.get("LMEM_UI_PASSWORD", "")
+    auth = (username, password) if username and password.strip() else None
+    publicly_accessible = share or not is_loopback_host(host)
+    if publicly_accessible and auth is None:
+        raise ValueError("Public or non-loopback Gradio requires LMEM_UI_USERNAME and LMEM_UI_PASSWORD.")
+
     import gradio as gr
     from lmem import autoconfig
 
@@ -285,6 +295,6 @@ def launch(memory, host: str = "127.0.0.1", port: int = 7860,
 
     try:
         demo.launch(server_name=host, server_port=port, inbrowser=True, share=share,
-                    show_error=True, quiet=False)
+                    auth=auth, show_error=not publicly_accessible, quiet=False)
     finally:
         demo.close()  # The CLI owns the borrowed memory, including its REST peer.

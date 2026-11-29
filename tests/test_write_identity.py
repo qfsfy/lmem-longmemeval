@@ -260,6 +260,83 @@ def test_strict_binding_rejects_legacy_orphaned_audit_data():
             SourceRepository(store, derived_only=True)
 
 
+def test_forget_empty_selection_leaves_cards_unchanged():
+    from lmem.memory.forget import ForgetService
+    from lmem.memory.schema import MemoryCard
+
+    with MemoryStore() as store:
+        card = MemoryCard(kind="profile", content="I live in Paris.", predicate="lives_in",
+                          value="Paris", observed_at="2025-01-01")
+        store.add_card(card)
+        service = ForgetService(store)
+        plan = service.plan_forget("Forget that I live in Paris.")
+        assert plan["status"] == "dry_run"
+        assert service.confirm_forget(plan["token"], []) == {
+            "status": "rejected", "reason_code": "empty_approved",
+        }
+        assert store.get(card.id).forget_request_id is None
+
+
+def test_forget_failed_audit_leaves_plan_retryable(monkeypatch):
+    from lmem.memory.forget import ForgetService
+    from lmem.memory.schema import MemoryCard
+
+    with MemoryStore() as store:
+        card = MemoryCard(kind="profile", content="I live in Paris.", predicate="lives_in",
+                          value="Paris", observed_at="2025-01-01")
+        store.add_card(card)
+        service = ForgetService(store)
+        plan = service.plan_forget("Forget that I live in Paris.")
+
+        def fail_audit(*args):
+            raise RuntimeError("audit failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "mark_plan", fail_audit)
+            with pytest.raises(RuntimeError, match="audit failed"):
+                service.confirm_forget(plan["token"])
+        assert store.get(card.id).forget_request_id is None
+        assert store.forget_audit_rows()[0]["status"] == "planned"
+        assert service.confirm_forget(plan["token"])["forgotten"] == [card.id]
+
+
+def test_reset_invalidates_all_pending_forget_plans():
+    from lmem.memory.forget import ForgetService
+    from lmem.memory.schema import MemoryCard
+
+    with MemoryStore() as store:
+        card = MemoryCard(kind="profile", content="I live in Paris.", predicate="lives_in",
+                          value="Paris", observed_at="2025-01-01")
+        store.add_card(card)
+        service = ForgetService(store)
+        first = service.plan_forget("Forget that I live in Paris.")
+        second = service.plan_forget("Forget that I live in Paris.")
+        assert first["plan_hash"] != second["plan_hash"]
+        store.reset()
+        store.add_card(card)
+        for plan in (first, second):
+            assert service.confirm_forget(plan["token"])["status"] == "rejected"
+        assert store.get(card.id).forget_request_id is None
+
+
+def test_failed_card_write_rolls_back_relearn_audit():
+    import sqlite3
+    from dataclasses import replace
+    from lmem.memory.schema import MemoryCard
+
+    with MemoryStore() as store:
+        card = MemoryCard(kind="profile", content="I live in Paris.", predicate="lives_in",
+                          value="Paris", observed_at="2025-01-01")
+        store.add_card(card)
+        store.apply_forget("request", [card.id], [], "2025-02-01")
+        store.conn.execute("CREATE TRIGGER fail_card BEFORE INSERT ON cards "
+                           "BEGIN SELECT RAISE(ABORT, 'card write failed'); END")
+        with pytest.raises(sqlite3.IntegrityError, match="card write failed"):
+            store.add_card(replace(card, id="new", observed_at="2025-03-01"))
+        assert store.conn.execute("SELECT relearned_at FROM forget_tombstones").fetchone() == (None,)
+        assert store.get("new") is None
+
+
 def test_strict_forget_and_pending_cannot_persist_the_original_request(monkeypatch):
     from lmem.memory.sources import SourceRepository
     from lmem.memory.schema import MemoryCard
