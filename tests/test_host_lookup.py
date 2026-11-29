@@ -3,7 +3,7 @@ import os
 import socket
 import stat
 import threading
-import time
+from contextlib import ExitStack
 
 import pytest
 
@@ -28,6 +28,11 @@ def bound(tmp_path, monkeypatch):
     return root, target
 
 
+def _wait_until_idle(server):
+    assert server.busy.acquire(timeout=5), "Lookup server did not finish the preceding request"
+    server.busy.release()
+
+
 def test_warm_result_empty_result_and_revocation(bound):
     root, target = bound
     calls = []
@@ -40,7 +45,9 @@ def test_warm_result_empty_result_and_revocation(bound):
     assert srv
     try:
         assert host_lookup.try_lookup(root, "codex", "private question") == ["a derived fact"]
+        _wait_until_idle(srv)
         assert host_lookup.try_lookup(root, "codex", "no match") == []
+        _wait_until_idle(srv)
         assert host_lookup.try_lookup(root, "claude-code", "private question") is None
         if os.name != "nt":
             assert stat.S_IMODE(srv.address_file.stat().st_mode) == 0o600
@@ -55,33 +62,45 @@ def test_warm_result_empty_result_and_revocation(bound):
     assert host_lookup.try_lookup(root, "codex", "offline") is None
 
 
-def test_concurrent_clients_and_independent_discovery(bound):
+def test_concurrent_clients_and_independent_discovery(bound, monkeypatch):
     root, _ = bound
     entered = threading.Event()
     release = threading.Event()
 
     def slow(_prompt):
         entered.set()
-        release.wait(2)
+        release.wait()
         return ["slow"]
 
-    other = host_lookup.start_lookup(root, "codex", lambda _: ["other"])
-    busy = host_lookup.start_lookup(root, "codex", slow)
-    worker = threading.Thread(target=host_lookup.try_lookup, args=(root, "codex", "one", .15))
-    try:
+    results = []
+
+    def first_lookup():
+        results.append(host_lookup.try_lookup(root, "codex", "one", timeout=15))
+
+    with ExitStack() as cleanup:
+        # Force the discovery order even on Windows clocks with coarse ticks.
+        with monkeypatch.context() as clock:
+            clock.setattr(host_lookup.time, "time_ns", lambda: 1)
+            other = host_lookup.start_lookup(root, "codex", lambda _: ["other"])
+            assert other
+            cleanup.callback(other.close)
+            clock.setattr(host_lookup.time, "time_ns", lambda: 2)
+            busy = host_lookup.start_lookup(root, "codex", slow)
+            assert busy
+            cleanup.callback(busy.close)
+        worker = threading.Thread(target=first_lookup)
         worker.start()
-        assert entered.wait(1)
-        start = time.monotonic()
-        assert host_lookup.try_lookup(root, "codex", "two", timeout=1) == ["other"]
-        assert time.monotonic() - start < 1
-        worker.join(timeout=1)
+        try:
+            assert entered.wait(5)
+            assert host_lookup.try_lookup(root, "codex", "two", timeout=5) == ["other"]
+        finally:
+            release.set()
+            worker.join(timeout=5)
         assert not worker.is_alive()
+        assert results == [["slow"]]
         busy.close()
+        _wait_until_idle(other)
         assert host_lookup.try_lookup(root, "codex", "three") == ["other"]
-    finally:
-        release.set()
-        busy.close()
-        other.close()
 
 
 def test_stale_port_cannot_obtain_prompt(bound):
