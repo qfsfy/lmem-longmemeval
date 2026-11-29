@@ -11,50 +11,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from lmem.network import LoopbackProxyHandler, normalize_base_url as normalize_base_url
+
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 _MAX_PAGES = 10
-_OPERATIONS = ("/chat/completions", "/embeddings", "/messages", "/responses", "/models")
-
-
-def normalize_base_url(protocol: str, base_url: str) -> str:
-    """Return the client API root, preserving explicit gateway path prefixes.
-
-    Complete operation URLs are accepted as a convenience. Query parameters,
-    fragments and embedded credentials are rejected rather than copied into a
-    different request or exposed in diagnostics.
-    """
-    value = (base_url or "").strip()
-    if any(ord(char) < 33 or char == "\\" for char in value):
-        raise ValueError("Base URL 不能包含空格、控制字符或反斜杠")
-    try:
-        parsed = urllib.parse.urlsplit(value)
-    except ValueError as exc:
-        raise ValueError("Base URL 地址格式无效") from exc
-    if (parsed.scheme not in {"http", "https"} or not parsed.hostname
-            or parsed.username is not None or parsed.password is not None
-            or parsed.query or parsed.fragment):
-        raise ValueError("Base URL 必须是 http(s) 地址，且不含用户名、密码、查询参数或片段")
-    try:
-        parsed.port
-    except ValueError as exc:
-        raise ValueError("Base URL 的端口无效") from exc
-    path = parsed.path.rstrip("/")
-    for suffix in _OPERATIONS:
-        if path.endswith(suffix):
-            path = path[:-len(suffix)]
-            break
-    if protocol == "anthropic":
-        # AnthropicMessagesBackend appends /v1/messages itself.
-        path = path.removesuffix("/v1")
-    elif protocol == "ollama":
-        path = "/api"
-    elif protocol == "openai" and path in {"/api", "/api/tags"}:
-        # An Ollama catalog URL is often pasted from its native API docs.
-        # OpenAI clients must use its compatible /v1 root for inference too.
-        path = "/v1"
-    elif not path:
-        path = "/v1"
-    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
 
 
 def resolve_api_key(api_key: str | None) -> tuple[str, str]:
@@ -84,7 +44,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _request_json(url: str, headers: dict, timeout: float) -> dict | list:
     request = urllib.request.Request(url, headers=headers, method="GET")
-    opener = urllib.request.build_opener(_NoRedirect())
+    opener = urllib.request.build_opener(LoopbackProxyHandler(), _NoRedirect())
     with opener.open(request, timeout=timeout) as response:
         raw = response.read(_MAX_RESPONSE_BYTES + 1)
     if len(raw) > _MAX_RESPONSE_BYTES:

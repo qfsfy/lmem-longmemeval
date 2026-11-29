@@ -101,7 +101,7 @@ def retrieve_excerpts(repository, query, visible_ids, cutoff, *, limit=MAX_EXCER
     working_messages = {}
     message_counts = defaultdict(int)
     store = repository.store
-    with store._lock:
+    with repository._message_filter(include_archived_replays=True) as blocked:
         # Evaluate every card linked to a quotation, including contextual evidence
         # for a card written in a different session. Older/imported cards can lack
         # evidence links, in which case the declared turn range is authoritative.
@@ -131,7 +131,7 @@ def retrieve_excerpts(repository, query, visible_ids, cutoff, *, limit=MAX_EXCER
             observed = parse_day(normalize_day_strict(day))
             if (not cutoff or not observed or observed > cutoff or mid in hidden_messages
                     or any(a <= turn <= b for a, b in hidden_ranges[sid])
-                    or repository._message_blocked(mid, sid, day, turn, content, include_archived_replays=True)):
+                    or blocked(mid, sid, day, turn, content)):
                 continue
             if working_conversation_id and conversation == working_conversation_id:
                 working_messages[mid] = (observed, revision_order, turn)
@@ -205,46 +205,45 @@ def retrieve_excerpts(repository, query, visible_ids, cutoff, *, limit=MAX_EXCER
             for key in keys:
                 yield key, True, False
 
-    for key, supplemental, working in ordered_quotes():
-        mid, sid, day, turn, role, revision, start, end, quote = windows[key]
-        if mid in seen and not supplemental:
-            continue
-        # A remote embedding request can run concurrently with a purge, forget
-        # or source replacement. Recheck the chosen revisions before exposure.
-        with store._lock:
+    # Ranking can run concurrently with a purge, forget or source replacement.
+    # Recheck the selected revisions and barriers in a fresh snapshot.
+    with repository._message_filter(include_archived_replays=True) as blocked:
+        for key, supplemental, working in ordered_quotes():
+            mid, sid, day, turn, role, revision, start, end, quote = windows[key]
+            if mid in seen and not supplemental:
+                continue
             current = store.conn.execute(
                 "SELECT m.content FROM source_heads h JOIN source_messages m ON m.session_id=h.session_id"
                 " WHERE h.revision_id=? AND m.message_id=?", (revision, mid)).fetchone()
-            if not current or current[0][start:end] != quote or repository._message_blocked(mid, sid, day, turn, current[0],
-                                                         include_archived_replays=True):
+            if not current or current[0][start:end] != quote or blocked(mid, sid, day, turn, current[0]):
                 seen.add(mid)
                 continue
-        seen.add(mid)
-        if avoid_full_sessions and start == 0 and end == len(current[0]):
-            if whole_messages[sid] + 1 == message_counts[sid]:
-                # All preceding quotations ranked higher. Keep them and leave a
-                # gap in this source session, even when it has only one message.
-                if message_counts[sid] > 1:
-                    continue
-                span = _partial_message(quote, words)
-                if span is None:
-                    continue
-                start, end = span
-                quote = quote[start:end]
-                key = f"excerpt-{mid}-{start}-{end}"
-                if fused:
-                    windows[key] = (mid, sid, day, turn, role, revision, start, end, quote)
-            else:
-                whole_messages[sid] += 1
-        ref = dict(source_id=mid, source_type="source_message", message_id=mid,
-                   revision_id=revision, session_id=sid, date=day, turn_index=turn,
-                   role=role, start=start, end=end)
-        hits.append(SourceExcerpt(kind="source_excerpt", content=quote, id=key,
-                    subject=role, assertion_type=role + "_statement", valid_from=day,
-                    observed_at=day, session_id=sid, turn_start=turn, turn_end=turn,
-                    source_ref=ref, retrieval_mode=trace["mode"], working=working))
-        if len(hits) == limit:
-            break
+            seen.add(mid)
+            if avoid_full_sessions and start == 0 and end == len(current[0]):
+                if whole_messages[sid] + 1 == message_counts[sid]:
+                    # All preceding quotations ranked higher. Keep them and leave a
+                    # gap in this source session, even when it has only one message.
+                    if message_counts[sid] > 1:
+                        continue
+                    span = _partial_message(quote, words)
+                    if span is None:
+                        continue
+                    start, end = span
+                    quote = quote[start:end]
+                    key = f"excerpt-{mid}-{start}-{end}"
+                    if fused:
+                        windows[key] = (mid, sid, day, turn, role, revision, start, end, quote)
+                else:
+                    whole_messages[sid] += 1
+            ref = dict(source_id=mid, source_type="source_message", message_id=mid,
+                       revision_id=revision, session_id=sid, date=day, turn_index=turn,
+                       role=role, start=start, end=end)
+            hits.append(SourceExcerpt(kind="source_excerpt", content=quote, id=key,
+                        subject=role, assertion_type=role + "_statement", valid_from=day,
+                        observed_at=day, session_id=sid, turn_start=turn, turn_end=turn,
+                        source_ref=ref, retrieval_mode=trace["mode"], working=working))
+            if len(hits) == limit:
+                break
     return hits, trace
 
 

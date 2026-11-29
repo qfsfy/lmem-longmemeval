@@ -135,3 +135,28 @@ def test_query_variants_add_grounded_matches_and_do_not_enter_the_prompt():
         sources, question, query_variants=probes, excluded_session_ids={"1"}, **kwargs
     )
     assert "copper plaques" not in withdrawn.evidence
+
+
+def test_competition_export_rejects_wrong_dataset_even_with_optimization(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    dataset = tmp_path / "wrong.json"
+    dataset.write_text("[]", encoding="utf-8")
+    script = (
+        "import sys; from pathlib import Path; "
+        "from scripts.bench import build_competition_evidence as exporter; "
+        "exporter.DATA = Path(sys.argv[1]); "
+        "sys.argv = ['export', '--out', sys.argv[2]]; exporter.main()"
+    )
+    for optimize in ([], ["-O"]):
+        output = tmp_path / ("optimized" if optimize else "normal")
+        result = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", *optimize, "-c", script, str(dataset), str(output)],
+            cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True,
+            encoding="utf-8", timeout=30,
+        )
+        assert result.returncode != 0
+        assert "Dataset SHA-256 does not match the public Oracle benchmark" in result.stderr
+        assert not output.exists()

@@ -32,11 +32,6 @@ import time
 import sys
 from pathlib import Path
 
-_SRC = Path(__file__).resolve().parent.parent
-if str(_SRC) not in sys.path:
-    sys.path.insert(0, str(_SRC))
-
-
 # ---------------------------------------------------------------- 参数解析
 
 def build_parser() -> argparse.ArgumentParser:
@@ -571,4 +566,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    if not __package__:
+        source = Path(__file__).resolve().parents[1]
+        if (source.parent / "systems" / "__init__.py").is_file():
+            sys.path[:0] = [str(source), str(source.parent)]
     sys.exit(main())

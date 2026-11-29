@@ -1,9 +1,11 @@
 import sqlite3
+from dataclasses import replace
 
 import pytest
 
 from lmem.llm.client import Completion, MockBackend
-from lmem.memory.schema import Session, Turn
+from lmem.memory.schema import MemoryCard, Session, Turn
+from lmem.memory.store import MemoryStore
 from systems.interactive import EmbedChoice, InteractiveMemory, LLMChoice
 
 
@@ -137,3 +139,50 @@ def test_cited_card_survives_capacity_pressure_over_merely_retrieved_card(tmp_pa
         memory.ingest_session(Session("more", "2024-01-12", [Turn("user", "我喜欢蓝色。")]))
         assert memory.store.get(cited_id) is not None
         assert memory.store.get(exposed_id) is None
+
+
+def test_store_stats_count_current_card_states_without_loading_rows(monkeypatch):
+    with MemoryStore() as store:
+        day = "2024-03-09"
+        monkeypatch.setattr("lmem.memory.store.today_iso", lambda: day)
+        store.add_session("source", day, 1)
+        assert store.stats() == {"sessions": 1, "cards": 0, "active": 0, "forgotten": 0, "by_kind": {}}
+
+        cards = [
+            MemoryCard(kind="fact", content="current fact"),
+            MemoryCard(kind="fact", content="future fact", valid_from="2024-03-10"),
+            MemoryCard(kind="fact", content="scheduled replacement", valid_to="2024-03-10", superseded_by="new"),
+            MemoryCard(kind="fact", content="old replacement", valid_to="2024-03-09", superseded_by="new"),
+            MemoryCard(kind="fact", content="manually invalid", valid_to="2024-03-10"),
+            MemoryCard(kind="fact", content="corrected fact", corrected_by="new"),
+            MemoryCard(kind="event", content="future event", valid_from="2024-03-10", assertion_type="user_statement"),
+            MemoryCard(kind="note", content="forgotten note", forget_request_id="request"),
+            MemoryCard(kind="note", content="legacy forgotten note", forget_request_id=""),
+        ]
+        for card in cards:
+            store.add_card(card)
+        expected = {"sessions": 1, "cards": 9, "active": 3, "forgotten": 2}
+        kinds = {"fact": 6, "event": 1, "note": 2}
+        for name in ("all_cards", "sessions"):
+            monkeypatch.setattr(store, name, lambda: pytest.fail("Stats must aggregate inside SQLite"))
+        assert store.counts() == expected
+        assert store.stats() == {**expected, "by_kind": kinds}
+        # The scheduled fact becomes active as an earlier fact expires.
+        day = "2024-03-11"
+        assert store.stats() == {**expected, "by_kind": kinds}
+        # Prove the count changes on the clock alone, without a write or cache refresh.
+        day = "2024-03-08"
+        assert store.counts() == {**expected, "active": 4}
+        assert store.stats() == {**expected, "active": 4, "by_kind": kinds}
+
+
+def test_lexical_index_refreshes_after_other_connection_updates_content(tmp_path):
+    path = tmp_path / "index.sqlite3"
+    with MemoryStore(path) as writer, MemoryStore(path) as reader:
+        card = MemoryCard(kind="note", content="graphite")
+        writer.add_card(card)
+        assert [hit.content for hit, _ in reader.search("graphite", 3)] == ["graphite"]
+        assert reader.search("amethyst", 3) == []
+        writer.add_card(replace(card, content="amethyst"))
+        assert reader.search("graphite", 3) == []
+        assert [hit.content for hit, _ in reader.search("amethyst", 3)] == ["amethyst"]

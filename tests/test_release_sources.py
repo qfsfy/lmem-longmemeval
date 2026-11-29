@@ -2,6 +2,7 @@
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import zipfile
 
 import pytest
@@ -53,3 +54,59 @@ def test_git_checkout_does_not_fall_back_when_git_cannot_list_files(tmp_path, mo
     monkeypatch.setattr(release.subprocess, "check_output", missing_git)
     with pytest.raises(ValueError, match="cannot list Git release candidates"):
         release.source_files(Path(tmp_path))
+
+
+def test_installed_package_imports_do_not_change_paths_or_proxy_defaults(tmp_path):
+    checkout = Path(__file__).resolve().parents[1]
+    installed = tmp_path / "site-packages"
+    for package in ("src/lmem", "systems"):
+        shutil.copytree(checkout / package, installed / Path(package).name,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    probe = """
+import os
+import sys
+
+for key in ('NO_PROXY', 'no_proxy'):
+    os.environ.pop(key, None)
+sys.path.insert(0, sys.argv[1])
+before_path = list(sys.path)
+
+import lmem.cli
+import lmem.settings
+from lmem import network
+from lmem.listener import fileops, paths
+
+assert 'systems' not in sys.modules
+assert 'lmem.listener.service' not in sys.modules
+assert 'lmem.listener.config' not in sys.modules
+assert sys.path == before_path
+
+from lmem.listener import ListenConfig, ListenerService
+from systems.model_catalog import normalize_base_url
+
+assert ListenConfig is sys.modules['lmem.listener.config'].ListenConfig
+assert ListenerService is sys.modules['lmem.listener.service'].ListenerService
+assert normalize_base_url is network.normalize_base_url
+assert sys.path == before_path
+assert 'NO_PROXY' not in os.environ and 'no_proxy' not in os.environ
+"""
+    subprocess.run([sys.executable, "-B", "-P", "-c", probe, str(installed)],
+                   cwd=tmp_path, check=True)
+
+
+@pytest.mark.parametrize("dataset", [None, "missing.json"])
+def test_eval_reports_missing_dataset_without_traceback(tmp_path, monkeypatch, capsys, dataset):
+    from lmem.cli import main
+
+    monkeypatch.chdir(tmp_path)
+    if dataset is None:
+        argv = ["eval"]
+        dataset = "data/longmemeval/longmemeval_oracle.json"
+    else:
+        argv = ["eval", "--", "--data", dataset]
+    with pytest.raises(SystemExit) as exc:
+        main(argv)
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert f"找不到评测数据文件 {dataset}" in error
+    assert "--data" in error

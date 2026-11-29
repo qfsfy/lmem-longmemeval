@@ -9,7 +9,9 @@ import hashlib
 import json
 import re
 import sqlite3
-from dataclasses import replace
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from datetime import date
 from functools import wraps
 from uuid import uuid4
 from .schema import Session, Turn, fact_tokens, card_fact_key
@@ -21,11 +23,16 @@ SOURCE_TABLES = ("source_messages", "source_spans", "source_episodes",
                  "source_episode_attempts", "source_forget_barriers")
 _HISTORY_LOOKUP_K = 4
 _RRF_K = 60
+_CJK = re.compile(r"[\u3400-\u9fff]")
 FORGET_BARRIER_DDL = """CREATE TABLE IF NOT EXISTS source_forget_barriers(
  request_id TEXT NOT NULL, card_id TEXT NOT NULL, fact_key TEXT NOT NULL,
  message_id TEXT NOT NULL, PRIMARY KEY(request_id,card_id,message_id)
 )"""
-SOURCE_DDL = """
+SOURCE_DDL = f"""
+{FORGET_BARRIER_DDL};
+CREATE INDEX IF NOT EXISTS idx_source_barrier_message ON source_forget_barriers(message_id);
+CREATE INDEX IF NOT EXISTS idx_source_barrier_card ON source_forget_barriers(card_id);
+CREATE INDEX IF NOT EXISTS idx_source_barrier_fact ON source_forget_barriers(fact_key);
 CREATE TABLE IF NOT EXISTS source_messages(
  message_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, conversation_id TEXT,
  date TEXT NOT NULL, turn_index INTEGER NOT NULL, role TEXT NOT NULL,
@@ -71,6 +78,10 @@ class SourceRevisionChanged(RuntimeError):
     """The session was replaced or removed while work was in flight."""
 
 
+class SourceRetentionConflict(ValueError):
+    """The requested source retention differs from the memory space policy."""
+
+
 def capture_forget_barrier(conn, card, request_id: str, fact_key: str) -> None:
     """Called inside the store forget transaction; no nested transaction or commit.
 
@@ -112,6 +123,83 @@ def message_id(session: Session, index: int) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+@dataclass(slots=True)
+class _TombstonePrefix:
+    children: dict[str, _TombstonePrefix] = field(default_factory=dict)
+    cutoff: int = 0
+
+
+class _SourceMessageFilter:
+    """Batch-local filter bound to the read or write transaction that created it."""
+
+    def __init__(self, conn, *, include_archived_replays: bool = False):
+        self.conn = conn
+        self.include_archived_replays = include_archived_replays
+        self._prefixes: _TombstonePrefix | None = None
+
+    def _load_prefixes(self) -> _TombstonePrefix:
+        # Old databases can have tombstones without explicit source barriers.
+        # Match contiguous normalized text, preserving word boundaries except
+        # for CJK values in archive excerpts. Build once per snapshot.
+        sql = "SELECT value,forgotten_date FROM forget_tombstones t WHERE value IS NOT NULL"
+        if not self.include_archived_replays:
+            sql += " AND NOT EXISTS (SELECT 1 FROM source_forget_barriers b WHERE b.fact_key=t.fact_key)"
+        root = _TombstonePrefix()
+        for value, forgotten in self.conn.execute(sql):
+            needle = " ".join(fact_tokens(value))
+            if not needle:
+                continue
+            cutoff = (parse_day(forgotten) or date.max).toordinal()
+            self._insert(root, " " + needle + " ", cutoff)
+            if self.include_archived_replays and _CJK.search(needle):
+                self._insert(root, needle, cutoff)
+        return root
+
+    @staticmethod
+    def _insert(root: _TombstonePrefix, pattern: str, cutoff: int) -> None:
+        node = root
+        for char in pattern:
+            if char not in node.children:
+                node.children[char] = _TombstonePrefix()
+            node = node.children[char]
+        node.cutoff = max(node.cutoff, cutoff)
+
+    def blocked(self, mid: str, sid: str, day: str, index: int, text: str) -> bool:
+        if self.conn.execute(
+            "SELECT 1 FROM source_forget_barriers WHERE message_id=? LIMIT 1", (mid,)).fetchone():
+            return True
+        if self.conn.execute(
+            "SELECT 1 FROM cards c WHERE session_id=? AND forget_request_id IS NOT NULL"
+            " AND turn_start<=? AND turn_end>=? AND NOT EXISTS"
+            " (SELECT 1 FROM source_forget_barriers b WHERE b.card_id=c.id) LIMIT 1",
+            (sid, index, index)).fetchone():
+            return True
+        if self.conn.execute(
+            "SELECT 1 FROM memory_evidence e JOIN source_spans s ON e.source_id=s.source_id"
+            " JOIN cards c ON c.id=e.card_id WHERE s.message_id=?"
+            " AND c.forget_request_id IS NOT NULL LIMIT 1", (mid,)).fetchone():
+            return True
+        if self._prefixes is None:
+            self._prefixes = self._load_prefixes()
+        if not self._prefixes.children:
+            return False
+        observed = (parse_day(day) or date.min).toordinal()
+        normalized = " " + " ".join(fact_tokens(text)) + " "
+        # Follow only prefixes present in this message instead of comparing
+        # each message to every tombstone.
+        for start, char in enumerate(normalized):
+            node = self._prefixes.children.get(char)
+            end = start + 1
+            while node is not None:
+                if node.cutoff >= observed:
+                    return True
+                if end == len(normalized):
+                    break
+                node = node.children.get(normalized[end])
+                end += 1
+        return False
+
+
 class SourceRepository:
     def __init__(self, store, *, derived_only: bool = False):
         self.store = store
@@ -128,17 +216,16 @@ class SourceRepository:
                              "forget_items", "forget_plans", "forget_tombstones", "card_transitions")
             if self.derived_only and any(conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
                                          for table in legacy_tables):
-                raise ValueError("已有记忆库含旧版记录，请为只存派生事实选择独立的新空间")
+                raise SourceRetentionConflict("已有记忆库含旧版记录，请为只存派生事实选择独立的新空间")
             conn.execute("INSERT INTO source_storage_mode VALUES(1,?)", (int(self.derived_only),))
         elif bool(mode[0]) != self.derived_only:
-            raise ValueError("此记忆空间的原文保留策略不同，请选择独立的记忆空间")
+            raise SourceRetentionConflict("此记忆空间的原文保留策略不同，请选择独立的记忆空间")
 
     @_source_write
     def _initialize(self):
         store = self.store
         with store._lock:
             store.conn.executescript(SOURCE_DDL)
-            store.conn.execute(FORGET_BARRIER_DDL)
             columns = {r[1] for r in store.conn.execute("PRAGMA table_info(source_episodes)")}
             for column in ("revision_id", "current_attempt_id"):
                 if column not in columns:
@@ -407,11 +494,12 @@ class SourceRepository:
                 return None
             session_id, revision, day, conversation_id, ids_json, offset = row
             turns = []
+            blocked = _SourceMessageFilter(conn).blocked
             for mid in json.loads(ids_json):
                 msg = conn.execute(
                     "SELECT date,turn_index,role,content FROM source_messages WHERE message_id=?", (mid,)
                 ).fetchone()
-                if msg is None or self._message_blocked(mid, session_id, msg[0], msg[1], msg[3]):
+                if msg is None or blocked(mid, session_id, msg[0], msg[1], msg[3]):
                     conn.execute("DELETE FROM source_retries WHERE session_id=?", (session_id,))
                     return None
                 turns.append(Turn(msg[2], msg[3]))
@@ -423,62 +511,40 @@ class SourceRepository:
         return self.store.write_txn(claim_job)
 
     def retry_is_current(self, session: Session, revision: str, claim: str) -> bool:
-        row = self.store.conn.execute(
-            "SELECT 1 FROM source_retries JOIN source_heads USING(session_id,revision_id)"
-            " WHERE session_id=? AND revision_id=? AND claim=?",
-            (session.session_id, revision, claim)).fetchone()
-        return row is not None and not any(
-            self._message_blocked(message_id(session, i), session.session_id, session.date, i, turn.content)
-            for i, turn in enumerate(session.turns))
+        with self._message_filter() as blocked:
+            row = self.store.conn.execute(
+                "SELECT 1 FROM source_retries JOIN source_heads USING(session_id,revision_id)"
+                " WHERE session_id=? AND revision_id=? AND claim=?",
+                (session.session_id, revision, claim)).fetchone()
+            return row is not None and not any(
+                blocked(message_id(session, i), session.session_id, session.date, i, turn.content)
+                for i, turn in enumerate(session.turns))
 
-    def _allowed(self, session_id: str, date: str) -> bool:
+    @contextmanager
+    def _message_filter(self, *, include_archived_replays: bool = False):
+        with self.store.read_snapshot():
+            yield _SourceMessageFilter(
+                self.store.conn, include_archived_replays=include_archived_replays).blocked
+
+    def _allowed(self, session_id: str, blocked) -> bool:
         # Kept for complete-snapshot callers: a snapshot is safe only when every
         # message is readable. Bounded context readers filter individual messages.
         rows = self.store.conn.execute(
             "SELECT message_id,content,date,turn_index FROM source_messages WHERE session_id=?",
             (session_id,)).fetchall()
-        return not any(self._message_blocked(mid, session_id, day, index, content)
+        return not any(blocked(mid, session_id, day, index, content)
                        for mid, content, day, index in rows)
-
-    def _message_blocked(self, mid: str, sid: str, day: str, index: int, text: str, *,
-                         include_archived_replays: bool = False) -> bool:
-        if self.store.conn.execute(
-            "SELECT 1 FROM source_forget_barriers WHERE message_id=? LIMIT 1", (mid,)).fetchone():
-            return True
-        if self.store.conn.execute(
-            "SELECT 1 FROM cards c WHERE session_id=? AND forget_request_id IS NOT NULL"
-            " AND turn_start<=? AND turn_end>=? AND NOT EXISTS"
-            " (SELECT 1 FROM source_forget_barriers b WHERE b.card_id=c.id) LIMIT 1",
-            (sid, index, index)).fetchone():
-            return True
-        if self.store.conn.execute(
-            "SELECT 1 FROM memory_evidence e JOIN source_spans s ON e.source_id=s.source_id"
-            " JOIN cards c ON c.id=e.card_id WHERE s.message_id=?"
-            " AND c.forget_request_id IS NOT NULL LIMIT 1", (mid,)).fetchone():
-            return True
-        # Old databases may retain a tombstone after deleting its card and lack a
-        # provenance barrier. Match only this message's actual text/value; one
-        # unrelated tombstone must not close all historic conversations.
-        normalized = " ".join(fact_tokens(text))
-        sql = "SELECT value,forgotten_date FROM forget_tombstones t WHERE value IS NOT NULL"
-        if not include_archived_replays:
-            sql += " AND NOT EXISTS (SELECT 1 FROM source_forget_barriers b WHERE b.fact_key=t.fact_key)"
-        for value, forgotten in self.store.conn.execute(sql):
-            cutoff, observed = parse_day(forgotten), parse_day(day)
-            if cutoff is not None and observed is not None and observed > cutoff:
-                continue
-            needle = " ".join(fact_tokens(value or ""))
-            if needle and (" " + needle + " ") in (" " + normalized + " "):
-                return True
-            # Raw archive revisions or duplicated utterances can exist without
-            # a card link. CJK values can occur inside an unspaced sentence.
-            if include_archived_replays and needle and re.search(r"[\u3400-\u9fff]", needle) and needle in normalized:
-                return True
-        return False
 
     def _revision_spans(self, sid: str, *, revision_id: str = "", as_of: str = "",
                         max_chars: int = 12000,
                         required: dict[str, list[tuple[int, int]]] | None = None) -> list[SourceSpan]:
+        with self._message_filter() as blocked:
+            return self._read_revision_spans(sid, blocked, revision_id=revision_id, as_of=as_of,
+                                             max_chars=max_chars, required=required)
+
+    def _read_revision_spans(self, sid: str, blocked, *, revision_id: str = "", as_of: str = "",
+                             max_chars: int = 12000,
+                             required: dict[str, list[tuple[int, int]]] | None = None) -> list[SourceSpan]:
         """Select bounded original offsets from one immutable complete revision.
 
         Recent-context calls select tails; evidence calls center on cited offsets.
@@ -517,7 +583,7 @@ class SourceRepository:
         for mid, index, role, content in ordered:
             if required and mid not in required:
                 continue
-            if not content or self._message_blocked(mid, sid, day, index, content):
+            if not content or blocked(mid, sid, day, index, content):
                 continue
             ranges = sorted(set(required[mid])) if required else [(-1, -1)]
             merged = []
@@ -561,45 +627,46 @@ class SourceRepository:
     def _load(self, ids: list[str], max_chars: int = 12000, as_of: str = "",
               revisions: dict[str, str] | None = None) -> list[Session]:
         out, used = [], 0
-        for sid in ids:
-            if revisions and sid in revisions:
-                revision = self.store.conn.execute(
-                    "SELECT date,conversation_id,message_ids FROM source_revisions"
-                    " WHERE session_id=? AND revision_id=?", (sid, revisions[sid])).fetchone()
-            else:
-                revision = self.store.conn.execute(
-                    "SELECT r.date,r.conversation_id,r.message_ids FROM source_heads h"
-                    " JOIN source_revisions r ON r.revision_id=h.revision_id"
-                    " WHERE h.session_id=?", (sid,)).fetchone()
-            if revision is None:
-                continue
-            day, conv, encoded_ids = revision
-            observed, cutoff = parse_day(day), parse_day(as_of)
-            if ((as_of and (cutoff is None or observed is None or observed > cutoff))
-                    or not self._allowed(sid, day)):
-                continue
-            message_ids = json.loads(encoded_ids)
-            turns = []
-            for mid in message_ids:
-                row = self.store.conn.execute(
-                    "SELECT role,content FROM source_messages WHERE message_id=? AND session_id=?",
-                    (mid, sid)).fetchone()
-                if row is None:
-                    break
-                turns.append(Turn(*row))
-            if len(turns) != len(message_ids):
-                continue  # Incomplete/corrupt snapshots are never partial context.
-            size = sum(len(turn.content) for turn in turns)
-            if used + size > max_chars:
-                continue  # Never silently clip a prior utterance.
-            out.append(Session(sid, day, turns, conversation_id=conv or ""))
-            used += size
+        with self._message_filter() as blocked:
+            for sid in ids:
+                if revisions and sid in revisions:
+                    revision = self.store.conn.execute(
+                        "SELECT date,conversation_id,message_ids FROM source_revisions"
+                        " WHERE session_id=? AND revision_id=?", (sid, revisions[sid])).fetchone()
+                else:
+                    revision = self.store.conn.execute(
+                        "SELECT r.date,r.conversation_id,r.message_ids FROM source_heads h"
+                        " JOIN source_revisions r ON r.revision_id=h.revision_id"
+                        " WHERE h.session_id=?", (sid,)).fetchone()
+                if revision is None:
+                    continue
+                day, conv, encoded_ids = revision
+                observed, cutoff = parse_day(day), parse_day(as_of)
+                if ((as_of and (cutoff is None or observed is None or observed > cutoff))
+                        or not self._allowed(sid, blocked)):
+                    continue
+                message_ids = json.loads(encoded_ids)
+                turns = []
+                for mid in message_ids:
+                    row = self.store.conn.execute(
+                        "SELECT role,content FROM source_messages WHERE message_id=? AND session_id=?",
+                        (mid, sid)).fetchone()
+                    if row is None:
+                        break
+                    turns.append(Turn(*row))
+                if len(turns) != len(message_ids):
+                    continue  # Incomplete/corrupt snapshots are never partial context.
+                size = sum(len(turn.content) for turn in turns)
+                if used + size > max_chars:
+                    continue  # Never silently clip a prior utterance.
+                out.append(Session(sid, day, turns, conversation_id=conv or ""))
+                used += size
         return out
 
     def context_for(self, session: Session) -> list[SourceSpan]:
         if self.derived_only or not session.conversation_id:
             return []
-        with self.store._lock:
+        with self._message_filter() as blocked:
             rows = self.store.conn.execute(
                 "SELECT h.session_id FROM source_heads h JOIN source_revisions r"
                 " ON r.revision_id=h.revision_id"
@@ -615,7 +682,8 @@ class SourceRepository:
             ids = list(dict.fromkeys([r[0] for r in pending] + [r[0] for r in rows]))
             spans, used, count = [], 0, 0
             for sid in ids:
-                found = self._revision_spans(sid, as_of=session.date, max_chars=min(4000, 12000 - used))
+                found = self._read_revision_spans(
+                    sid, blocked, as_of=session.date, max_chars=min(4000, 12000 - used))
                 if not found:
                     continue  # Fill from older eligible sessions when newer ones are blocked.
                 spans.extend(found)
@@ -680,7 +748,7 @@ class SourceRepository:
                self._lookup_card_ids(query, session, cutoff, index=index,
                                      index_revision=index_revision))
         out, used, selected = [], 0, set()
-        with self.store._lock:
+        with self._message_filter() as blocked:
             for cid in ids:
                 card = self.store.get(cid)
                 if card is None or not self._lookup_visible(card, session.date, cutoff):
@@ -703,7 +771,7 @@ class SourceRepository:
                         for revision_id, encoded_ids in revisions:
                             if not set(message_ranges).issubset(set(json.loads(encoded_ids))):
                                 continue
-                            loaded = self._revision_spans(sid, revision_id=revision_id,
+                            loaded = self._read_revision_spans(sid, blocked, revision_id=revision_id,
                                 as_of=session.date, max_chars=6000 - used, required=message_ranges)
                             if loaded:
                                 candidates.extend(loaded)
@@ -721,7 +789,7 @@ class SourceRepository:
                                 start = text[0].index(needle)
                                 ranges[mid] = [(start, start + len(needle))]
                         if ranges:
-                            candidates = self._revision_spans(card.session_id, revision_id=rows[0],
+                            candidates = self._read_revision_spans(card.session_id, blocked, revision_id=rows[0],
                                 as_of=session.date, max_chars=6000 - used, required=ranges)
                 for candidate in candidates:
                     size = len(candidate.text)
@@ -837,7 +905,6 @@ class SourceRepository:
             with self.store._lock:
                 return operation(self.store.conn.cursor())
         result = self.store._txn_immediate(operation)
-        self.store._dirty = True
         return result
 
     def reference_locations(self, card_id: str, known_at=None) -> list[dict]:

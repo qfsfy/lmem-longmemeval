@@ -39,7 +39,7 @@ BENCH_SOURCES = frozenset({"build_competition_evidence.py", "audit_typed_memory.
 PUBLIC_EVIDENCE = frozenset(f"docs/evidence/memory-types-20261125/{name}" for name in (
     "working-local12.json", "oracle500-summary.json", "oracle500-reproducibility.json",
     "oracle60-summary.json", "oracle60-paired-audit.json",
-))
+)) | {"docs/evidence/oracle500-20261127/benchmark.json"}
 WINDOWS_VENDOR_EXCLUDES = {
     ".": {"PyWin32.chm"},
     "numpy": {"tests"},

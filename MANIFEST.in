@@ -21,6 +21,7 @@ include docs/assets/lmem-first-note.png
 include docs/evidence/memory-types-20261125/working-local12.json
 include docs/evidence/memory-types-20261125/oracle500-summary.json docs/evidence/memory-types-20261125/oracle500-reproducibility.json
 include docs/evidence/memory-types-20261125/oracle60-summary.json docs/evidence/memory-types-20261125/oracle60-paired-audit.json
+include docs/evidence/oracle500-20261127/benchmark.json
 include scripts/start_embed_server.bat scripts/start_embed8b_server.bat scripts/start_local_server.bat
 include scripts/benchmark_semantic_updates.py scripts/benchmark_glm_updates.py
 include scripts/benchmark_working_memory.py scripts/benchmark_product_oracle.py

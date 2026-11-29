@@ -42,6 +42,7 @@ from lmem.memory.strength import DecayConfig, load_decay_config
 from lmem.memory.store import MemoryStore
 from lmem.memory.timebase import normalize_day_strict, query_dates, today_iso
 from lmem.memory.writer import delete_session_cards
+from lmem.network import normalize_base_url
 from systems.index import DenseIndex
 from systems.write import (AtomStore, _EXTRACT_REASON_CN, dedupe_atoms,
                            extract_atoms_with_status)
@@ -141,7 +142,6 @@ def resolve_openai_endpoint(c: "LLMChoice") -> tuple[str, str, str]:
 
     _model_cfg 与 desktop /api/status 共用，保证探测端点 == 实际调用端点。
     """
-    from systems.model_catalog import normalize_base_url
     try:
         base = normalize_base_url("openai", c.base_url) if c.base_url else ""
     except ValueError:
@@ -373,7 +373,6 @@ class InteractiveMemory:
         url, model = choice.base_url, choice.model
         if not choice.enabled or not url or not model or self._fallback_key_error:
             return None
-        from systems.model_catalog import normalize_base_url
         try:
             url = normalize_base_url(choice.protocol, url)
         except ValueError:
@@ -1170,7 +1169,6 @@ class InteractiveMemory:
             self.store.conn.execute("DELETE FROM atom_meta WHERE id=?", (card_id,))
             self.store.conn.execute("DELETE FROM memory_evidence WHERE card_id=?", (card_id,))
             self.store.conn.commit()
-            self.store._dirty = True
             return True   # 幽灵向量由检索层 allowed-id 过滤
         return self.store.run_write(_op)   # Bug1：串行 + 锁竞争有界重试
 
@@ -1198,7 +1196,6 @@ class InteractiveMemory:
                 self.store.conn.execute(
                     "UPDATE cards SET valid_to=? WHERE id=?", (today, card_id))
             self.store.conn.commit()
-            self.store._dirty = True
             return True
         return self.store.run_write(_op)   # Bug1：串行 + 锁竞争有界重试
 

@@ -20,6 +20,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from lmem.network import LoopbackProxyHandler, loopback_proxy_mounts, normalize_base_url
+
 _RESET_PATTERNS = [
     re.compile(r"(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?)"),          # 2026-10-22 18:00(:00)
     re.compile(r"(\d{1,2}:\d{2}:\d{2})"),                                # 18:00:00
@@ -94,7 +96,7 @@ def check_llm(protocol: str, base_url: str | None, api_key: str | None,
     import urllib.request
     import urllib.error
 
-    from systems.model_catalog import normalize_base_url, redact_detail, resolve_api_key, _NoRedirect
+    from systems.model_catalog import redact_detail, resolve_api_key, _NoRedirect
     key, key_error = resolve_api_key(api_key)
     if key_error:
         return EndpointHealth(status="not_configured", detail=key_error, backend=protocol)
@@ -126,7 +128,8 @@ def check_llm(protocol: str, base_url: str | None, api_key: str | None,
     t0 = time.time()
     try:
         req = urllib.request.Request(url, data=payload, headers=headers)
-        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout) as r:
+        opener = urllib.request.build_opener(LoopbackProxyHandler(), _NoRedirect())
+        with opener.open(req, timeout=timeout) as r:
             return EndpointHealth(status="ok", http_code=r.status,
                                   latency_ms=int((time.time() - t0) * 1000),
                                   model=mname, backend=protocol)
@@ -163,7 +166,7 @@ def get_embedding_health(url: str, timeout: float):
             raise httpx.UnsupportedProtocol("Embedding health requires HTTP or HTTPS.",
                                             request=request)
 
-    with httpx.Client(timeout=timeout, follow_redirects=True,
+    with httpx.Client(timeout=timeout, follow_redirects=True, mounts=loopback_proxy_mounts(),
                       event_hooks={"request": [require_http]}) as client:
         return client.get(url.rstrip("/").removesuffix("/v1") + "/health")
 
@@ -183,7 +186,7 @@ def check_embed(url: str = "http://127.0.0.1:8322", timeout: float = 2.0) -> End
 def fallback_available() -> bool:
     """Only an explicitly configured fallback counts as available."""
     import os
-    from systems.model_catalog import normalize_base_url, resolve_api_key
+    from systems.model_catalog import resolve_api_key
     url = os.environ.get("LMEM_FALLBACK_URL", "").strip()
     model = os.environ.get("LMEM_FALLBACK_MODEL", "").strip()
     if not url or not model:

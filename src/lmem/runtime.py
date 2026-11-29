@@ -7,14 +7,14 @@ InteractiveMemory; this module only resolves startup settings and constructs it.
 from __future__ import annotations
 
 import os
-import math
 import hashlib
 import json
-from dataclasses import asdict, dataclass, field, fields, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Mapping
 
 from lmem.verification import DEFAULT_VERIFICATION_STRATEGY, VerificationStrategy
+from lmem.resilience import ResilienceConfig
 
 
 def resolve_store_path(store_path=None, *, env=None, default=None) -> str:
@@ -87,39 +87,6 @@ class FallbackConfig:
         model = values.get("LMEM_FALLBACK_MODEL", "")
         return cls(bool(url and model), values.get("LMEM_FALLBACK_PROTOCOL", "openai"),
                    url, model, values.get("LMEM_FALLBACK_API_KEY", ""))
-
-
-@dataclass(frozen=True)
-class ResilienceConfig:
-    llm_timeout_s: float = 15.0
-    operation_timeout_s: float = 30.0
-    llm_cooldown_s: float = 300.0
-    embedding_timeout_s: float = 15.0
-    embedding_cooldown_s: float = 30.0
-    index_wait_s: float = 2.0
-    index_retry_min_s: float = 5.0
-    index_retry_max_s: float = 60.0
-
-    @classmethod
-    def from_env(cls, env=None):
-        values = os.environ if env is None else env
-        resolved = {}
-        for item in fields(cls):
-            try:
-                number = float(values.get("LMEM_" + item.name.upper(), item.default))
-                if not math.isfinite(number) or number < 0 or number > 86400:
-                    continue
-                if "timeout" in item.name and not 0.1 <= number <= 300:
-                    continue
-                if item.name == "index_wait_s" and number > 30:
-                    continue
-                resolved[item.name] = number
-            except (TypeError, ValueError):
-                pass
-        result = cls(**resolved)
-        if result.index_retry_max_s < result.index_retry_min_s:
-            result = replace(result, index_retry_max_s=result.index_retry_min_s)
-        return result
 
 
 @dataclass(frozen=True)

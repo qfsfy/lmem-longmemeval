@@ -981,7 +981,6 @@ class AtomStore:
             self.store.commit_write()
             return removed
         evicted = self.store.run_write(_purge)   # Bug1：串行 + 锁竞争有界重试
-        self.store._dirty = True
         return evicted
 
     def ingest_session(self, backend, model_cfg: ModelConfig, session: Session,

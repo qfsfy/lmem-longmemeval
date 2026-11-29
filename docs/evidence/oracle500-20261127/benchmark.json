@@ -1,0 +1,192 @@
+{
+  "schema_version": 1,
+  "full_raw_artifacts_included": false,
+  "benchmark": "LongMemEval Oracle",
+  "run_id": "final-oracle500-20261127-glm53-flash-gpt61-sol",
+  "run_kind": "end_to_end_single_response_per_question_with_same_protocol_worker_resume",
+  "judge_completed_at": "2026-11-27T02:00:53.407561+00:00",
+  "dataset": {
+    "variant": "oracle",
+    "questions": 500,
+    "sha256": "821a2034d219ab45846873dd14c14f12cfe7776e73527a483f9dac095d38620c"
+  },
+  "revision": {
+    "manifest_recorded_git_commit": "4e445b647e05e63e6ced791dfe2c3a23ca5293a2",
+    "working_tree_content_locked": false,
+    "rerun_after_current_repairs": false
+  },
+  "answer_system": {
+    "profile": "current product archive, default cards and dense plus lexical, no frozen memory/cache",
+    "reader": "glm-5.3-flash",
+    "embedding": "embedding-3",
+    "embedding_dimensions": 2048,
+    "single_response_per_question": true,
+    "retry_transport_errors_only": true,
+    "serve_no_evidence_with_empty_packet": true
+  },
+  "judge": {
+    "model": "gpt-6.1-sol",
+    "protocol": "alternative_codex_batch_judge",
+    "official": false,
+    "codex_cli_version": "codex-cli 0.171.0-alpha.13.2",
+    "batch_size": 20,
+    "batches_expected": 25,
+    "batches_accepted": 25,
+    "attempts": 25,
+    "retries": 0,
+    "rubric_source_sha256": "106a7866bb36b0131d70a36c834f1eb2ec73f981b63b289b17d98ea1e0c60f7f"
+  },
+  "results": {
+    "status": "complete",
+    "expected_questions": 500,
+    "judged_questions": 500,
+    "correct": 469,
+    "incorrect": 31,
+    "overall_accuracy": 0.938,
+    "answerable": {
+      "correct": 441,
+      "total": 470,
+      "accuracy": 0.938298
+    },
+    "abstention": {
+      "correct": 28,
+      "total": 30,
+      "accuracy": 0.933333
+    },
+    "by_type": {
+      "temporal-reasoning": {
+        "correct": 120,
+        "total": 127,
+        "accuracy": 0.944882
+      },
+      "temporal-reasoning-abs": {
+        "correct": 6,
+        "total": 6,
+        "accuracy": 1.0
+      },
+      "multi-session": {
+        "correct": 106,
+        "total": 121,
+        "accuracy": 0.876033
+      },
+      "multi-session-abs": {
+        "correct": 10,
+        "total": 12,
+        "accuracy": 0.833333
+      },
+      "knowledge-update": {
+        "correct": 70,
+        "total": 72,
+        "accuracy": 0.972222
+      },
+      "knowledge-update-abs": {
+        "correct": 6,
+        "total": 6,
+        "accuracy": 1.0
+      },
+      "single-session-preference": {
+        "correct": 27,
+        "total": 30,
+        "accuracy": 0.9
+      },
+      "single-session-assistant": {
+        "correct": 55,
+        "total": 56,
+        "accuracy": 0.982143
+      },
+      "single-session-user": {
+        "correct": 63,
+        "total": 64,
+        "accuracy": 0.984375
+      },
+      "single-session-user-abs": {
+        "correct": 6,
+        "total": 6,
+        "accuracy": 1.0
+      }
+    }
+  },
+  "generation_diagnostics": {
+    "answer_attempts": 500,
+    "successful_answer_responses": 500,
+    "answer_types": {
+      "answer": 499,
+      "unparsed_response": 1
+    },
+    "final_failures": 0,
+    "reader_finish_reasons": {
+      "length": 1,
+      "stop": 499
+    },
+    "reader_questions_by_retries": {
+      "0": 500
+    },
+    "reader_empty_evidence_packets": 0,
+    "extraction_statuses": {
+      "deferred": 1,
+      "ok": 939,
+      "partial": 1,
+      "ungrounded": 2,
+      "valid_empty": 5
+    },
+    "llm_phase_events": {
+      "adjudicate_update/response": 21,
+      "extract/error": 1,
+      "extract/response": 2225,
+      "generate/response": 500,
+      "read_update_timeline/response": 2
+    },
+    "embedding_responses": {
+      "http_200": 2801
+    },
+    "llm_usage": {
+      "completion_tokens": 1303185,
+      "prompt_tokens": 8845036,
+      "total_tokens": 10148221
+    }
+  },
+  "input_hypotheses_sha256": "9be78dc649dc3313fc09ddfbe09ba96da9ed2a1564dc2f40fe80ee3d5d4661a4",
+  "source_artifacts": [
+    {
+      "path": "runs/final-oracle500-20261127-glm53-flash-gpt61-sol/answer-manifest.json",
+      "sha256": "d2ae8f3f9b849b4e7432eb4f430a5a8306e3f96e94492ee27e2e737bee1ae21c"
+    },
+    {
+      "path": "runs/final-oracle500-20261127-glm53-flash-gpt61-sol/answer-summary.json",
+      "sha256": "3f5df0fb348e1ef7e16b5ef5ec2951fb80af7d907087319681252bee9843ef43"
+    },
+    {
+      "path": "runs/final-oracle500-20261127-glm53-flash-gpt61-sol/answer_oracle.py",
+      "sha256": "072c1ccf2cd51a30e3526c14ecee265e2db8ffedfdff82d460c7df5447f394f2"
+    },
+    {
+      "path": "runs/final-oracle500-20261127-glm53-flash-gpt61-sol/hypotheses.jsonl",
+      "sha256": "9be78dc649dc3313fc09ddfbe09ba96da9ed2a1564dc2f40fe80ee3d5d4661a4"
+    },
+    {
+      "path": "runs/final-oracle500-20261127-glm53-flash-gpt61-sol/gpt61-sol-judge/manifest.json",
+      "sha256": "7aeed5d318b7f1f5d268bf7b1cd47ac7e3e9bb8cdc864fce0058b35a274bf9bc"
+    },
+    {
+      "path": "runs/final-oracle500-20261127-glm53-flash-gpt61-sol/gpt61-sol-judge/summary.json",
+      "sha256": "a9bca0e079a1e7b9afe1b83fb08afde332c9a900b1f354199295cd2010582375"
+    },
+    {
+      "path": "runs/final-oracle500-20261127-glm53-flash-gpt61-sol/independent-verification.json",
+      "sha256": "34ccb1da8bc6c85c5edddbe370d86bb373e101e1ce0682ad7096aaf5c41c3508"
+    },
+    {
+      "path": "runs/final-oracle500-20261127-glm53-flash-gpt61-sol/grade_oracle.py",
+      "sha256": "88fdd646d9cbbb5ccf8b09b0b13de96cc706b202a080942e501bfcc1b95afbc7"
+    }
+  ],
+  "limitations": [
+    "Historical run completed on 2026-11-27; no new model generation or judging was run for the current repair commit.",
+    "The answer manifest records HEAD but does not lock every working-tree file or establish a clean checkout.",
+    "GPT-6.1-Sol used a Codex CLI batch judge; this is not the official GPT-4o benchmark score.",
+    "Oracle supplies evidence sessions; this score does not measure LongMemEval S or M full-history retrieval.",
+    "One generation ended at its token limit and was recorded as unparsed_response; its original response remains included in the 500 judged answers.",
+    "The run resumed across three workers using the same protocol, with one successful generation response per question.",
+    "This aggregate exports no raw questions, gold answers, histories, predictions or credentials. Source artifact hashes do not replace access to the original artifacts for independent reproduction."
+  ]
+}

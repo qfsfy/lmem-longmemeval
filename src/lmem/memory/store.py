@@ -125,7 +125,7 @@ _SELECT_COLS = ", ".join(CARD_COLUMNS)
 
 
 class _BM25:
-    """标准 BM25（k1=1.5, b=0.75），支持 allowed id 过滤。"""
+    """标准 BM25（k1=1.2, b=0.75），支持 allowed id 过滤。"""
 
     def __init__(self) -> None:
         self._docs: dict[str, Counter] = {}
@@ -247,7 +247,6 @@ class MemoryStore:
             self.conn.executescript(_INDEX_DDL)
         self._index = _BM25()
         self._lexical_revision = None
-        self._dirty = True
         # 唯一 DecayConfig 挂载点（design §4.1：默认关闭；InteractiveMemory/V8 注入）
         self.decay_cfg = DecayConfig()
 
@@ -379,7 +378,6 @@ class MemoryStore:
             f"ON CONFLICT(id) DO UPDATE SET {assignments}",
             card.to_row(),
         )
-        self._dirty = True
         return "updated" if existed else "inserted"
 
     def _txn_immediate(self, fn):
@@ -415,6 +413,19 @@ class MemoryStore:
     def commit_write(self) -> None:
         if not self._in_write_batch:
             self.conn.commit()
+
+    @contextmanager
+    def read_snapshot(self):
+        """Share a SQLite snapshot across related reads, including inside a write."""
+        with self._lock:
+            if self.conn.in_transaction:
+                yield
+                return
+            self.conn.execute("BEGIN")
+            try:
+                yield
+            finally:
+                self.conn.rollback()
 
     @contextmanager
     def write_connection(self):
@@ -480,7 +491,6 @@ class MemoryStore:
             cur.execute("UPDATE cards SET valid_to=?, superseded_by=?, version=version+1 "
                         "WHERE id=?", (date_n, new_id, old_id))
             bitemporal.record_transition(cur, old_id, new_id, "supersede", date_n)
-            self._dirty = True
         self._txn_immediate(_op)
 
     def correct(self, old_id: str, new_id: str) -> bool:
@@ -590,7 +600,6 @@ class MemoryStore:
                           "source_forget_barriers", "source_retries"):
                     if t in tables:
                         self.conn.execute(f"DELETE FROM {t}")
-            self._dirty = True
 
     def temporal_cards(self, valid_at, known_at=None, *, legacy_as_of=False):
         """Return a fact-date snapshot from currently retained cards."""
@@ -681,35 +690,42 @@ class MemoryStore:
                 "SELECT session_id, date, n_turns FROM sessions").fetchall()
 
     def stats(self) -> dict:
-        with self._lock:            # Bug1③：桌面 UI 锁外 stats 与监听写并发的串行化
-            cards = self.all_cards()
-            today = today_iso()
-            by_kind: dict[str, int] = {}
-            for c in cards:
-                by_kind[c.kind] = by_kind.get(c.kind, 0) + 1
-            return {
-                "sessions": len(self.sessions()),
-                "cards": len(cards),
-                "by_kind": by_kind,
-                "active": sum(c.current_status(today) == "active" for c in cards),
-                "forgotten": sum(1 for c in cards if c.forget_request_id is not None),
-            }
+        return self._aggregate_counts(group_by_kind=True)
 
     def counts(self) -> dict:
-        """轻量计数（UI 每秒刷新用，不全量物化卡片）。"""
+        """Count cards by availability and count stored sessions."""
+        return self._aggregate_counts(group_by_kind=False)
+
+    def _aggregate_counts(self, *, group_by_kind: bool) -> dict:
+        kind = "kind" if group_by_kind else "NULL"
+        grouping = "GROUP BY kind" if group_by_kind else ""
+        # One statement keeps session and card counts on the same SQLite snapshot.
         with self._lock:
-            cards = self.conn.execute("SELECT COUNT(*) FROM cards").fetchone()[0]
-            active = self.conn.execute(
-                "SELECT COUNT(*) FROM cards WHERE forget_request_id IS NULL AND COALESCE(corrected_by,'')='' "
-                "AND current_interval_status(valid_from,valid_to,superseded_by,assertion_type,?)='active'",
-                (today_iso(),)).fetchone()[0]
-            forgotten = self.conn.execute(
-                "SELECT COUNT(*) FROM cards WHERE forget_request_id IS NOT NULL"
-            ).fetchone()[0]
-            sessions = self.conn.execute(
-                "SELECT COUNT(*) FROM sessions").fetchone()[0]
-            return {"cards": cards, "active": active, "forgotten": forgotten,
-                    "sessions": sessions}
+            rows = self.conn.execute(f"""
+                SELECT card_kind, cards, active, forgotten, sessions
+                FROM (SELECT COUNT(*) AS sessions FROM sessions)
+                LEFT JOIN (
+                    SELECT {kind} AS card_kind, COUNT(*) AS cards,
+                           COUNT(CASE WHEN forget_request_id IS NULL AND COALESCE(corrected_by, '')=''
+                                AND current_interval_status(valid_from,valid_to,superseded_by,assertion_type,?)='active'
+                                THEN 1 END) AS active,
+                           COUNT(forget_request_id) AS forgotten
+                    FROM cards
+                    {grouping}
+                ) ON 1
+                """, (today_iso(),)).fetchall()
+        counts = {"sessions": rows[0][4], "cards": 0, "active": 0, "forgotten": 0}
+        by_kind = {}
+        for card_kind, cards, active, forgotten, _ in rows:
+            if cards:
+                counts["cards"] += cards
+                counts["active"] += active
+                counts["forgotten"] += forgotten
+                if group_by_kind:
+                    by_kind[card_kind] = cards
+        if group_by_kind:
+            counts["by_kind"] = by_kind
+        return counts
 
     # ---------------------------------------------------------- 检索
 
@@ -719,7 +735,6 @@ class MemoryStore:
             return
         self._index.rebuild(self.conn.execute("SELECT id, content FROM cards").fetchall())
         self._lexical_revision = revision
-        self._dirty = False
 
     def rank_lexical(self, query, k, by_id):
         """Rank caller-selected cards without replacing their historical projections."""
@@ -897,7 +912,6 @@ class MemoryStore:
             holder["applied"] = applied
 
         self._txn_immediate(_op)    # 评审：BEGIN 移出 try（锁错误不被 ROLLBACK 掩盖）+ 有界重试
-        self._dirty = True
         applied = holder["applied"]
         return {"request_id": request_id, "forgotten": applied,
                 "forgotten_at": fd, "count": len(applied)}
@@ -925,7 +939,6 @@ class MemoryStore:
             holder["restored"] = restored
 
         self._txn_immediate(_op)    # 评审：同型事务安全修复
-        self._dirty = True
         return holder["restored"]
 
     def forget_audit_rows(self, limit: int = 100) -> list[dict]:

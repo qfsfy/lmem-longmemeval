@@ -15,6 +15,7 @@ from contextlib import nullcontext
 from typing import Optional
 
 from lmem.agent_api import is_loopback_host
+from lmem.network import default_loopback_proxy_environment
 
 DEMO_TEXT = """2024-01-10 | My name is Xiaoming. I live in Beijing and I work as a software engineer. I love hiking on weekends and my favorite color is blue.
 
@@ -294,7 +295,9 @@ def launch(memory, host: str = "127.0.0.1", port: int = 7860,
         demo.load(_stats_md, None, stats_md)
 
     try:
-        demo.launch(server_name=host, server_port=port, inbrowser=True, share=share,
-                    auth=auth, show_error=not publicly_accessible, quiet=False)
+        # Gradio uses its own HTTP client to check the local server during launch.
+        with default_loopback_proxy_environment():
+            demo.launch(server_name=host, server_port=port, inbrowser=True, share=share,
+                        auth=auth, show_error=not publicly_accessible, quiet=False)
     finally:
         demo.close()  # The CLI owns the borrowed memory, including its REST peer.

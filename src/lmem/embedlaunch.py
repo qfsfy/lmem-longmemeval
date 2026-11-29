@@ -99,11 +99,12 @@ def _stop_owned(proc, timeout: float = 5.0) -> str:
 def healthy(tier: str, timeout: float = 1.5) -> bool:
     """嵌入服务是否在线（与 systems.embedders.embed_server_alive 同协议）。"""
     import urllib.request
+    from lmem.network import LoopbackProxyHandler
     if tier not in TIERS:
         return True
     url = f"http://127.0.0.1:{TIERS[tier]['port']}/health"
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
+        with urllib.request.build_opener(LoopbackProxyHandler()).open(url, timeout=timeout) as r:
             return r.status == 200
     except Exception:  # noqa: BLE001
         return False

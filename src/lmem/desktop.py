@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
 import os
 import threading
 import time
 import webbrowser
+from traceback import walk_tb
 from uuid import uuid4
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -29,6 +31,7 @@ from lmem.apiprofiles import Profile
 _WEBUI = Path(__file__).resolve().parent / "webui"
 _ASSETS = Path(__file__).resolve().parent / "assets"
 _PORT = 7870
+_LOG = logging.getLogger(__name__)
 
 DEMO_TEXT = """2024-01-10 | My name is Xiaoming. I live in Beijing and I work as a software engineer. I love hiking on weekends and my favorite color is blue.
 
@@ -51,12 +54,40 @@ _CONTENT_TYPES = {
 }
 
 
-class HTTPError(Exception):
-    """携带 HTTP 状态码的业务错误（listen_turn 409/429/503 等）。"""
+class HTTPError(RuntimeError):
+    """A deliberate HTTP response with a client-safe message."""
 
     def __init__(self, code: int, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+class InvalidRequest(HTTPError, ValueError):
+    def __init__(self, message: str) -> None:
+        super().__init__(400, message)
+
+
+def _log_failure(level: int, operation: str, error: Exception) -> None:
+    # Exception messages and frame locals can contain API keys or request data.
+    frames = " -> ".join(f"{Path(frame.f_code.co_filename).name}:{line} {frame.f_code.co_name}"
+                         for frame, line in walk_tb(error.__traceback__))
+    _LOG.log(level, "%s failed (%s) [%s]", operation, type(error).__name__, frames)
+
+
+def _string_field(data: dict, field: str, default: str = "") -> str:
+    value = data.get(field)
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise InvalidRequest(f"{field} 必须是字符串")
+    return value
+
+
+def _object_field(data: dict, field: str) -> dict | None:
+    value = data.get(field)
+    if value is not None and not isinstance(value, dict):
+        raise InvalidRequest(f"{field} 必须是 JSON 对象")
+    return value
 
 
 def offline_trial() -> dict:
@@ -150,6 +181,13 @@ class State:
             self.config_result.document, config_path=self.config_result.path,
             overrides={"store_path": self._store_override, "space": self._space_override})
 
+    @staticmethod
+    def _configured_store_path(config) -> str:
+        try:
+            return config.effective_store_path
+        except ValueError as exc:
+            raise HTTPError(409, "记忆空间的存储路径无效，请检查配置") from exc
+
     def view_revision(self, config=None) -> str:
         """Bind a browser action to its displayed kernel or unopened target."""
         with self.lock:
@@ -158,7 +196,7 @@ class State:
             if config is None and not self._legacy_state:
                 self._reload_config()
                 config = self._runtime_config()
-            target = self.store_path if self._legacy_state else config.effective_store_path
+            target = self.store_path if self._legacy_state else self._configured_store_path(config)
             selected = "default" if self._legacy_state else config.space
             return hashlib.sha256(f"{self.memory_revision}\0{selected}\0{target}".encode()).hexdigest()
 
@@ -179,14 +217,17 @@ class State:
             running = getattr(self.memory, "space", "default") if self.memory is not None else None
             return {"spaces": sorted(set(list_spaces(config.store_path)) | {selected, config.space}),
                     "selected": selected, "effective": config.space, "running": running,
-                    "override": self._space_override, "store_path": config.effective_store_path,
+                    "override": self._space_override, "store_path": self._configured_store_path(config),
                     "revision": self.config_result.revision,
                     "restart_required": bool(running is not None and running != config.space)}
 
     def select_space(self, body: dict) -> dict:
         from lmem import settings
         from lmem.spaces import validate_space
-        selected = validate_space(body.get("space"))
+        try:
+            selected = validate_space(body.get("space"))
+        except ValueError as exc:
+            raise InvalidRequest(str(exc)) from exc
         revision = body.get("revision")
         if not isinstance(revision, str) or not revision:
             raise HTTPError(409, "请先读取记忆空间及配置版本，再保存")
@@ -239,7 +280,7 @@ class State:
         from lmem import settings
         if "document_text" in body:
             if not isinstance(body["document_text"], str):
-                raise ValueError("document_text 必须是 JSON 文本")
+                raise InvalidRequest("document_text 必须是 JSON 文本")
             return settings.parse_document(body["document_text"])
         return body.get("document")
 
@@ -276,8 +317,8 @@ class State:
                 sessions = st.get("sessions", 0)
                 by_kind = st.get("by_kind") or {}
                 llm, embed_running = st["llm"], st["embed"]
-            except Exception:  # noqa: BLE001 - 与写入并发时的瞬时错误
-                pass
+            except Exception as exc:  # noqa: BLE001 - keep the overview available
+                _log_failure(logging.WARNING, "Desktop memory statistics", exc)
         notice = ""
         if not running:
             notice = "保存笔记时会启动当前空间。默认可在本地记录和搜索，无需 API 密钥。"
@@ -295,8 +336,8 @@ class State:
             notice = "；".join(filter(None, [notice, *degradation]))
         if self.config_result and self.config_result.diagnostics:
             notice = "；".join(filter(None, [notice, *self.config_result.diagnostics]))
-        persistent = st.get("persistent", self.store_path != ":memory:") if running else (
-            config.effective_store_path != ":memory:" if config is not None else self.store_path != ":memory:")
+        persistent_path = self._configured_store_path(config) if not running and config is not None else self.store_path
+        persistent = st.get("persistent", persistent_path != ":memory:")
         if not persistent:
             notice = "；".join(filter(None, [notice, "当前为临时内存模式，退出后记忆不会保留，请修复配置后重新启动"]))
         out = {
@@ -417,24 +458,29 @@ class State:
             self._reload_config()
             profile = self.active_profile()
             old = self.memory
-            mem = self._runtime_config().create_memory() if not self._legacy_state else create_memory(
-                llm=profile.to_llm_choice(),
-                embed=EmbedChoice(tier=self.embed_tier,
-                                  url=self.embedding.get("base_url") or None,
-                                  model=self.embedding.get("model") or None,
-                                  api_key=self.embedding.get("api_key") or None),
-                store_path=self.store_path)
+            config = None if self._legacy_state else self._runtime_config()
+            if config is not None:
+                store_path = self._configured_store_path(config)
+                mem = config.create_memory()
+            else:
+                mem = create_memory(llm=profile.to_llm_choice(),
+                                    embed=EmbedChoice(tier=self.embed_tier,
+                                                      url=self.embedding.get("base_url") or None,
+                                                      model=self.embedding.get("model") or None,
+                                                      api_key=self.embedding.get("api_key") or None),
+                                    store_path=self.store_path)
             try:
                 st = mem.stats()
-                if self.config_result:
+                if config is not None:
                     from lmem.listener import ListenerService, migration
                     from lmem.listener.config import bind_shared_config
-                    config = self._runtime_config()
-                    store_path = config.effective_store_path
                     root = config.listen_root()
-                    bind_shared_config(root, self._config_path, space=config.space,
-                                       store_path=store_path,
-                                       store_override=config.store_path if self._store_override is not None else None)
+                    try:
+                        bind_shared_config(root, self._config_path, space=config.space,
+                                           store_path=store_path,
+                                           store_override=config.store_path if self._store_override is not None else None)
+                    except ValueError as exc:
+                        raise HTTPError(409, "监听目录与记忆空间配置不匹配") from exc
                     if root != self.listen_root:
                         migrated = migration.migrate_listen_config(root)
                         listener = ListenerService(
@@ -471,26 +517,37 @@ class State:
                 memory.close()
 
     def purge_session(self, session_id: str, *, execute: bool = False) -> dict:
+        if not session_id.strip():
+            raise InvalidRequest("session_id 不能为空")
         if not isinstance(execute, bool):
-            raise ValueError("execute must be a boolean")
+            raise InvalidRequest("execute 必须是布尔值")
         with self.lock:
-            if self.memory is None:
-                raise RuntimeError("Memory system is not started")
-            return self.memory.purge_session(session_id, preview=not execute)
+            return self._started_memory().purge_session(session_id, preview=not execute)
+
+    def _started_memory(self):
+        """Get the running instance while holding State.lock."""
+        if self.memory is None:
+            raise HTTPError(409, "系统未启动，请先点「启动系统」")
+        return self.memory
 
     def ask(self, question: str, as_of: str = "", **axes) -> dict:
+        from lmem.memory.timebase import query_dates
+
+        try:
+            query_dates(as_of, axes.get("valid_at"), axes.get("known_at"))
+        except ValueError as exc:
+            raise InvalidRequest(str(exc)) from exc
         with self.lock:
-            if self.memory is None:
-                raise RuntimeError("系统未启动，请先点「启动系统」")
-            out = self.memory.answer(question, as_of or None, **axes)
+            memory = self._started_memory()
+            out = memory.answer(question, as_of or None, **axes)
             self.qa += 1
-            out["cards"] = self.memory.stats()["cards"]
+            out["cards"] = memory.stats()["cards"]
             return out
 
     def ingest(self, text: str, conversation_id: str = "") -> dict:
         with self.lock:
             if self.memory is None:
-                raise RuntimeError("系统未启动：请先到「总览」点「启动系统」，再导入记忆")
+                raise HTTPError(409, "系统未启动：请先到「总览」点「启动系统」，再导入记忆")
             if not isinstance(conversation_id, str):
                 raise HTTPError(400, "conversation_id 必须是字符串")
             out = (self.memory.ingest_text(text, conversation_id=conversation_id)
@@ -565,7 +622,7 @@ class State:
     def delete_card(self, card_id: str) -> dict:
         """删除派生卡及证据链接；原始会话保留，可另行预览会话清除。"""
         with self.lock:
-            return {"ok": self.memory.delete_card(card_id), "source_retained": True}
+            return {"ok": self._started_memory().delete_card(card_id), "source_retained": True}
 
     def set_validity(self, card_id: str, active: bool) -> dict:
         """P1-3：手动失效/恢复单卡（双时间轴入口）。
@@ -573,26 +630,24 @@ class State:
         active=True 遇 forgotten/superseded 返回 False（分别走恢复遗忘/保留历史）。
         """
         with self.lock:
-            return {"ok": self.memory.set_card_validity(card_id, active)}
+            return {"ok": self._started_memory().set_card_validity(card_id, active)}
 
     # ------------------------------------------------------------ 遗忘（REQ-4）
     def forget_preview(self, request: str, request_type: str = "factual") -> dict:
         """桌面永远先预览（design §8.1）：候选 status/forgotten_at + evidence_span。"""
         with self.lock:
-            if self.memory is None:
-                raise RuntimeError("系统未启动：请先到「总览」点「启动系统」")
-            return self.memory.forget(request, request_type, dry_run=True)
+            return self._started_memory().forget(request, request_type, dry_run=True)
 
     def forget_confirm(self, token: str, approved_ids: list | None = None,
                        approval: str = "") -> dict:
         with self.lock:
-            return self.memory.forget_confirm(token, approved_ids, approval or None)
+            return self._started_memory().forget_confirm(token, approved_ids, approval or None)
 
     def forget_restore(self, request_id: str = "", card_id: str = "") -> dict:
         """恢复遗忘：request_id XOR card_id。"""
         with self.lock:
-            return self.memory.restore_forget(request_id=request_id or None,
-                                              card_id=card_id or None)
+            return self._started_memory().restore_forget(request_id=request_id or None,
+                                                         card_id=card_id or None)
 
     def forget_audit(self) -> dict:
         """审计视图：#hash8 · 类型 · 状态 · N（不含请求原文，design §8.2）。"""
@@ -611,6 +666,7 @@ class State:
                 self._reload_config()
                 if not self._legacy_state:
                     config = self._runtime_config()
+                    self._configured_store_path(config)
                     memory = config.create_memory(embed_tier="none")
                     try:
                         memory.reset()
@@ -836,35 +892,57 @@ class State:
         return uniq
 
     # ------------------------------------------------ 监听控制 API
+    @staticmethod
+    def _update_listener(update, *args, **kwargs) -> dict:
+        try:
+            return update(*args, **kwargs)
+        except RuntimeError as exc:
+            # ListenConfig.mutate names these repairable configuration states.
+            if str(exc).startswith(("config_invalid:", "config_unsupported:")):
+                raise HTTPError(409, "监听配置不可用，请检查或更新配置后重试") from exc
+            raise
+
     def listen_config(self, body: dict) -> dict:
+        enabled = body.get("enabled")
+        require_consumer = body.get("require_consumer_alive")
+        if require_consumer is not None and not isinstance(require_consumer, bool):
+            raise InvalidRequest("require_consumer_alive 必须是布尔值")
+        rounds = body.get("rounds")
+        if rounds is not None:
+            try:
+                rounds = int(rounds)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise InvalidRequest("rounds 必须是整数") from exc
         with self._lifecycle_lock:
-            cfg = self.listener.set_config(enabled=body.get("enabled"),
-                                           rounds=body.get("rounds"),
-                                           require_consumer_alive=body.get("require_consumer_alive"))
+            cfg = self._update_listener(self.listener.set_config, enabled=enabled, rounds=rounds,
+                                        require_consumer_alive=require_consumer)
             if cfg["enabled"]:
                 self.listener.start_background()
             return cfg
 
     def listen_source(self, body: dict) -> dict:
-        agent = (body.get("agent") or "").strip()
+        agent = _string_field(body, "agent").strip()
         if "enabled" not in body:
-            raise RuntimeError("需要 agent 与 enabled 字段")
+            raise InvalidRequest("需要 agent 与 enabled 字段")
         from lmem.listener.config import BUILTIN_SOURCES
         if agent not in BUILTIN_SOURCES:
-            raise RuntimeError(f"未知来源: {agent}")
+            raise InvalidRequest("未知监听来源")
         with self._lifecycle_lock:
-            cfg = self.listener.set_source(agent, bool(body.get("enabled")))
+            cfg = self._update_listener(self.listener.set_source, agent, bool(body.get("enabled")))
             if cfg["enabled"] and any(cfg["sources"].values()):
                 self.listener.start_background()
             return cfg
 
     def assistant_setup(self, action: str, body: dict, view: str | None) -> dict:
         from lmem import onboarding
-        agent = body.get("agent", "")
-        mode = body.get("mode", "")
+        agent = _string_field(body, "agent")
+        mode = _string_field(body, "mode")
         if action not in ("apply", "status", "probe"):
-            raise ValueError("未知助手接入操作")
-        onboarding.validate(agent, mode if action == "apply" else None)
+            raise InvalidRequest("未知助手接入操作")
+        try:
+            onboarding.validate(agent, mode if action == "apply" else None)
+        except ValueError as exc:
+            raise InvalidRequest(str(exc)) from exc
         with self._lifecycle_lock:
             with self.lock:
                 if not view:
@@ -875,10 +953,11 @@ class State:
                 space = runtime.space if runtime else "default"
                 if body.get("space") != space:
                     raise HTTPError(409, "选中的记忆空间已改变，请刷新后重新接入")
+                store_path = self._configured_store_path(runtime) if runtime else self.store_path
                 if self.memory and (getattr(self.memory, "space", "default") != space
-                                    or runtime and runtime.effective_store_path != self.store_path):
+                                     or store_path != self.store_path):
                     raise HTTPError(409, "请到总览启动新选中的空间，再接入助手")
-                if (runtime.effective_store_path if runtime else self.store_path) == ":memory:":
+                if store_path == ":memory:":
                     raise HTTPError(409, "请先选用持久存储，临时空间无法跨会话记忆")
                 if action == "apply" and mode == "automatic" and runtime and runtime.memory.derived_only:
                     raise HTTPError(409, "该空间仅保存派生记忆。自动监听需要写入对话队列，请选择按需记忆。")
@@ -940,15 +1019,15 @@ class State:
         """REST 直报通道 v2：适配层无条件 agent=custom / channel=rest；
         请求里的 agent 字段一律丢弃（不进策略判断/spool/日志/UI）。"""
         from lmem.listener import spool
-        role = (body.get("role") or "").strip().lower()
-        content = body.get("content") or ""
+        role = _string_field(body, "role").strip().lower()
+        content = _string_field(body, "content")
         if role not in ("user", "assistant") or not content.strip():
             raise HTTPError(400, "需要 role(user|assistant) 与非空 content")
         result = spool.append_event_result(self.listener.root, {
             "ts": spool.now_ts(),
             "agent": "custom",
             "channel": "rest",
-            "session_id": (body.get("session_id") or "rest").strip()[:64],
+            "session_id": (_string_field(body, "session_id") or "rest").strip()[:64],
             "event": "turn", "role": role,
             "content": content,
         }, wait_budget_s=spool.CHANNEL_BUDGET_S)
@@ -968,24 +1047,23 @@ class State:
     def save_profile(self, original: str | None, data: dict) -> dict:
         with self.lock:
             self._reload_config()
-            name = (data.get("name") or "").strip()
+            name = _string_field(data, "name").strip()
             if not name:
-                raise RuntimeError("连接名称不能为空")
+                raise InvalidRequest("连接名称不能为空")
             if any(p.name == name and p.name != original for p in self.profiles):
-                raise RuntimeError(f"已有名为「{name}」的连接，请换一个名字")
-            p = Profile(name=name, protocol=data.get("protocol", "openai"),
-                        base_url=(data.get("base_url") or "").strip(),
-                        model=(data.get("model") or "").strip(),
-                        api_key=(data.get("api_key") or "").strip())
+                raise HTTPError(409, f"已有名为「{name}」的连接，请换一个名字")
+            p = Profile(name=name, protocol=_string_field(data, "protocol", "openai"),
+                        base_url=_string_field(data, "base_url").strip(),
+                        model=_string_field(data, "model").strip(),
+                        api_key=_string_field(data, "api_key").strip())
             if data.get("clear_api_key"):
                 p.api_key = ""
             if p.protocol not in apiprofiles.PROTOCOLS:
-                raise ValueError("不支持的模型协议")
+                raise InvalidRequest("不支持的模型协议")
             if p.protocol != "mock":
-                from systems.model_catalog import normalize_base_url
-                p.base_url = normalize_base_url(p.protocol, p.base_url)
+                p.base_url = self._normalize_endpoint(p.protocol, p.base_url)
                 if not p.model:
-                    raise ValueError("请先查询并选择模型，或手动填写模型名")
+                    raise InvalidRequest("请先查询并选择模型，或手动填写模型名")
             if original:
                 for i, old in enumerate(self.profiles):
                     if old.name == original:
@@ -999,7 +1077,7 @@ class State:
                             self.active_name = name
                         break
                 else:
-                    raise RuntimeError("要编辑的连接不存在")
+                    raise HTTPError(404, "要编辑的连接不存在")
             else:
                 self.profiles.append(p)
             self._persist()
@@ -1009,7 +1087,7 @@ class State:
         with self.lock:
             self._reload_config()
             if not any(p.name == name for p in self.profiles):
-                raise RuntimeError(f"连接「{name}」不存在")
+                raise HTTPError(404, "要启用的连接不存在")
             self.active_name = name
             self._persist()
             return {"ok": True}
@@ -1018,7 +1096,7 @@ class State:
         with self.lock:
             self._reload_config()
             if len(self.profiles) <= 1:
-                raise RuntimeError("至少保留一个连接配置")
+                raise HTTPError(409, "至少保留一个连接配置")
             self.profiles = [p for p in self.profiles if p.name != name]
             if self.active_name == name:
                 self.active_name = self.profiles[0].name
@@ -1029,7 +1107,7 @@ class State:
         with self.lock:
             self._reload_config()
             if tier not in {t for t, _ in apiprofiles.EMBED_TIERS} and tier != self.embed_tier:
-                raise RuntimeError(f"未知嵌入档位: {tier}")
+                raise InvalidRequest("未知嵌入档位")
             values = dict(self.embedding)
             if config is not None:
                 values = {k: str(config.get(k) or "").strip()
@@ -1037,16 +1115,15 @@ class State:
                 if config.get("clear_api_key"):
                     values["api_key"] = ""
                 if tier == "openai":
-                    from systems.model_catalog import normalize_base_url
-                    values["base_url"] = normalize_base_url("openai", values["base_url"])
+                    values["base_url"] = self._normalize_endpoint("openai", values["base_url"])
                     if not values["model"]:
-                        raise ValueError("请先查询并选择嵌入模型，或手动填写模型名")
+                        raise InvalidRequest("请先查询并选择嵌入模型，或手动填写模型名")
                 if (not values["api_key"] and not config.get("clear_api_key")
                         and self._same_endpoint("openai", values["base_url"], "openai",
                                                 self.embedding.get("base_url", ""))):
                     values["api_key"] = self.embedding.get("api_key", "")
             elif tier == "openai" and not (values.get("base_url") and values.get("model")):
-                raise ValueError("请填写嵌入服务地址并选择模型")
+                raise InvalidRequest("请填写嵌入服务地址并选择模型")
             self.embed_tier = tier
             self.embedding = values
             self._persist()
@@ -1070,10 +1147,18 @@ class State:
             self._reload_config()
 
     @staticmethod
+    def _normalize_endpoint(protocol: str, url: str) -> str:
+        from lmem.network import normalize_base_url
+        try:
+            return normalize_base_url(protocol, url)
+        except ValueError as exc:
+            raise InvalidRequest(str(exc)) from exc
+
+    @staticmethod
     def _same_endpoint(protocol, url, old_protocol, old_url) -> bool:
         if protocol != old_protocol:
             return False
-        from systems.model_catalog import normalize_base_url
+        from lmem.network import normalize_base_url
         try:
             return normalize_base_url(protocol, url) == normalize_base_url(protocol, old_url)
         except ValueError:
@@ -1083,19 +1168,20 @@ class State:
         """Editing can reuse a saved secret only for that same endpoint."""
         if draft.get("clear_api_key"):
             return ""
-        key = (draft.get("api_key") or "").strip()
+        key = _string_field(draft, "api_key").strip()
         if key:
             return key
+        url = _string_field(draft, "base_url")
         with self.lock:
             if draft.get("purpose") == "embedding":
                 old = self.embedding
-                if self._same_endpoint("openai", draft.get("base_url", ""),
+                if self._same_endpoint("openai", url,
                                        "openai", old.get("base_url", "")):
                     return old.get("api_key", "")
             else:
                 for p in self.profiles:
                     if (p.name == draft.get("original") and self._same_endpoint(
-                            draft.get("protocol") or "openai", draft.get("base_url", ""),
+                             _string_field(draft, "protocol") or "openai", url,
                             p.protocol, p.base_url)):
                         return p.api_key
         return ""
@@ -1106,7 +1192,7 @@ class State:
             with self.lock:
                 self._reload_config()
                 if not self.config_result.valid:
-                    raise ValueError("共享配置无效，请先在配置页修复")
+                    raise HTTPError(409, "共享配置无效，请先在配置页修复")
                 return connection_env(self._runtime_config(),
                                       snapshot=self._store_override is not None)
         from systems.interactive import EmbedChoice
@@ -1122,17 +1208,17 @@ class State:
         from systems.config import load_env
         from systems.health import check_llm
         load_env()
-        proto = draft.get("protocol") or "openai"
+        proto = _string_field(draft, "protocol") or "openai"
         key = self._draft_key(draft)
-        h = check_llm(proto, (draft.get("base_url") or "").strip() or None,
-                      key or None, (draft.get("model") or "").strip() or None)
+        h = check_llm(proto, _string_field(draft, "base_url").strip() or None,
+                      key or None, _string_field(draft, "model").strip() or None)
         return h.as_dict() | {"summary": h.summary()}
 
     def list_models(self, draft: dict) -> dict:
         """查询端点可用模型列表；失败返回 ok=False（前端降级为手输）。"""
         from systems.model_catalog import discover_models
-        url = (draft.get("base_url") or "").strip()
-        return discover_models(draft.get("protocol") or "openai", url,
+        url = _string_field(draft, "base_url").strip()
+        return discover_models(_string_field(draft, "protocol") or "openai", url,
                                self._draft_key(draft) or None)
 
     def api_status(self) -> dict:
@@ -1215,13 +1301,66 @@ def make_handler() -> type:
         def _error(self, msg, code=400):
             self._json({"error": str(msg)}, code)
 
+        def _request_failure(self, error: Exception, path: str) -> None:
+            operation = f"{self.command} {path if path.startswith('/api/') else '(static)'}"
+            if isinstance(error, HTTPError):
+                if error.code >= 500:
+                    _log_failure(logging.WARNING if error.code == 503 else logging.ERROR, operation, error)
+                self._error(error, error.code)
+                return
+            if isinstance(error, autoconfig.AssistantConfigError):
+                self._error(error, 400)
+                return
+
+            from lmem.listener.fileops import LockTimeout
+            from lmem.listener.service import SideEffectLockTimeout
+            from lmem.memory.sources import SourceRetentionConflict, SourceRevisionChanged
+            from lmem.memory.store import DatabaseBusy
+            from lmem.settings import ConfigConflictError, ConfigError
+
+            if isinstance(error, ConfigConflictError):
+                self._error("配置已被其他进程修改，请重新读取并合并后保存", 409)
+                return
+            if isinstance(error, SourceRetentionConflict):
+                self._error(error, 409)
+                return
+            if isinstance(error, ConfigError):
+                # Shared-config writes wrap filesystem and lock errors in ConfigError.
+                underlying = error.__cause__ or error.__context__
+                if not isinstance(underlying, (OSError, LockTimeout)):
+                    self._error(error)
+                    return
+                error = underlying
+            if isinstance(error, (DatabaseBusy, LockTimeout, SideEffectLockTimeout, SourceRevisionChanged,
+                                  TimeoutError, ConnectionError, BlockingIOError)):
+                _log_failure(logging.WARNING, operation, error)
+                self._error("记忆服务暂不可用，请稍后重试", 503)
+            else:
+                _log_failure(logging.ERROR, operation, error)
+                self._error("桌面服务发生内部错误，请查看服务日志", 500)
+
+        def _request_url(self):
+            try:
+                return urlparse(self.path)
+            except ValueError as exc:
+                raise InvalidRequest("请求地址无效") from exc
+
         def _body(self) -> dict:
-            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                if n < 0:
+                    raise ValueError
+            except ValueError as exc:
+                self.close_connection = True
+                raise InvalidRequest("Content-Length 无效") from exc
             if not n:
                 return {}
-            if n < 0 or n > self.MAX_BODY:
-                raise RuntimeError("请求体过大（上限 10MB）")
+            if n > self.MAX_BODY:
+                self.close_connection = True
+                raise HTTPError(413, "请求体过大（上限 10MB）")
             raw = self.rfile.read(n)
+            if len(raw) != n:
+                raise InvalidRequest("请求体不完整")
             try:
                 text = raw.decode("utf-8")
             except UnicodeDecodeError:
@@ -1231,18 +1370,20 @@ def make_handler() -> type:
                     result = {}
                     for key, value in pairs:
                         if key in result:
-                            raise ValueError("请求 JSON 含重复字段")
+                            raise InvalidRequest("请求 JSON 含重复字段")
                         result[key] = value
                     return result
                 def reject_constant(_):
-                    raise ValueError("请求 JSON 数值必须为有限值")
+                    raise InvalidRequest("请求 JSON 数值必须为有限值")
                 result = json.loads(text, object_pairs_hook=unique_keys,
                                     parse_constant=reject_constant)
                 if not isinstance(result, dict):
-                    raise ValueError("请求 JSON 顶层必须为对象")
+                    raise InvalidRequest("请求 JSON 顶层必须为对象")
                 return result
-            except json.JSONDecodeError:
-                raise RuntimeError("请求体不是有效 JSON")
+            except InvalidRequest:
+                raise
+            except (ValueError, RecursionError) as exc:
+                raise InvalidRequest("请求体不是有效 JSON 对象") from exc
 
         def _static(self, base: Path, rel: str) -> None:
             path = (base / rel.lstrip("/")).resolve()
@@ -1265,11 +1406,12 @@ def make_handler() -> type:
 
         # -------------------------------------------------------- 路由
         def do_GET(self):
-            u = urlparse(self.path)
             if not self._trusted():
                 self._error("forbidden", 403)
                 return
+            u = None
             try:
+                u = self._request_url()
                 if u.path == "/api/state":
                     self._json(STATE.snapshot())
                 elif u.path == "/api/config":
@@ -1310,18 +1452,17 @@ def make_handler() -> type:
                         self._static(_WEBUI, rel)
                 else:
                     self._error("not found", 404)
-            except HTTPError as e:
-                self._error(str(e), e.code)
-            except Exception as e:  # noqa: BLE001
-                self._error(e, 500)
+            except Exception as exc:  # noqa: BLE001 - HTTP exception boundary
+                self._request_failure(exc, u.path if u else "")
 
         def do_POST(self):
-            u = urlparse(self.path)
             if not self._trusted():
                 self._error("forbidden", 403)
                 return
+            u = None
             memory_lock = None
             try:
+                u = self._request_url()
                 body = self._body()
                 # Keep the displayed target stable from validation through the
                 # mutation. An old tab/dialog must not act on a replacement kernel.
@@ -1342,16 +1483,16 @@ def make_handler() -> type:
                 elif u.path == "/api/config/validate":
                     self._json(STATE.validate_config(body))
                 elif u.path == "/api/ask":
-                    q = (body.get("question") or "").strip()
+                    q = _string_field(body, "question").strip()
                     if not q:
-                        raise RuntimeError("问题不能为空")
-                    axes = {k: body[k] for k in ("valid_at", "known_at") if body.get(k)}
-                    self._json(STATE.ask(q, body.get("as_of") or "", **axes))
+                        raise InvalidRequest("问题不能为空")
+                    axes = {key: _string_field(body, key) for key in ("valid_at", "known_at") if key in body}
+                    self._json(STATE.ask(q, _string_field(body, "as_of"), **axes))
                 elif u.path == "/api/ingest":
-                    text = body.get("text") or ""
-                    if not isinstance(text, str) or not text.strip():
-                        raise RuntimeError("导入内容不能为空")
-                    conversation_id = body.get("conversation_id") or ""
+                    text = _string_field(body, "text")
+                    if not text.strip():
+                        raise InvalidRequest("导入内容不能为空")
+                    conversation_id = _string_field(body, "conversation_id")
                     self._json(STATE.ingest(text, conversation_id=conversation_id)
                                if conversation_id else STATE.ingest(text))
                 elif u.path == "/api/note":
@@ -1365,62 +1506,72 @@ def make_handler() -> type:
                 elif u.path == "/api/reset":
                     self._json(STATE.reset())
                 elif u.path == "/api/profiles":
-                    self._json(STATE.save_profile(body.get("original"),
-                                                  body.get("profile") or {}))
+                    self._json(STATE.save_profile(_string_field(body, "original") or None,
+                                                  _object_field(body, "profile") or {}))
                 elif u.path == "/api/profiles/activate":
-                    self._json(STATE.activate(body.get("name") or ""))
+                    self._json(STATE.activate(_string_field(body, "name")))
                 elif u.path == "/api/profiles/delete":
-                    self._json(STATE.delete_profile(body.get("name") or ""))
+                    self._json(STATE.delete_profile(_string_field(body, "name")))
                 elif u.path == "/api/embed":
-                    self._json(STATE.set_embed(body.get("tier") or "", body.get("config")))
+                    self._json(STATE.set_embed(_string_field(body, "tier"), _object_field(body, "config")))
                 elif u.path == "/api/test":
                     self._json(STATE.test_connection())
                 elif u.path == "/api/records/delete":
-                    self._json(STATE.delete_card(body.get("id") or ""))
+                    self._json(STATE.delete_card(_string_field(body, "id")))
                 elif u.path == "/api/session/purge":
-                    self._json(STATE.purge_session(body.get("session_id") or "",
+                    self._json(STATE.purge_session(_string_field(body, "session_id"),
                                                   execute=body.get("execute", False)))
                 elif u.path == "/api/records/validity":
-                    self._json(STATE.set_validity(body.get("id") or "",
+                    self._json(STATE.set_validity(_string_field(body, "id"),
                                                   bool(body.get("active"))))
                 elif u.path == "/api/forget/preview":
-                    req = (body.get("request") or "").strip()
+                    req = _string_field(body, "request").strip()
                     if not req:
-                        raise RuntimeError("遗忘请求不能为空")
+                        raise InvalidRequest("遗忘请求不能为空")
                     self._json(STATE.forget_preview(
-                        req, body.get("request_type") or "factual"))
+                        req, _string_field(body, "request_type") or "factual"))
                 elif u.path == "/api/forget/confirm":
-                    token = (body.get("token") or "").strip()
+                    token = _string_field(body, "token").strip()
                     if not token:
-                        raise RuntimeError("缺少确认 token")
+                        raise InvalidRequest("缺少确认 token")
+                    approved = body.get("approved_ids")
+                    if approved is not None and (not isinstance(approved, list)
+                                                 or any(not isinstance(item, str) for item in approved)):
+                        raise InvalidRequest("approved_ids 必须是字符串列表")
                     self._json(STATE.forget_confirm(
-                        token, body.get("approved_ids"),
-                        body.get("approval_hash") or ""))
+                        token, approved, _string_field(body, "approval_hash")))
                 elif u.path == "/api/forget/restore":
                     self._json(STATE.forget_restore(
-                        body.get("request_id") or "", body.get("card_id") or ""))
+                        _string_field(body, "request_id"), _string_field(body, "card_id")))
                 elif u.path == "/api/forget/audit":
                     self._json(STATE.forget_audit())
                 elif u.path == "/api/profiles/check":
-                    self._json(STATE.check_draft(body.get("draft") or {}))
+                    self._json(STATE.check_draft(_object_field(body, "draft") or {}))
                 elif u.path == "/api/profiles/models":
-                    self._json(STATE.list_models(body.get("draft") or {}))
+                    self._json(STATE.list_models(_object_field(body, "draft") or {}))
                 elif u.path == "/api/status":
                     self._json(STATE.api_status())
                 elif u.path in ("/api/onboarding/apply", "/api/onboarding/probe"):
                     self._json(STATE.assistant_setup(u.path.rsplit("/", 1)[-1], body,
                                                      self.headers.get("X-LMem-View")))
                 elif u.path == "/api/agents/connect":
-                    agent = body.get("agent") or ""
+                    agent = _string_field(body, "agent")
+                    if agent not in autoconfig.AGENT_ORDER:
+                        raise InvalidRequest("未知助手")
                     out = autoconfig.connect(agent, embed=STATE.embed_tier,
                                               env=STATE.connection_env())
                     self._json(out)
                 elif u.path == "/api/agents/disconnect":
-                    self._json(autoconfig.disconnect(body.get("agent") or ""))
+                    agent = _string_field(body, "agent")
+                    if agent not in autoconfig.AGENT_ORDER:
+                        raise InvalidRequest("未知助手")
+                    self._json(autoconfig.disconnect(agent))
                 elif u.path == "/api/agents/custom":
-                    path = (body.get("path") or "").strip()
+                    path = _string_field(body, "path").strip()
                     if not path:
-                        raise RuntimeError("请填写配置文件的完整路径")
+                        raise InvalidRequest("请填写配置文件的完整路径")
+                    if Path(path).suffix.lower() != ".json":
+                        raise InvalidRequest("自定义接入仅支持 .json（标准 mcpServers 结构）")
                     self._json(autoconfig.connect_custom(
                         path, embed=STATE.embed_tier, env=STATE.connection_env()))
                 elif u.path == "/api/selfcheck":
@@ -1432,13 +1583,13 @@ def make_handler() -> type:
                     self._json(STATE.listen_source(body))
                 elif u.path == "/api/listen/install":
                     from lmem.listener.hooks_install import HOOK_KINDS
-                    agent = body.get("agent") or ""
+                    agent = _string_field(body, "agent")
                     if agent not in HOOK_KINDS:
                         raise HTTPError(400, "此助手不支持自动监听")
                     self._json(STATE.listen_install(agent))
                 elif u.path == "/api/listen/uninstall":
                     from lmem.listener.hooks_install import HOOK_KINDS
-                    agent = body.get("agent") or ""
+                    agent = _string_field(body, "agent")
                     if agent not in HOOK_KINDS:
                         raise HTTPError(400, "此助手不支持自动监听")
                     self._json(STATE.listen_uninstall(agent))
@@ -1446,14 +1597,8 @@ def make_handler() -> type:
                     self._json(STATE.listen_turn(body))
                 else:
                     self._error("not found", 404)
-            except HTTPError as e:
-                self._error(str(e), e.code)
-            except Exception as e:  # noqa: BLE001
-                from lmem.settings import ConfigConflictError
-                if isinstance(e, ConfigConflictError):
-                    self._error("配置已被其他进程修改，请重新读取并合并后保存", 409)
-                else:
-                    self._error(e, 400)
+            except Exception as exc:  # noqa: BLE001 - HTTP exception boundary
+                self._request_failure(exc, u.path if u else "")
             finally:
                 if memory_lock is not None:
                     memory_lock.release()

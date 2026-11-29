@@ -14,7 +14,26 @@
 - hook_main.py      hook 入口（Agent 拉起的独立进程：预检→追加→exit 0）
 """
 
-from lmem.listener.config import ListenConfig
-from lmem.listener.service import ListenerService
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from lmem.listener.config import ListenConfig
+    from lmem.listener.service import ListenerService
 
 __all__ = ["ListenConfig", "ListenerService"]
+
+
+def __getattr__(name: str):
+    if name == "ListenConfig":
+        from lmem.listener.config import ListenConfig
+
+        return ListenConfig
+    if name == "ListenerService":
+        from lmem.listener.service import ListenerService
+
+        return ListenerService
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

@@ -3,9 +3,11 @@ import json
 
 import pytest
 
-from lmem.memory.excerpts import MAX_CHARS, MAX_EXCERPTS, MAX_TOKENS
+from lmem.memory.excerpts import MAX_CHARS, MAX_EXCERPTS, MAX_TOKENS, retrieve_excerpts
 from lmem.memory.input_pipeline import estimate_tokens
 from lmem.memory.schema import MemoryCard, Session, Turn
+from lmem.memory.sources import message_id
+from lmem.memory.store import MemoryStore
 from systems.interactive import EmbedChoice, InteractiveMemory
 
 
@@ -36,7 +38,6 @@ def test_archive_switch_preserves_cards_and_citations(tmp_path):
         assert not m.search("unrelated")
         assert not m.store.all_cards()
         assert m.store.conn.execute("SELECT count(*) FROM source_episode_attempts").fetchone()[0] == 0
-        from lmem.memory.excerpts import retrieve_excerpts
         from systems.prompts import evidence_lines
         cards, _ = retrieve_excerpts(m.sources, "compass", set(), "2024-03-01")
         rendered, = evidence_lines(cards)
@@ -125,6 +126,62 @@ def test_future_revisions_purge_and_forget_are_applied_before_archive_reads():
         assert not m.search("Veracruz")
 
 
+def test_archive_tombstones_are_indexed_once_per_snapshot(monkeypatch):
+    from lmem.memory import sources
+
+    with InteractiveMemory(source_excerpts=True) as m:
+        rows = [
+            session("at-cutoff", "anchor copper astrolabe", date="2024-01-03"),
+            session("after-cutoff", "anchor copper astrolabe", date="2024-01-04"),
+            session("reordered", "anchor astrolabe copper"),
+            session("within-word", "anchor supercopper astrolabe"),
+            session("cjk-substring", "anchor 代号是北极星。"),
+            session("cjk-token", "anchor 北极星"),
+            session("cjk-new", "anchor 代号是北极星。", date="2024-01-04"),
+            session("unknown-cutoff", "anchor silver lantern", date="2024-01-04"),
+            session("linked-replay", "anchor red compass"),
+            session("barrier", "anchor unavailable text", date="2024-01-04"),
+        ]
+        for source in rows:
+            m.capture_source_session(source)
+        with m.store.conn:
+            m.store.conn.executemany(
+                "INSERT INTO forget_tombstones (fact_key,value,forgotten_date) VALUES (?,?,?)",
+                [("phrase-old", "copper astrolabe", "2024-01-02"),
+                 ("phrase-new", "Ｃｏｐｐｅｒ，Ａｓｔｒｏｌａｂｅ", "2024-01-03"),
+                 ("cjk", "北极星", "2024-01-03"),
+                 ("unknown", "silver lantern", "invalid"),
+                 ("linked", "red compass", "2024-01-02"),
+                 *((f"noise-{i}", f"obsolete marker {i}", "2024-01-04") for i in range(80))],
+            )
+            m.store.conn.execute("INSERT INTO source_forget_barriers VALUES (?,?,?,?)",
+                                 ("request", "missing-card", "linked", message_id(rows[-1], 0)))
+        original_tokens = sources.fact_tokens
+        normalized = []
+
+        def tokens(text):
+            normalized.append(text)
+            return original_tokens(text)
+
+        monkeypatch.setattr(sources, "fact_tokens", tokens)
+        statements = []
+        m.store.conn.set_trace_callback(statements.append)
+        try:
+            hits, _ = retrieve_excerpts(m.sources, "anchor", set(), "2024-01-04")
+        finally:
+            m.store.conn.set_trace_callback(None)
+        assert {hit.session_id for hit in hits} == {"after-cutoff", "reordered", "within-word", "cjk-new"}
+        assert sum("FROM forget_tombstones" in sql for sql in statements) == 2
+        assert normalized.count("obsolete marker 0") == 2
+
+        # Context reads match whole words only and honor the explicit barrier
+        # instead of applying its tombstone to other messages.
+        assert m.sources._revision_spans("cjk-substring")[0].text == "anchor 代号是北极星。"
+        assert not m.sources._revision_spans("cjk-token")
+        assert m.sources._revision_spans("linked-replay")[0].text == "anchor red compass"
+        assert not m.sources._revision_spans("barrier")
+
+
 def test_strict_storage_rejects_capture_and_query_overrides():
     with pytest.raises(ValueError, match="archive"):
         InteractiveMemory(derived_only=True, source_excerpts=True)
@@ -204,3 +261,24 @@ def test_archive_replacement_during_embedding_cannot_return_stale_plaintext(monk
             return original(queries)
         monkeypatch.setattr(backend, "query_embed", replace_before_ranking)
         assert not m.answer("canine badge")["evidence"]
+
+
+def test_archive_reloads_tombstones_after_ranking_on_another_connection(monkeypatch, tmp_path):
+    backend = Embeddings()
+    monkeypatch.setattr("systems.interactive.resolve_embedder", lambda choice: backend)
+    path = tmp_path / "archive.sqlite3"
+    with InteractiveMemory(store_path=path, source_excerpts=True, embed=EmbedChoice("qwen4b")) as m, \
+            MemoryStore(path) as writer:
+        m.capture_source_session(session("archive", "The canine has a silver lantern."))
+        original = backend.query_embed
+
+        def forget_before_ranking(queries):
+            writer.write_txn(lambda: writer.conn.execute(
+                "INSERT OR IGNORE INTO forget_tombstones (fact_key,value,forgotten_date) VALUES (?,?,?)",
+                ("external", "silver lantern", "2024-01-01")))
+            return original(queries)
+
+        monkeypatch.setattr(backend, "query_embed", forget_before_ranking)
+        result = m.answer("canine silver lantern")
+        assert result["meta"]["source_excerpt_retrieval"]["dense_hits"] > 0
+        assert not result["evidence"]

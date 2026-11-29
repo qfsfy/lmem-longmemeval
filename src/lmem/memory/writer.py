@@ -20,7 +20,6 @@ def delete_session_cards(store: MemoryStore, session_id: str) -> int:
             "DELETE FROM cards WHERE session_id=? AND forget_request_id IS NULL",
             (session_id,))
         store.conn.commit()
-        store._dirty = True
         return cur.rowcount
     return store.run_write(_op)
 

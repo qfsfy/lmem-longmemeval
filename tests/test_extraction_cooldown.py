@@ -82,3 +82,35 @@ def test_session_budget_never_trips_primary_or_backup_circuit():
         second = mem.ingest_session(session("next"))
         assert first["primary_extract_status"] == first["fallback_extract_status"] == "operation_budget_exhausted"
         assert (primary.calls, backup.calls, second["fallback_extract_status"]) == (2, 2, "valid_empty")
+
+
+@pytest.mark.parametrize("overrides,expected", [
+    ({"llm_timeout_s": "450", "index_wait_s": "45"},
+     {"llm_timeout_s": 450.0, "index_wait_s": 45.0}),
+    ({"operation_timeout_s": "0.05", "embedding_timeout_s": "600", "index_wait_s": "600"},
+     {"operation_timeout_s": 0.05, "embedding_timeout_s": 600.0, "index_wait_s": 600.0}),
+    ({"llm_timeout_s": "601", "index_wait_s": "45"}, {}),
+    ({"llm_timeout_s": "0"}, {}),
+    ({"llm_timeout_s": "nan"}, {}),
+    ({"index_wait_s": "inf"}, {}),
+    ({"llm_timeout_s": "invalid", "index_wait_s": "45"}, {}),
+    ({"index_retry_min_s": "100"}, {}),
+    ({"index_retry_min_s": "0"}, {}),
+    ({"index_retry_min_s": "100", "index_retry_max_s": "120"},
+     {"index_retry_min_s": 100.0, "index_retry_max_s": 120.0}),
+    ({"llm_cooldown_s": "0", "embedding_cooldown_s": "86400", "index_wait_s": "0"},
+     {"llm_cooldown_s": 0.0, "embedding_cooldown_s": 86400.0, "index_wait_s": 0.0}),
+    ({"llm_timeout_s": "  ", "index_wait_s": " 45 "}, {"index_wait_s": 45.0}),
+])
+def test_legacy_and_shared_settings_resolve_resilience_identically(tmp_path, overrides, expected):
+    from dataclasses import asdict
+    from lmem.runtime import ResilienceConfig, RuntimeConfig
+
+    values = {"LMEM_DATA_DIR": str(tmp_path), "LMEM_STORE": ":memory:"}
+    values.update({"LMEM_" + key.upper(): value for key, value in overrides.items()})
+    legacy = RuntimeConfig.from_env(env=values)
+    migrated = RuntimeConfig.load(config_path=tmp_path / "settings.json", env=values)
+    wanted = {**asdict(ResilienceConfig()), **expected}
+    assert asdict(legacy.resilience) == wanted
+    assert asdict(migrated.resilience) == wanted
+    assert not (tmp_path / "settings.json").exists()

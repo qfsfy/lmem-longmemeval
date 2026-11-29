@@ -21,7 +21,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from lmem.verification import DEFAULT_VERIFICATION_STRATEGY, VerificationStrategy
 from lmem.listener.fileops import LockTimeout, atomic_write_json, file_lock
 from lmem.listener.paths import data_root
-from systems.model_catalog import normalize_base_url
+from lmem.network import normalize_base_url
+from lmem.resilience import ResilienceDocument, resilience_from_environment
 
 CONFIG_VERSION = 1
 REDACTED = "<redacted:keep-existing>"
@@ -89,23 +90,6 @@ class EmbeddingDocument(_Connection):
 class FallbackDocument(_Connection):
     enabled: bool = False
     protocol: Literal["openai", "anthropic"] = "openai"
-
-
-class ResilienceDocument(_StrictModel):
-    llm_timeout_s: Annotated[float, Field(gt=0, le=600)] = 15.0
-    operation_timeout_s: Annotated[float, Field(gt=0, le=600)] = 30.0
-    llm_cooldown_s: Annotated[float, Field(ge=0, le=86400)] = 300.0
-    embedding_timeout_s: Annotated[float, Field(gt=0, le=600)] = 15.0
-    embedding_cooldown_s: Annotated[float, Field(ge=0, le=86400)] = 30.0
-    index_wait_s: Annotated[float, Field(ge=0, le=600)] = 2.0
-    index_retry_min_s: Annotated[float, Field(gt=0, le=86400)] = 5.0
-    index_retry_max_s: Annotated[float, Field(gt=0, le=86400)] = 60.0
-
-    @model_validator(mode="after")
-    def ordered_retry(self):
-        if self.index_retry_max_s < self.index_retry_min_s:
-            raise ValueError("index_retry_max_s must be at least index_retry_min_s")
-        return self
 
 
 class StorageDocument(_StrictModel):
@@ -418,8 +402,7 @@ def _migrate_environment(document: dict, values: dict, *, profiles_from_legacy: 
                 updates["enabled"] = bool(updates.get("base_url") and updates.get("model"))
                 document[section] = FallbackDocument.model_validate(updates).model_dump(mode="json")
             elif section == "resilience":
-                numeric = {name: float(value) for name, value in updates.items()}
-                document[section] = ResilienceDocument.model_validate(numeric).model_dump(mode="json")
+                document[section] = resilience_from_environment(selected).model_dump(mode="json")
             elif section == "decay":
                 numeric = {name: float(value) for name, value in updates.items() if name != "enabled"}
                 if "enabled" in updates:

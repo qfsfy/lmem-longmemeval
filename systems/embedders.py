@@ -22,6 +22,7 @@ import time
 import threading
 from pathlib import Path
 from lmem.listener.paths import asset_root, data_root
+from lmem.network import loopback_proxy_mounts, normalize_base_url, openai_http_client
 
 _CACHE_PATH = data_root() / "emb_cache.sqlite3"
 
@@ -101,14 +102,14 @@ class OpenAIEmbedder(_ClosableEmbedder):
     def __init__(self, base_url: str, model: str, api_key: str = "", *,
                  timeout_s: float = 15.0) -> None:
         super().__init__()
-        from systems.model_catalog import normalize_base_url
         import httpx
         self.base_url = normalize_base_url("openai", base_url)
         if not model or not model.strip():
             raise ValueError("请查询并选择嵌入模型")
         self.model = model.strip()
         self.name = f"openai:{self.model}"
-        self._client = httpx.Client(timeout=httpx.Timeout(timeout_s, connect=min(3.0, timeout_s)))
+        self._client = httpx.Client(timeout=httpx.Timeout(timeout_s, connect=min(3.0, timeout_s)),
+                                    mounts=loopback_proxy_mounts())
         self._headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._dimensions = None
 
@@ -292,7 +293,8 @@ class ZhipuEmbedder(_ClosableEmbedder):
         self.dimensions = dimensions
         self.name = f"{model}-{dimensions}d"
         self._max_attempts = max_attempts
-        self._client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout_s, max_retries=0)
+        self._client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout_s, max_retries=0,
+                              http_client=openai_http_client())
         self._init_cache(cache_path)
 
     def _hash(self, text: str) -> str:
@@ -383,7 +385,8 @@ class LlamaCppEmbedder(_ClosableEmbedder):
         self.model = model
         self.name = f"llamacpp-{model}"
         self._max_attempts = max_attempts
-        self._client = OpenAI(base_url=self.base_url, api_key="EMPTY", timeout=timeout_s, max_retries=0)
+        self._client = OpenAI(base_url=self.base_url, api_key="EMPTY", timeout=timeout_s, max_retries=0,
+                              http_client=openai_http_client())
         self._init_cache(cache_path)
 
     def _hash(self, side: str, text: str) -> str:

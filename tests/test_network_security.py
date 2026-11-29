@@ -1,3 +1,4 @@
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -113,4 +114,128 @@ def test_embedding_health_probes_follow_only_http_redirects(tmp_path):
             assert check_embed(ws_base).status == "network_error"
         finally:
             server.shutdown()
+            worker.join()
+
+
+def test_local_proxy_defaults_preserve_redirect_and_explicit_proxy_routing(monkeypatch):
+    from urllib.request import build_opener
+
+    from lmem.network import LoopbackProxyHandler, openai_http_client
+    from systems.health import get_embedding_health
+
+    remote = "http://lmem-endpoint.invalid/health"
+    proxy_requests = []
+
+    class OriginHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/remote/health":
+                self.send_response(302)
+                self.send_header("Location", remote)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"direct")
+
+        def log_message(self, *_args):
+            pass
+
+    class ProxyHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            proxy_requests.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"proxied")
+
+        def log_message(self, *_args):
+            pass
+
+    with (
+        ThreadingHTTPServer(("127.0.0.1", 0), OriginHandler) as origin,
+        ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler) as proxy,
+    ):
+        workers = [threading.Thread(target=s.serve_forever, daemon=True) for s in (origin, proxy)]
+        for worker in workers:
+            worker.start()
+        try:
+            base = f"http://127.0.0.1:{origin.server_port}"
+            proxy_url = f"http://127.0.0.1:{proxy.server_port}"
+            monkeypatch.setenv("HTTP_PROXY", proxy_url)
+            monkeypatch.setenv("http_proxy", proxy_url)
+            monkeypatch.delenv("NO_PROXY", raising=False)
+            monkeypatch.delenv("no_proxy", raising=False)
+            monkeypatch.delenv("REQUEST_METHOD", raising=False)
+            assert get_embedding_health(base, 3).content == b"direct"
+            assert get_embedding_health(f"{base}/remote", 3).content == b"proxied"
+            with build_opener(LoopbackProxyHandler()).open(f"{base}/remote/health", timeout=3) as response:
+                assert response.read() == b"proxied"
+            with openai_http_client() as client:
+                assert client.get(f"{base}/health", timeout=3).content == b"direct"
+            assert proxy_requests == [remote, remote]
+
+            monkeypatch.setenv("NO_PROXY", "another-endpoint.invalid")
+            assert get_embedding_health(base, 3).content == b"proxied"
+            with build_opener(LoopbackProxyHandler()).open(f"{base}/health", timeout=3) as response:
+                assert response.read() == b"proxied"
+            assert openai_http_client() is None
+            assert proxy_requests[-2:] == [f"{base}/health", f"{base}/health"]
+        finally:
+            for server in (origin, proxy):
+                server.shutdown()
+            for worker in workers:
+                worker.join()
+
+
+@pytest.mark.parametrize("configured_bypass", [None, "127.0.0.1,explicit-bypass.invalid"])
+def test_gradio_startup_keeps_loopback_access_with_proxy(monkeypatch, configured_bypass):
+    monkeypatch.setenv("GRADIO_ANALYTICS_ENABLED", "False")
+    monkeypatch.setenv("GRADIO_SSR_MODE", "False")
+    gradio = pytest.importorskip("gradio")
+    from lmem.ui.app import launch
+    from systems.interactive import InteractiveMemory
+
+    observed_bypass = []
+    actual_launch = gradio.Blocks.launch
+
+    def launch_without_browser(self, **kwargs):
+        observed_bypass.append(os.environ.get("NO_PROXY"))
+        kwargs.update(inbrowser=False, quiet=True, prevent_thread_lock=True, server_port=None)
+        return actual_launch(self, **kwargs)
+
+    monkeypatch.setattr(gradio.Blocks, "launch", launch_without_browser)
+    proxy_requests = []
+
+    class RejectProxy(BaseHTTPRequestHandler):
+        def do_GET(self):
+            proxy_requests.append(self.path)
+            self.send_error(502)
+
+        do_HEAD = do_GET
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), RejectProxy) as proxy:
+        worker = threading.Thread(target=proxy.serve_forever, daemon=True)
+        worker.start()
+        try:
+            proxy_url = f"http://127.0.0.1:{proxy.server_port}"
+            monkeypatch.setenv("HTTP_PROXY", proxy_url)
+            monkeypatch.setenv("http_proxy", proxy_url)
+            monkeypatch.delenv("REQUEST_METHOD", raising=False)
+            monkeypatch.delenv("NO_PROXY", raising=False)
+            monkeypatch.delenv("no_proxy", raising=False)
+            if configured_bypass is not None:
+                monkeypatch.setenv("NO_PROXY", configured_bypass)
+            with InteractiveMemory(store_path=":memory:") as memory:
+                launch(memory)
+            assert not proxy_requests
+            assert os.environ.get("NO_PROXY") == configured_bypass
+            if configured_bypass is None:
+                assert "no_proxy" not in os.environ
+                assert "127.0.0.1" in observed_bypass[0].split(",")
+            else:
+                assert observed_bypass == [configured_bypass]
+        finally:
+            proxy.shutdown()
             worker.join()

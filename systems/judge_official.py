@@ -18,6 +18,7 @@ from pathlib import Path
 
 from openai import OpenAI
 
+from lmem.network import openai_http_client
 from systems.config import load_env  # 复用端点配置加载
 
 OFFICIAL_MODEL = "gpt-4o-2024-08-06"
@@ -115,7 +116,8 @@ def judge_file(hyp_path: str | Path, ref_path: str | Path, out_path: str | Path 
         raise ValueError(f"Unknown question_id: {sorted(hyp_ids - ref_ids)}")
     missing_ids = sorted(ref_ids - hyp_ids)
     qid2ref = {r["question_id"]: r for r in refs}
-    client = OpenAI(base_url=base_url, api_key=api_key, timeout=120)
+    client = OpenAI(base_url=base_url, api_key=api_key, timeout=120,
+                    http_client=openai_http_client())
     try:
         out_path = Path(out_path or str(hyp_path) + f".judged-{model}")
         acc_by_type: dict[str, list[int]] = defaultdict(list)

@@ -35,7 +35,11 @@ def main(argv: list[str] | None = None) -> None:
     args = ap.parse_args(argv)
 
     load_env()
-    questions = json.loads(Path(args.data).read_text(encoding="utf-8"))
+    try:
+        raw_data = Path(args.data).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        ap.error(f"找不到评测数据文件 {args.data}。请通过 --data 指定已有的 LongMemEval JSON 文件。")
+    questions = json.loads(raw_data)
     if args.subset:
         questions = stratified_subset(questions, args.subset, args.seed)
     if args.limit:

@@ -48,3 +48,6 @@ namespaces = false
 
 [tool.setuptools.package-data]
 lmem = ["webui/*", "webui/**/*", "schemas/*.json", "presets/*.json", "assets/*.ico", "assets/*.png", "assets/fonts/*.ttf", "assets/fonts/*.txt"]
+
+[tool.pytest.ini_options]
+pythonpath = [".", "src"]

@@ -213,20 +213,22 @@ def agent_config_path(agent: str) -> Path:
     return cands[0]
 
 
+class AssistantConfigError(ValueError, RuntimeError):
+    """A repairable assistant config error with a message safe to show to users."""
+
+
 # ---------------------------------------------------------------- JSON 读写
 def _read_json(path: Path) -> dict:
     """读取 JSON 配置；文件损坏/编码错误时抛错（绝不吞掉用户的其他配置）。"""
     try:
         text = path.read_text(encoding="utf-8")
         data = json.loads(text)
-    except json.JSONDecodeError as e:
-        raise RuntimeError(
-            f"{path} 不是有效 JSON，已放弃修改（请先修复该文件）") from e
-    except UnicodeDecodeError as e:
-        raise RuntimeError(
-            f"{path} 不是 UTF-8 编码，已放弃修改（请先修复该文件）") from e
+    except (json.JSONDecodeError, RecursionError):
+        raise AssistantConfigError("助手配置文件不是有效 JSON，请先修复该文件") from None
+    except UnicodeDecodeError:
+        raise AssistantConfigError("助手配置文件不是 UTF-8 编码，请先修复该文件") from None
     if not isinstance(data, dict):
-        raise RuntimeError(f"{path} 顶层不是对象，已放弃修改")
+        raise AssistantConfigError("助手配置文件的 JSON 顶层必须为对象，请先修复该文件")
     return data
 
 
@@ -310,7 +312,10 @@ def _toml_section_span(lines: list[str]) -> tuple[int, int] | None:
 def _read_text_or_empty(path: Path) -> str:
     if not path.exists():
         return ""
-    return path.read_text(encoding="utf-8-sig")   # 容忍 UTF-8 BOM
+    try:
+        return path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        raise AssistantConfigError("助手配置文件不是 UTF-8 编码，请先修复该文件") from None
 
 
 def _validate_toml(text: str) -> None:
@@ -321,8 +326,8 @@ def _validate_toml(text: str) -> None:
         import tomli as tomllib
     try:
         tomllib.loads(text)
-    except Exception as e:  # noqa: BLE001 - TOMLDecodeError
-        raise RuntimeError(f"合并后的 config.toml 不是有效 TOML，已放弃写入：{e}") from e
+    except tomllib.TOMLDecodeError:
+        raise AssistantConfigError("助手配置无法合并为有效 TOML，请先检查 config.toml") from None
 
 
 def _toml_configured(path: Path) -> bool:
@@ -333,12 +338,17 @@ def _toml_configured(path: Path) -> bool:
 
 
 # ---------------------------------------------------------------- 各家结构
+def _mcp_servers(data: dict) -> dict:
+    servers = data.get("mcpServers", {})
+    if not isinstance(servers, dict):
+        raise AssistantConfigError("mcpServers 字段必须为对象，请修复助手配置后重试")
+    return servers
+
+
 def _apply_block(kind: str, data: dict, env_block: dict) -> None:
     """把服务器块按 agent 的结构合并进已解析的 JSON 数据。"""
     if kind == KIND_MCP:
-        servers = data.setdefault("mcpServers", {})
-        if not isinstance(servers, dict):
-            raise ValueError("mcpServers 字段应为对象，请检查配置后再接入")
+        servers = _mcp_servers(data)
         servers[SERVER_KEY] = _std_block(env_block)
         data["mcpServers"] = servers
     elif kind == KIND_OPENCODE:
@@ -367,8 +377,7 @@ def _apply_block(kind: str, data: dict, env_block: dict) -> None:
 
 def _remove_block(kind: str, data: dict) -> bool:
     if kind == KIND_MCP:
-        servers = data.get("mcpServers")
-        removed = isinstance(servers, dict) and servers.pop(SERVER_KEY, None) is not None
+        removed = _mcp_servers(data).pop(SERVER_KEY, None) is not None
     elif kind == KIND_OPENCODE:
         mcp = data.get("mcp")
         removed = isinstance(mcp, dict) and mcp.pop(SERVER_KEY, None) is not None
@@ -384,7 +393,7 @@ def _remove_block(kind: str, data: dict) -> bool:
 
 def _configured(kind: str, data: dict) -> bool:
     if kind == KIND_MCP:
-        return SERVER_KEY in (data.get("mcpServers") or {})
+        return SERVER_KEY in _mcp_servers(data)
     if kind == KIND_OPENCODE:
         return SERVER_KEY in (data.get("mcp") or {})
     if kind == KIND_ZCODE:
@@ -513,8 +522,8 @@ def disconnect(agent: str) -> dict:
         return {"agent": agent, "removed": True, "backup": backup,
                 "note": "已移除。重启该 AGENT 后生效。"}
     data = _read_json(path)
-    backup = _backup(path)
     removed = _remove_block(kind, data)
+    backup = _backup(path)
     _write_json(path, data)
     return {"agent": agent, "removed": removed, "backup": backup,
             "note": "已移除。重启该 AGENT 后生效。" if removed else "原本就未接入。"}
@@ -528,9 +537,9 @@ def connect_custom(path: str | Path, llm: str | None = None,
     if p.suffix.lower() != ".json":
         raise ValueError("自定义接入仅支持 .json（标准 mcpServers 结构）")
     env_block = _env_block(llm, embed, env, agent="custom")
-    backup = _backup(p)
     data = _read_json(p) if p.exists() else {}
     _apply_block(KIND_MCP, data, env_block)
+    backup = _backup(p)
     _write_json(p, data)
     return {"agent": "custom", "name": p.name, "cn": "自定义",
             "config_path": str(p), "backup": backup, "configured": True,

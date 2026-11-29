@@ -101,9 +101,9 @@ def main():
     parser.add_argument("--question-ids", type=Path)
     parser.add_argument("--query-variants", type=Path)
     args = parser.parse_args()
-    args.out.mkdir(parents=True, exist_ok=True)
     raw = DATA.read_bytes()
-    assert h(raw) == PUBLIC_SHA
+    if h(raw) != PUBLIC_SHA:
+        raise ValueError("Dataset SHA-256 does not match the public Oracle benchmark")
     rows = json.loads(raw)
     eligible = {row["question_id"] for row in rows}
     selected = read_question_ids(args.question_ids) if args.question_ids else eligible
@@ -190,6 +190,7 @@ def main():
             bool((p.atom or {}).get("display")) for p in picks
         )
         counts["empty_packets"] += not bool(picks)
+    args.out.mkdir(parents=True, exist_ok=True)
     for name, items in [("evidence.jsonl", packets), ("provenance.jsonl", traces)]:
         with (args.out / name).open("w", encoding="utf8", newline="\n") as out:
             for item in items:

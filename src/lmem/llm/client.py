@@ -22,6 +22,7 @@ from typing import Any, Optional, Type
 from pydantic import BaseModel, ValidationError
 
 from ..config import ModelConfig
+from ..network import loopback_proxy_mounts, openai_http_client
 from ..textutils import tokenize
 
 
@@ -144,7 +145,7 @@ class OpenAICompatBackend(BaseBackend):
                 from openai import OpenAI
                 self._clients[key] = OpenAI(
                     base_url=model_cfg.base_url, api_key=model_cfg.api_key() or "EMPTY",
-                    max_retries=0,
+                    max_retries=0, http_client=openai_http_client(),
                 )
             return self._clients[key]
 
@@ -312,7 +313,8 @@ class AnthropicMessagesBackend(BaseBackend):
             if remaining <= 0:
                 raise last or TimeoutError("LLM request budget exhausted")
             try:
-                with httpx.Client(timeout=remaining if deadline else 300.0) as cli:
+                with httpx.Client(timeout=remaining if deadline else 300.0,
+                                  mounts=loopback_proxy_mounts()) as cli:
                     r = cli.post(url, json=payload, headers=headers)
                 if r.status_code in (429, 500, 502, 503, 529):
                     last = RuntimeError(f"{r.status_code}: {r.text[:200]}")
