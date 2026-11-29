@@ -24,7 +24,7 @@ import zipfile
 
 LAUNCHERS = frozenset({"run.py", "run.bat", "run.sh", "start_desktop.bat", "start_web.bat"})
 ROOT_FILES = frozenset({
-    "README.md", "SECURITY.md", "THIRD_PARTY_NOTICES.md", "LICENSE", "pyproject.toml",
+    "README.md", "THIRD_PARTY_NOTICES.md", "LICENSE", "pyproject.toml",
     "MANIFEST.in", ".env.example", ".gitignore", ".gitattributes",
 }) | LAUNCHERS
 BENCH_SCRIPTS = frozenset({"benchmark_working_memory.py", "benchmark_product_oracle.py",
@@ -87,7 +87,7 @@ BLOCKED_DIRS = frozenset({
 })
 MAX_FILE_BYTES = 2 * 1024 * 1024
 REQUIRED_FILES = frozenset({
-    "pyproject.toml", "MANIFEST.in", "README.md", "LICENSE", "SECURITY.md",
+    "pyproject.toml", "MANIFEST.in", "README.md", "LICENSE",
     "THIRD_PARTY_NOTICES.md",
     "src/lmem/__init__.py", "src/lmem/settings.py",
     "src/lmem/schemas/config.schema.json", "configs/lmem.example.json",

@@ -1,4 +1,4 @@
-include README.md SECURITY.md THIRD_PARTY_NOTICES.md LICENSE pyproject.toml MANIFEST.in .env.example .gitignore .gitattributes
+include README.md THIRD_PARTY_NOTICES.md LICENSE pyproject.toml MANIFEST.in .env.example .gitignore .gitattributes
 include run.py run.bat run.sh start_desktop.bat start_web.bat
 recursive-include src/lmem *.py
 recursive-include src/lmem/webui *.html *.css *.js *.mjs *.svg

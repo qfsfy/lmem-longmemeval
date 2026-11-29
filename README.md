@@ -97,7 +97,7 @@ curl -X POST http://127.0.0.1:8000/memory/search \
   -d '{"query":"jasmine tea","k":5}'
 ~~~
 
-配置 `LMEM_API_TOKEN` 后，业务请求需携带 `Authorization: Bearer <token>`。非回环地址启动 REST 必须配置令牌；Host 校验用于防 DNS 重绑定，不能代替鉴权。Gradio 对外监听或使用 `--share` 时，必须设置独立的 `LMEM_UI_USERNAME` 和 `LMEM_UI_PASSWORD`。部署边界见 [安全说明](SECURITY.md)，接口字段见 [接口文档](docs/接口文档.md)。
+配置 `LMEM_API_TOKEN` 后，业务请求需携带 `Authorization: Bearer <token>`。非回环地址启动 REST 必须配置令牌；Host 校验用于防 DNS 重绑定，不能代替鉴权。Gradio 对外监听或使用 `--share` 时，必须设置独立的 `LMEM_UI_USERNAME` 和 `LMEM_UI_PASSWORD`。部署方法见 [安装部署](docs/安装部署.md)，接口字段见 [接口文档](docs/接口文档.md)。
 
 ## 源码与 wheel
 
@@ -203,6 +203,6 @@ Windows 10/11 x64 构建生成 `lmem-0.2.2-windows-x64-setup.exe`、`lmem-0.2.2-
 | 安装、服务、数据迁移 | [安装部署](docs/安装部署.md) · [统一 JSON 配置](docs/统一JSON配置.md) |
 | 数据模型、来源和检索链路 | [架构设计](docs/架构设计文档.md) · [项目架构与短板](docs/项目架构与短板.md) |
 | 评测设置与局限 | [记忆类型实验](docs/记忆类型实验.md) |
-| 安全边界、素材许可与发布验收 | [安全说明](SECURITY.md) · [第三方材料](THIRD_PARTY_NOTICES.md) · [最终审查](docs/release-audit-2026-11-29.md) |
+| 素材许可与发布验收 | [第三方材料](THIRD_PARTY_NOTICES.md) · [最终审查](docs/release-audit-2026-11-29.md) |
 
 源代码使用 [MIT 许可证](LICENSE)。字体和第三方依赖遵循各自许可。项目头像为《可塑性记忆》艾拉的 AI 生成非官方二创，按团队内部使用范围保留。[第三方材料说明](THIRD_PARTY_NOTICES.md)
