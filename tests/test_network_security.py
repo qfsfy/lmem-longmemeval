@@ -1,3 +1,5 @@
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
@@ -69,3 +71,46 @@ def test_embedding_health_probes_reject_non_http_urls(tmp_path):
     base = tmp_path.as_uri()
     assert embed_server_alive(base) is False
     assert check_embed(base).status == "network_error"
+
+
+def test_embedding_health_probes_follow_only_http_redirects(tmp_path):
+    from systems.embedders import embed_server_alive
+    from systems.health import check_embed
+
+    fixture_file = tmp_path / "health"
+    fixture_file.write_text("probe fixture", encoding="utf-8")
+    redirects = {"/redirect/health": "/health",
+                 "/redirect-to-file/health": fixture_file.as_uri()}
+
+    class ProbeHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path in redirects:
+                self.send_response(302)
+                self.send_header("Location", redirects[self.path])
+            elif self.path == "/redirect-to-websocket/health":
+                self.send_response(302)
+                self.send_header("Location", f"ws://{self.headers['Host']}/health")
+            else:
+                self.send_response(200 if self.path == "/health" else 404)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), ProbeHandler) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        try:
+            assert embed_server_alive(f"{base}/redirect") is True
+            assert check_embed(f"{base}/redirect").status == "ok"
+            assert embed_server_alive(f"{base}/redirect-to-file") is False
+            assert check_embed(f"{base}/redirect-to-file").status == "network_error"
+            assert embed_server_alive(f"{base}/redirect-to-websocket") is False
+            assert check_embed(f"{base}/redirect-to-websocket").status == "network_error"
+            ws_base = base.replace("http://", "ws://")
+            assert embed_server_alive(ws_base) is False
+            assert check_embed(ws_base).status == "network_error"
+        finally:
+            server.shutdown()
+            worker.join()

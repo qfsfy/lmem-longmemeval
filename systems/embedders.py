@@ -449,11 +449,11 @@ class LlamaCppEmbedder(_ClosableEmbedder):
 
 def embed_server_alive(url: str | None = None, timeout: float = 1.5) -> bool:
     """探测本地 GPU 嵌入服务（llama.cpp --embedding, 端口 8322）是否在线。"""
-    import httpx
+    from systems.health import get_embedding_health
 
     base = url or os.environ.get("LLAMACPP_EMBED_URL", "http://127.0.0.1:8322")
     try:
-        response = httpx.get(base.rstrip("/").removesuffix("/v1") + "/health", timeout=timeout)
+        response = get_embedding_health(base, timeout)
         return response.status_code == 200
     except Exception:
         return False

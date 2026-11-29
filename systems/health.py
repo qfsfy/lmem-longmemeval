@@ -154,12 +154,24 @@ def check_llm(protocol: str, base_url: str | None, api_key: str | None,
                               model=mname, backend=protocol)
 
 
-def check_embed(url: str = "http://127.0.0.1:8322", timeout: float = 2.0) -> EndpointHealth:
-    """本地 GPU 嵌入服务探活（/health）。"""
+def get_embedding_health(url: str, timeout: float):
+    """Request /health and limit every hop to HTTP or HTTPS."""
     import httpx
 
+    def require_http(request: httpx.Request) -> None:
+        if request.url.scheme not in {"http", "https"}:
+            raise httpx.UnsupportedProtocol("Embedding health requires HTTP or HTTPS.",
+                                            request=request)
+
+    with httpx.Client(timeout=timeout, follow_redirects=True,
+                      event_hooks={"request": [require_http]}) as client:
+        return client.get(url.rstrip("/").removesuffix("/v1") + "/health")
+
+
+def check_embed(url: str = "http://127.0.0.1:8322", timeout: float = 2.0) -> EndpointHealth:
+    """本地 GPU 嵌入服务探活（/health）。"""
     try:
-        response = httpx.get(url.rstrip("/").removesuffix("/v1") + "/health", timeout=timeout)
+        response = get_embedding_health(url, timeout)
         response.raise_for_status()
         return EndpointHealth(status="ok", http_code=response.status_code, backend="embed",
                               detail=url)

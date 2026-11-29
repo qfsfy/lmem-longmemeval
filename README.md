@@ -191,9 +191,9 @@ python scripts/build_release.py --windows `
   --output dist/windows-build
 ~~~
 
-Windows 10/11 x64 构建生成 `lmem-0.2.2-windows-x64-setup.exe`、`lmem-0.2.2-windows-x64-portable.zip` 和 SHA-256 清单。原生窗口使用系统 WebView2，窗口不可用时回退浏览器。
+Windows 10/11 x64 构建生成 `lmem-0.2.3-windows-x64-setup.exe`、`lmem-0.2.3-windows-x64-portable.zip` 和 SHA-256 清单。原生窗口使用系统 WebView2，窗口不可用时回退浏览器。
 
-追加 `--windows-web-ui` 可构建 `lmem-0.2.2-windows-x64-setup-with-web.exe`。向导会显示依赖和离线状态，勾选网页界面后才展开独立的 Python 和 Gradio 环境。两种界面默认共用配置和记忆库。[可选组件与依赖](docs/安装部署.md#可选组件与依赖)
+追加 `--windows-web-ui` 可构建 `lmem-0.2.3-windows-x64-setup-with-web.exe`。向导会显示依赖和离线状态，勾选网页界面后才展开独立的 Python 和 Gradio 环境。两种界面默认共用配置和记忆库。[可选组件与依赖](docs/安装部署.md#可选组件与依赖)
 
 ## 文档
 
