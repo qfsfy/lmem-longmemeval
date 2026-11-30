@@ -36,10 +36,21 @@ SCRIPTS = frozenset({
 }) | BENCH_SCRIPTS
 WINDOWS_SOURCES = frozenset({"launcher.cs", "lmem-cli.cmd", "lmem-web.cmd", "setup.iss", "WINDOWS-QUICKSTART.txt"})
 BENCH_SOURCES = frozenset({"build_competition_evidence.py", "audit_typed_memory.py"})
+ORACLE500_EVIDENCE_DIR = "docs/evidence/oracle500-20261127"
 PUBLIC_EVIDENCE = frozenset(f"docs/evidence/memory-types-20261125/{name}" for name in (
     "working-local12.json", "oracle500-summary.json", "oracle500-reproducibility.json",
     "oracle60-summary.json", "oracle60-paired-audit.json",
-)) | {"docs/evidence/oracle500-20261127/benchmark.json"}
+)) | {
+    f"{ORACLE500_EVIDENCE_DIR}/{name}" for name in (
+        "benchmark.json", "hypotheses.jsonl", "single-pass-audit.jsonl",
+        "answer-manifest.json", "answer-summary.json", "independent-verification.json",
+        "gpt61-sol-judge/manifest.json", "gpt61-sol-judge/summary.json",
+    )
+} | {
+    f"{ORACLE500_EVIDENCE_DIR}/gpt61-sol-judge/batch-{batch:02d}/{name}"
+    for batch in range(1, 26)
+    for name in ("manifest.json", "attempt-01.json")
+}
 WINDOWS_VENDOR_EXCLUDES = {
     ".": {"PyWin32.chm"},
     "numpy": {"tests"},

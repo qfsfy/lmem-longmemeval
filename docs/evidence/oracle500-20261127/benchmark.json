@@ -149,11 +149,13 @@
   "source_artifacts": [
     {
       "path": "runs/final-oracle500-20261127-glm53-flash-gpt61-sol/answer-manifest.json",
-      "sha256": "d2ae8f3f9b849b4e7432eb4f430a5a8306e3f96e94492ee27e2e737bee1ae21c"
+      "sha256": "d2ae8f3f9b849b4e7432eb4f430a5a8306e3f96e94492ee27e2e737bee1ae21c",
+      "published_path": "answer-manifest.json"
     },
     {
       "path": "runs/final-oracle500-20261127-glm53-flash-gpt61-sol/answer-summary.json",
-      "sha256": "3f5df0fb348e1ef7e16b5ef5ec2951fb80af7d907087319681252bee9843ef43"
+      "sha256": "3f5df0fb348e1ef7e16b5ef5ec2951fb80af7d907087319681252bee9843ef43",
+      "published_path": "answer-summary.json"
     },
     {
       "path": "runs/final-oracle500-20261127-glm53-flash-gpt61-sol/answer_oracle.py",
@@ -161,19 +163,23 @@
     },
     {
       "path": "runs/final-oracle500-20261127-glm53-flash-gpt61-sol/hypotheses.jsonl",
-      "sha256": "9be78dc649dc3313fc09ddfbe09ba96da9ed2a1564dc2f40fe80ee3d5d4661a4"
+      "sha256": "9be78dc649dc3313fc09ddfbe09ba96da9ed2a1564dc2f40fe80ee3d5d4661a4",
+      "published_path": "hypotheses.jsonl"
     },
     {
       "path": "runs/final-oracle500-20261127-glm53-flash-gpt61-sol/gpt61-sol-judge/manifest.json",
-      "sha256": "7aeed5d318b7f1f5d268bf7b1cd47ac7e3e9bb8cdc864fce0058b35a274bf9bc"
+      "sha256": "7aeed5d318b7f1f5d268bf7b1cd47ac7e3e9bb8cdc864fce0058b35a274bf9bc",
+      "published_path": "gpt61-sol-judge/manifest.json"
     },
     {
       "path": "runs/final-oracle500-20261127-glm53-flash-gpt61-sol/gpt61-sol-judge/summary.json",
-      "sha256": "a9bca0e079a1e7b9afe1b83fb08afde332c9a900b1f354199295cd2010582375"
+      "sha256": "a9bca0e079a1e7b9afe1b83fb08afde332c9a900b1f354199295cd2010582375",
+      "published_path": "gpt61-sol-judge/summary.json"
     },
     {
       "path": "runs/final-oracle500-20261127-glm53-flash-gpt61-sol/independent-verification.json",
-      "sha256": "34ccb1da8bc6c85c5edddbe370d86bb373e101e1ce0682ad7096aaf5c41c3508"
+      "sha256": "34ccb1da8bc6c85c5edddbe370d86bb373e101e1ce0682ad7096aaf5c41c3508",
+      "published_path": "independent-verification.json"
     },
     {
       "path": "runs/final-oracle500-20261127-glm53-flash-gpt61-sol/grade_oracle.py",
@@ -187,6 +193,302 @@
     "Oracle supplies evidence sessions; this score does not measure LongMemEval S or M full-history retrieval.",
     "One generation ended at its token limit and was recorded as unparsed_response; its original response remains included in the 500 judged answers.",
     "The run resumed across three workers using the same protocol, with one successful generation response per question.",
-    "This aggregate exports no raw questions, gold answers, histories, predictions or credentials. Source artifact hashes do not replace access to the original artifacts for independent reproduction."
-  ]
+    "The published delivery artifacts include all 500 predictions, per-question verdicts and 25 accepted judge batch receipts. Full conversation histories, evidence packets, judge prompts and raw provider logs are not included; artifact hashes alone do not establish complete reproducibility."
+  ],
+  "answer_outputs_included": true,
+  "per_question_scores_included": true,
+  "publication": {
+    "source_directory": "LMem-结项交付包/03-评测输出",
+    "copied_without_modification": true,
+    "answer_outputs": "hypotheses.jsonl",
+    "per_question_scores": "single-pass-audit.jsonl",
+    "judge_summary": "gpt61-sol-judge/summary.json",
+    "artifacts": [
+      {
+        "path": "answer-manifest.json",
+        "sha256": "d2ae8f3f9b849b4e7432eb4f430a5a8306e3f96e94492ee27e2e737bee1ae21c",
+        "bytes": 798
+      },
+      {
+        "path": "answer-summary.json",
+        "sha256": "3f5df0fb348e1ef7e16b5ef5ec2951fb80af7d907087319681252bee9843ef43",
+        "bytes": 651
+      },
+      {
+        "path": "gpt61-sol-judge/batch-01/attempt-01.json",
+        "sha256": "a006d1758e2de5a0cf3f413dd188fbbda915dd0920b708a07dbcd3f564694d20",
+        "bytes": 3435
+      },
+      {
+        "path": "gpt61-sol-judge/batch-01/manifest.json",
+        "sha256": "573ca4d3b9875a0fb6aee47da8bcbe09edadf6754481be0d01a59700b04ed96f",
+        "bytes": 561
+      },
+      {
+        "path": "gpt61-sol-judge/batch-02/attempt-01.json",
+        "sha256": "752cf8ca5b67faacd81b532fdadad35f460d43b9a81542a2b024ced22f05d779",
+        "bytes": 3427
+      },
+      {
+        "path": "gpt61-sol-judge/batch-02/manifest.json",
+        "sha256": "952dbeebbf386ce7ea48ab9d05a3b0684acc12e373b146f143c8f3af68e5474d",
+        "bytes": 557
+      },
+      {
+        "path": "gpt61-sol-judge/batch-03/attempt-01.json",
+        "sha256": "5096a9be56d0c73de5d4e477c37f388a8a955e322434c03b1ed8696a46bdcb20",
+        "bytes": 3514
+      },
+      {
+        "path": "gpt61-sol-judge/batch-03/manifest.json",
+        "sha256": "529a089de69219c59ed734fa80c2b824ef06ce216bd19903c87d0139edd9dd53",
+        "bytes": 601
+      },
+      {
+        "path": "gpt61-sol-judge/batch-04/attempt-01.json",
+        "sha256": "1e2dae26879df8982d6d207d53a5f07feeb0fdf0c62328a9998ab1ff6750149c",
+        "bytes": 3374
+      },
+      {
+        "path": "gpt61-sol-judge/batch-04/manifest.json",
+        "sha256": "44dd976854a449c75a57d5f7cb3f0ad15f0f26c91d8ca8e348b7e63f95c16fa1",
+        "bytes": 532
+      },
+      {
+        "path": "gpt61-sol-judge/batch-05/attempt-01.json",
+        "sha256": "db82dace85370e8f40504b5f113d126b0398af30f8e888c79b43335c0b53e7db",
+        "bytes": 3375
+      },
+      {
+        "path": "gpt61-sol-judge/batch-05/manifest.json",
+        "sha256": "cdc9be0550365e1eb87f3e77f3eeb0f50a4b354110beb4d463852ba516692964",
+        "bytes": 532
+      },
+      {
+        "path": "gpt61-sol-judge/batch-06/attempt-01.json",
+        "sha256": "3bf18f48e49e5746dd5cfb1739a05f6c03f259cab40e83bbe16ee7c8bb82664c",
+        "bytes": 3395
+      },
+      {
+        "path": "gpt61-sol-judge/batch-06/manifest.json",
+        "sha256": "d6c40ceadf5c4609cf55d6bd67b6ffe2920cb298bf355f91a619f633e626b084",
+        "bytes": 544
+      },
+      {
+        "path": "gpt61-sol-judge/batch-07/attempt-01.json",
+        "sha256": "63d48455ff62d19a9975f60d9612d46518f22d48393e8255c684a4cddc97c36e",
+        "bytes": 3345
+      },
+      {
+        "path": "gpt61-sol-judge/batch-07/manifest.json",
+        "sha256": "778f175acaa0b1f4d52588c0a15e5dab1ae024b16ed4eef04b1f319f781f613e",
+        "bytes": 516
+      },
+      {
+        "path": "gpt61-sol-judge/batch-08/attempt-01.json",
+        "sha256": "8214b693ae06b442be6a844c120f3e6ae8d90cd24c137f3a1c02d8d87efd57be",
+        "bytes": 3316
+      },
+      {
+        "path": "gpt61-sol-judge/batch-08/manifest.json",
+        "sha256": "6c563042db0cf658a63b5466e7bbb16bc3f3e63fce3f60a30dda83574166eead",
+        "bytes": 503
+      },
+      {
+        "path": "gpt61-sol-judge/batch-09/attempt-01.json",
+        "sha256": "218315d705c9d7f5b4648d1d28945f6a9ee92fa04282743a07a9130d944ac0a0",
+        "bytes": 3316
+      },
+      {
+        "path": "gpt61-sol-judge/batch-09/manifest.json",
+        "sha256": "0a0ec7cdc3f493c3314668bd534e49c11e872b7da6e0ee27a4a5b62799360910",
+        "bytes": 503
+      },
+      {
+        "path": "gpt61-sol-judge/batch-10/attempt-01.json",
+        "sha256": "1e0b75970ee23f9eec09c94b54acba4f810158ee40bc6b48f38d702e2b4eaead",
+        "bytes": 3366
+      },
+      {
+        "path": "gpt61-sol-judge/batch-10/manifest.json",
+        "sha256": "90875e7b69467a2efa03596fa8796a9c9934acf2da7d5f6f837434dc48044f2d",
+        "bytes": 528
+      },
+      {
+        "path": "gpt61-sol-judge/batch-11/attempt-01.json",
+        "sha256": "46ae38b157e0a69396999e5a8c94b7d36e4985c15a3794a3ee4c761f9340e9d0",
+        "bytes": 3316
+      },
+      {
+        "path": "gpt61-sol-judge/batch-11/manifest.json",
+        "sha256": "039bfec90cdfe7938829c4999f5235c55f9a1e2ace5dcdf9fbb3a1a78a9716a2",
+        "bytes": 504
+      },
+      {
+        "path": "gpt61-sol-judge/batch-12/attempt-01.json",
+        "sha256": "457f27ac4160df439e8f43369b811d2851f87a6a05061aa4dc00341d6db1579e",
+        "bytes": 3318
+      },
+      {
+        "path": "gpt61-sol-judge/batch-12/manifest.json",
+        "sha256": "2b390c38a950c10a8792876f4e81e92a13b4622c0093f2ee1150ba3d685cb94a",
+        "bytes": 504
+      },
+      {
+        "path": "gpt61-sol-judge/batch-13/attempt-01.json",
+        "sha256": "44b9a78e199acbc6b089969801ff97e51ea3ed52dc718f64ac54ef7c033ec632",
+        "bytes": 3318
+      },
+      {
+        "path": "gpt61-sol-judge/batch-13/manifest.json",
+        "sha256": "72c31c494b484a961937c49b914941c17896453b33efe3e0be1f1ff822270e3f",
+        "bytes": 504
+      },
+      {
+        "path": "gpt61-sol-judge/batch-14/attempt-01.json",
+        "sha256": "bf1b8447d4610ca431e7b3b6728c352d7a85e307368070e2220249e583c0e7eb",
+        "bytes": 3317
+      },
+      {
+        "path": "gpt61-sol-judge/batch-14/manifest.json",
+        "sha256": "0b4bfec2b9473e5e1ae5c8e2d922f3b3760f8ffeed92812ec39300be87cad201",
+        "bytes": 504
+      },
+      {
+        "path": "gpt61-sol-judge/batch-15/attempt-01.json",
+        "sha256": "157b8ddbac61ccba0f570bf7ac78657b1d72f81348a7a16b163222ba47a20968",
+        "bytes": 3316
+      },
+      {
+        "path": "gpt61-sol-judge/batch-15/manifest.json",
+        "sha256": "a9e1fa6523cb8766621ed54455d54ee7f387840e15de7a44c423f66408255c49",
+        "bytes": 504
+      },
+      {
+        "path": "gpt61-sol-judge/batch-16/attempt-01.json",
+        "sha256": "a85d265f6db8c5436d8c29fa43b5af5af98a11898522e574eea018b04eb11953",
+        "bytes": 3318
+      },
+      {
+        "path": "gpt61-sol-judge/batch-16/manifest.json",
+        "sha256": "d6713dd54441f670d90c9f026a202d585bbd7038f0a45ac8c63d4697d37e78d4",
+        "bytes": 504
+      },
+      {
+        "path": "gpt61-sol-judge/batch-17/attempt-01.json",
+        "sha256": "fc05a3ce07a774abe97cecc07f250ad18f199225baeea4330453963edd07b6a7",
+        "bytes": 3319
+      },
+      {
+        "path": "gpt61-sol-judge/batch-17/manifest.json",
+        "sha256": "cbffa80c261bdeb588f50c0201bb51128a028949cb24cdb9a2ca908c0786e5af",
+        "bytes": 504
+      },
+      {
+        "path": "gpt61-sol-judge/batch-18/attempt-01.json",
+        "sha256": "e99f345fec0ff203868d77951a93f7a6a1d81ff6b39c689c7d43efe31835dd4a",
+        "bytes": 3385
+      },
+      {
+        "path": "gpt61-sol-judge/batch-18/manifest.json",
+        "sha256": "92bdd0c7629adeaa6228d2f250a21e8ba06d698990bede98ca165e853eeac287",
+        "bytes": 538
+      },
+      {
+        "path": "gpt61-sol-judge/batch-19/attempt-01.json",
+        "sha256": "522bcb8859b51fbe56d10141e3b10dd612703f66ada4ce37bd88531be5547076",
+        "bytes": 3478
+      },
+      {
+        "path": "gpt61-sol-judge/batch-19/manifest.json",
+        "sha256": "c267317533bbd350b40af3c37f8c2c17c5b6e4de736fb3958e992230ce7544c5",
+        "bytes": 584
+      },
+      {
+        "path": "gpt61-sol-judge/batch-20/attempt-01.json",
+        "sha256": "5c6d0b187e46a3730c8ea0d7f72582feb98cbc2eba091e2b524e78eed72739e6",
+        "bytes": 3445
+      },
+      {
+        "path": "gpt61-sol-judge/batch-20/manifest.json",
+        "sha256": "a81b14b4d075290cb9c70ce9d4386b92f48bf700e9e3f0d5e6bdba8863e20268",
+        "bytes": 569
+      },
+      {
+        "path": "gpt61-sol-judge/batch-21/attempt-01.json",
+        "sha256": "74a616fecd82ab44898215fb41e03da5109c65d9783885bc2ccd0c12ffec3a97",
+        "bytes": 3477
+      },
+      {
+        "path": "gpt61-sol-judge/batch-21/manifest.json",
+        "sha256": "93b5c8d28b6883dd09c494a70183568b839fd3cc7bf5e8ccabd7b0aeb900973f",
+        "bytes": 584
+      },
+      {
+        "path": "gpt61-sol-judge/batch-22/attempt-01.json",
+        "sha256": "e3329fa57faa06f98d518b4119e43dfffa40a6252e754d1566091358a71d96a7",
+        "bytes": 3356
+      },
+      {
+        "path": "gpt61-sol-judge/batch-22/manifest.json",
+        "sha256": "bcb7ffece6a9ead0783b5c4d30c0c891daf65fb6b64fa9d0d789ebfaca974ab4",
+        "bytes": 524
+      },
+      {
+        "path": "gpt61-sol-judge/batch-23/attempt-01.json",
+        "sha256": "6e4fe8b66625873f6e2e6c5796ef9bc4e9ed79fc75dc091370e1c33f544d74b2",
+        "bytes": 3316
+      },
+      {
+        "path": "gpt61-sol-judge/batch-23/manifest.json",
+        "sha256": "1ba563db94d4ff0a97278fc74c44a5cd04b185e61386d55c02e47e9649bd9386",
+        "bytes": 504
+      },
+      {
+        "path": "gpt61-sol-judge/batch-24/attempt-01.json",
+        "sha256": "40c1aa1fa831536e41db4bebb2a26e2bf5b9cdcabb9cd181137091ce55f2a1ec",
+        "bytes": 3317
+      },
+      {
+        "path": "gpt61-sol-judge/batch-24/manifest.json",
+        "sha256": "be594c65e6dedd121785eae991f3d1b46314faefedb9f5dfc52c6171183cde6e",
+        "bytes": 504
+      },
+      {
+        "path": "gpt61-sol-judge/batch-25/attempt-01.json",
+        "sha256": "a46b39d4eef8db3178a85c1d3b6cd40c5fb14c2d0aa80e549c4844734db96895",
+        "bytes": 3363
+      },
+      {
+        "path": "gpt61-sol-judge/batch-25/manifest.json",
+        "sha256": "39c56a4c6794ceab159ea8f8c669a856bd0608eb5fde46f196a659e182ad7e8b",
+        "bytes": 528
+      },
+      {
+        "path": "gpt61-sol-judge/manifest.json",
+        "sha256": "7aeed5d318b7f1f5d268bf7b1cd47ac7e3e9bb8cdc864fce0058b35a274bf9bc",
+        "bytes": 17045
+      },
+      {
+        "path": "gpt61-sol-judge/summary.json",
+        "sha256": "a9bca0e079a1e7b9afe1b83fb08afde332c9a900b1f354199295cd2010582375",
+        "bytes": 14421
+      },
+      {
+        "path": "hypotheses.jsonl",
+        "sha256": "9be78dc649dc3313fc09ddfbe09ba96da9ed2a1564dc2f40fe80ee3d5d4661a4",
+        "bytes": 82897
+      },
+      {
+        "path": "independent-verification.json",
+        "sha256": "34ccb1da8bc6c85c5edddbe370d86bb373e101e1ce0682ad7096aaf5c41c3508",
+        "bytes": 709
+      },
+      {
+        "path": "single-pass-audit.jsonl",
+        "sha256": "441df3cb6516bb40e793e93a07fe388bad20ccafc50d141bdbbbd61e27f668dc",
+        "bytes": 176252
+      }
+    ]
+  }
 }

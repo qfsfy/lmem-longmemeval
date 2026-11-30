@@ -1,4 +1,7 @@
 """Publish only Git-selected, allowlisted files and rebuild extracted sources."""
+from collections import Counter
+import hashlib
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -8,6 +11,58 @@ import zipfile
 import pytest
 
 from scripts import build_release as release
+
+
+def test_published_oracle_answers_and_scores_match_benchmark():
+    prefix = "docs/evidence/oracle500-20261127/"
+    evidence = Path(__file__).resolve().parents[1] / prefix
+
+    def load(name):
+        return json.loads((evidence / name).read_text(encoding="utf-8"))
+
+    def rows(name):
+        return [json.loads(line) for line in (evidence / name).read_text(encoding="utf-8").splitlines()]
+
+    benchmark = load("benchmark.json")
+    published = benchmark["publication"]["artifacts"]
+    assert len(published) == len({item["path"] for item in published}) == 57
+    assert {prefix + item["path"] for item in published} | {prefix + "benchmark.json"} == {
+        name for name in release.PUBLIC_EVIDENCE if name.startswith(prefix)
+    }
+    for item in published:
+        raw = (evidence / item["path"]).read_bytes()
+        assert len(raw) == item["bytes"]
+        assert hashlib.sha256(raw).hexdigest() == item["sha256"]
+
+    hypotheses = rows("hypotheses.jsonl")
+    ids = [row["question_id"] for row in hypotheses]
+    assert len(ids) == len(set(ids)) == benchmark["dataset"]["questions"] == 500
+    assert all(isinstance(row["hypothesis"], str) and row["hypothesis"].strip() for row in hypotheses)
+    answer_hash = hashlib.sha256((evidence / "hypotheses.jsonl").read_bytes()).hexdigest()
+    summary = load("gpt61-sol-judge/summary.json")
+    manifest = load("gpt61-sol-judge/manifest.json")
+    assert answer_hash == benchmark["input_hypotheses_sha256"] == summary["input_sha256"] == manifest["input_sha256"]
+
+    audit = rows("single-pass-audit.jsonl")
+    assert [row["question_id"] for row in audit] == ids
+    assert {row["question_id"]: row["verdict"] for row in audit} == summary["verdicts"]
+    counts = Counter(row["verdict"] for row in audit)
+    assert set(counts) == {"yes", "no"}
+    assert counts["yes"] == summary["passes"] == benchmark["results"]["correct"] == 469
+    assert counts["yes"] / len(ids) == summary["overall_accuracy"] == benchmark["results"]["overall_accuracy"]
+
+    batches = manifest["batches"]
+    assert len(batches) == 25
+    for number, batch in enumerate(batches, 1):
+        directory = f"gpt61-sol-judge/batch-{number:02d}"
+        attempt = load(directory + "/attempt-01.json")
+        assert batch == load(directory + "/manifest.json") == attempt["batch_manifest"]
+        assert batch["question_ids"] == ids[(number - 1) * 20:number * 20]
+        assert attempt["status"] == "accepted" and attempt["returncode"] == 0
+        assert attempt["model"] == manifest["model"] == benchmark["judge"]["model"]
+        verdicts = attempt["verdicts"]
+        assert [row["question_id"] for row in verdicts] == batch["question_ids"]
+        assert all(row["verdict"] == summary["verdicts"][row["question_id"]] for row in verdicts)
 
 
 def _write(root, name, contents="synthetic release fixture"):

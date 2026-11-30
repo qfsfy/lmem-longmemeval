@@ -1,0 +1,27 @@
+{
+  "batch": 20,
+  "first_answer_line": 381,
+  "question_ids": [
+    "gpt4_4fc4f797",
+    "4dfccbf7",
+    "gpt4_61e13b3c",
+    "gpt4_45189cb4",
+    "2ebe6c90",
+    "gpt4_e061b84f",
+    "370a8ff4",
+    "gpt4_d6585ce8",
+    "gpt4_4ef30696",
+    "gpt4_ec93e27f",
+    "6e984301",
+    "8077ef71",
+    "gpt4_f420262c",
+    "gpt4_8e165409",
+    "gpt4_74aed68e",
+    "bcbe585f",
+    "gpt4_21adecb5",
+    "5e1b23de",
+    "gpt4_98f46fc6",
+    "gpt4_af6db32f"
+  ],
+  "prompt_sha256": "2020fdb7ab669e4273f673262f2991511b587a989d94baf9612d8498b4005691"
+}

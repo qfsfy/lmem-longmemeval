@@ -1,0 +1,153 @@
+{
+  "batch_manifest": {
+    "batch": 14,
+    "first_answer_line": 261,
+    "question_ids": [
+      "d596882b",
+      "e3fc4d6e",
+      "51b23612",
+      "3e321797",
+      "e982271f",
+      "352ab8bd",
+      "fca762bc",
+      "7a8d0b71",
+      "a40e080f",
+      "8b9d4367",
+      "5809eb10",
+      "41275add",
+      "4388e9dd",
+      "4baee567",
+      "561fabcd",
+      "b759caee",
+      "ac031881",
+      "28bcfaac",
+      "16c90bf4",
+      "c8f1aeed"
+    ],
+    "prompt_sha256": "cc8424c097161acd91d1fb7e5aabd7a456074df8cd635abbf1b11f693cf6f7fa"
+  },
+  "attempt": 1,
+  "model": "gpt-6.1-sol",
+  "started_utc": "2026-11-27T01:59:44.935745+00:00",
+  "status": "accepted",
+  "returncode": 0,
+  "turns_started": 1,
+  "turns_completed": 1,
+  "error_events": 0,
+  "malformed_event_lines": 0,
+  "unexpected_item_events": 0,
+  "usage": {
+    "input_tokens": 16256,
+    "cached_input_tokens": 9088,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 187,
+    "reasoning_output_tokens": 0
+  },
+  "ended_utc": "2026-11-27T02:00:00.095288+00:00",
+  "elapsed_seconds": 15.16,
+  "stdout_sha256": "3d894c4290fff2fd4a4c2ab5b8282f992004febd174c5268334342170aa48ed7",
+  "stderr_sha256": "f306dd658a58229b5dc586bf51972beeba097cb1ad807b7e218b1ed57df591cf",
+  "response_sha256": "61f86bf8a322b830fd59d3f60ff7239cc9cdaab271a202b62455a9be27fd9c88",
+  "verdicts": [
+    {
+      "position": 1,
+      "question_id": "d596882b",
+      "verdict": "yes"
+    },
+    {
+      "position": 2,
+      "question_id": "e3fc4d6e",
+      "verdict": "yes"
+    },
+    {
+      "position": 3,
+      "question_id": "51b23612",
+      "verdict": "yes"
+    },
+    {
+      "position": 4,
+      "question_id": "3e321797",
+      "verdict": "yes"
+    },
+    {
+      "position": 5,
+      "question_id": "e982271f",
+      "verdict": "yes"
+    },
+    {
+      "position": 6,
+      "question_id": "352ab8bd",
+      "verdict": "yes"
+    },
+    {
+      "position": 7,
+      "question_id": "fca762bc",
+      "verdict": "yes"
+    },
+    {
+      "position": 8,
+      "question_id": "7a8d0b71",
+      "verdict": "yes"
+    },
+    {
+      "position": 9,
+      "question_id": "a40e080f",
+      "verdict": "yes"
+    },
+    {
+      "position": 10,
+      "question_id": "8b9d4367",
+      "verdict": "yes"
+    },
+    {
+      "position": 11,
+      "question_id": "5809eb10",
+      "verdict": "yes"
+    },
+    {
+      "position": 12,
+      "question_id": "41275add",
+      "verdict": "yes"
+    },
+    {
+      "position": 13,
+      "question_id": "4388e9dd",
+      "verdict": "yes"
+    },
+    {
+      "position": 14,
+      "question_id": "4baee567",
+      "verdict": "yes"
+    },
+    {
+      "position": 15,
+      "question_id": "561fabcd",
+      "verdict": "yes"
+    },
+    {
+      "position": 16,
+      "question_id": "b759caee",
+      "verdict": "yes"
+    },
+    {
+      "position": 17,
+      "question_id": "ac031881",
+      "verdict": "yes"
+    },
+    {
+      "position": 18,
+      "question_id": "28bcfaac",
+      "verdict": "yes"
+    },
+    {
+      "position": 19,
+      "question_id": "16c90bf4",
+      "verdict": "yes"
+    },
+    {
+      "position": 20,
+      "question_id": "c8f1aeed",
+      "verdict": "yes"
+    }
+  ]
+}
