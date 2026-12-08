@@ -3,7 +3,7 @@
 
 桌面版在「启动系统」时发现 GPU 嵌入服务不在线，会用仓库自带的
 .tools/llama.cpp/llama-server.exe + .models/*.gguf 以分离进程拉起常驻服务
-（默认参数与 scripts/start_embed_server*.bat 一致），等待 /health 就绪。
+（默认参数与 launch/dev/start-embed-4b.bat 和 start-embed-8b.bat 一致），等待 /health 就绪。
 显式设置 LMEM_EMBED_PROFILE=low_vram 可选择 qwen4b 低显存参数。
 服务进程独立于桌面应用存活（关掉应用不关嵌入服务，与手工跑 bat 等价）。
 只有本次 ensure 自行启动且未就绪的进程会在失败时被回收。
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -20,7 +21,7 @@ from lmem.listener.paths import asset_root, data_root
 
 _ROOT = asset_root()
 
-# 端口与启动参数（与 scripts/start_embed_server*.bat 逐项一致）
+# 端口与启动参数与 launch/dev 中的嵌入服务入口一致
 TIERS = {
     "qwen4b": {
         "port": 8322,
@@ -128,9 +129,10 @@ def ensure(tier: str, log=print, wait_s: int = 180) -> tuple[bool, str]:
     missing = [str(p) for p in (exe, model) if not p.exists()]
     if missing:
         if os.name == "nt":
-            hint = r"可用 scripts\install.bat --with-gpu-embed 安装 4B 模型和 Windows 服务程序"
+            hint = r"可用 .\launch\windows\setup.bat --with-gpu-embed 安装 4B 模型和 Windows 服务程序"
         else:
-            hint = "可用 bash scripts/install.sh --with-gpu-embed 下载 4B 模型；请另备本平台的 llama-server"
+            platform_dir = "macos" if sys.platform == "darwin" else "linux"
+            hint = f"可用 ./launch/{platform_dir}/setup.sh --with-gpu-embed 下载 4B 模型，请另备本平台的 llama-server"
         return False, f"缺少嵌入服务文件：{'、'.join(missing)}。{hint}。8B 模型需自行准备，详见 docs/安装部署.md。"
     log_path = data_root() / "embed_server.log"
     proc, ready, cleanup_error = None, False, ""

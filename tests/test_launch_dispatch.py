@@ -8,18 +8,18 @@ import sys
 
 import pytest
 
-import run
 from lmem import cli
 from scripts import bootstrap_env, launch
 
 
 ROOT = Path(__file__).resolve().parents[1]
+PYTHON_ENTRY = Path("launch/dev/lmem.py")
 
 
 def test_python_entry_creates_selected_venv_and_preserves_argv(tmp_path):
-    checkout = tmp_path / "中文 源码"
-    files = ["run.py", "pyproject.toml", "scripts/launch.py", "scripts/launch_status.py", "src/lmem/cli.py",
-             "scripts/install.bat", "scripts/install.sh", "scripts/bootstrap_unix.sh"]
+    checkout = tmp_path / "中文 源码 & %PATH% !"
+    files = [PYTHON_ENTRY, "pyproject.toml", "scripts/launch.py", "scripts/launch_status.py",
+             "src/lmem/cli.py", launch.setup_path(), "scripts/bootstrap_unix.sh"]
     files.extend(p.relative_to(ROOT) for p in (ROOT / "scripts/windows").glob("*.ps1"))
     for name in files:
         target = checkout / name
@@ -43,7 +43,7 @@ def test_python_entry_creates_selected_venv_and_preserves_argv(tmp_path):
 
     def invoke(args, override=None):
         child_env = env if override is None else dict(env, LMEM_LAUNCH_MODE=override)
-        return subprocess.run([sys.executable, "-X", "utf8", str(checkout / "run.py"), *args],
+        return subprocess.run([sys.executable, "-X", "utf8", str(checkout / PYTHON_ENTRY), *args],
                               env=child_env, cwd=tmp_path, capture_output=True, encoding="utf-8",
                               errors="replace", timeout=120)
 
@@ -71,9 +71,10 @@ def test_python_entry_creates_selected_venv_and_preserves_argv(tmp_path):
 def test_python_entry_rejects_invalid_mode_and_partial_zip(tmp_path):
     for override in (" ", 'dev & echo unsafe'):
         with pytest.raises(ValueError, match="LMEM_LAUNCH_MODE"):
-            run.resolve_mode(tmp_path, {"LMEM_LAUNCH_MODE": override})
-    shutil.copyfile(ROOT / "run.py", tmp_path / "run.py")
-    result = subprocess.run([sys.executable, "-X", "utf8", str(tmp_path / "run.py")],
+            launch.resolve_mode(tmp_path, {"LMEM_LAUNCH_MODE": override})
+    (tmp_path / PYTHON_ENTRY.parent).mkdir(parents=True)
+    shutil.copyfile(ROOT / PYTHON_ENTRY, tmp_path / PYTHON_ENTRY)
+    result = subprocess.run([sys.executable, "-X", "utf8", str(tmp_path / PYTHON_ENTRY)],
                             cwd=tmp_path, env=dict(os.environ, LMEM_LAUNCH_MODE="user"),
                             capture_output=True, encoding="utf-8")
     assert result.returncode == 1 and "完整解压到可写目录" in result.stderr
@@ -97,6 +98,7 @@ def test_web_alias_honors_config_and_global_options_on_either_side(tmp_path):
     (["eval", "--system", "v5"], []),
     (["judge", "my.jsonl", "--ref", "data.json"], []),
     (["test", "-k", "example"], ["dev"]),
+    (["cli", "--embed", "none", "demo"], ["--cli", "--embed", "none", "demo"]),
     (["web", "--config", "my.json", "--embed=small"], ["--cli", "serve", "--config", "my.json", "--embed=small"]),
 ])
 def test_only_cli_options_reach_dependency_inference(monkeypatch, args, expected):

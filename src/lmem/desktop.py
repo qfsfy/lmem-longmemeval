@@ -6,7 +6,7 @@ JSON API；界面用 pywebview 包成桌面窗口（推荐，装了 WebView2 即
 未安装时自动回退系统浏览器。业务逻辑复用 InteractiveMemory /
 apiprofiles / autoconfig。
 
-启动：start_desktop.bat（或 .venv\\Scripts\\python -m lmem.desktop）
+源码桌面入口位于 launch/windows、launch/macos 和 launch/linux。wheel 安装后运行 lmem-desktop。
 可选依赖：pip install "lmem[desktop]"   # pywebview
 """
 

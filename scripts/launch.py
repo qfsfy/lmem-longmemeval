@@ -13,6 +13,23 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def resolve_mode(root: Path, environ) -> tuple[str, str]:
+    override = environ.get("LMEM_LAUNCH_MODE", "")
+    if override:
+        if override not in {"dev", "user"}:
+            raise ValueError("LMEM_LAUNCH_MODE 只接受 dev 或 user。")
+        return override, "LMEM_LAUNCH_MODE"
+    if (root / ".venv/.lmem-dev").is_file():
+        return "dev", ".venv/.lmem-dev"
+    return "user", "默认"
+
+
+def setup_path() -> Path:
+    if os.name == "nt":
+        return Path("launch/windows/setup.bat")
+    return Path("launch", "macos" if sys.platform == "darwin" else "linux", "setup.sh")
+
+
 def main(mode: str, argv: list[str]) -> int:
     command, rest = (argv[0], argv[1:]) if argv else ("", [])
     if command != "test" and not os.environ.get("LMEM_ASSET_ROOT"):
@@ -27,7 +44,7 @@ def main(mode: str, argv: list[str]) -> int:
         extras = []
     else:
         module = "lmem.cli"
-        args = ["serve", *rest] if command == "web" else argv
+        args = {"web": ["serve", *rest], "cli": rest}.get(command, argv)
         extras = ["--cli", *args]
 
     python = [sys.executable, "-I", "-X", "utf8"]
@@ -35,8 +52,7 @@ def main(mode: str, argv: list[str]) -> int:
                              stdout=sys.stderr)
     if status:
         if mode == "user" and command in {"eval", "judge", "test"}:
-            print("请检查依赖下载，或运行 scripts/install.bat --dev（Unix 使用 "
-                  "bash scripts/install.sh --dev）初始化开发环境。", file=sys.stderr)
+            print(f"请检查依赖下载，或运行 ./{setup_path().as_posix()} --dev 初始化开发环境。", file=sys.stderr)
         return status
     if command == "test":
         if not (ROOT / "tests").is_dir():
@@ -49,8 +65,8 @@ def main(mode: str, argv: list[str]) -> int:
                                       "-q", "-o", "testpaths=tests", "--basetemp",
                                       str(Path(temp) / "pytest"), *args], cwd=ROOT)
         if status == 2 and mode == "user":
-            print("测试收集未完成。如缺少可选依赖，可运行 scripts/install.bat --dev "
-                  "--with-web --with-agent（Unix 使用 bash scripts/install.sh 及相同选项）。",
+            print(f"测试收集未完成。如缺少可选依赖，可运行 ./{setup_path().as_posix()} --dev "
+                  "--with-web --with-agent。",
                   file=sys.stderr)
         return status
 
@@ -68,8 +84,8 @@ def main(mode: str, argv: list[str]) -> int:
                   "预测文件和 --ref 参考数据。", file=sys.stderr)
             return 2
         except ModuleNotFoundError as exc:
-            print(f"评测缺少依赖 {exc.name}。请使用 scripts/install.bat --dev 或 "
-                  "bash scripts/install.sh --dev 初始化开发环境。", file=sys.stderr)
+            print(f"评测缺少依赖 {exc.name}。请运行 ./{setup_path().as_posix()} --dev 初始化开发环境。",
+                  file=sys.stderr)
             return 1
         except ValueError as exc:
             if command != "judge" or not str(exc).startswith("Judge API key is missing"):

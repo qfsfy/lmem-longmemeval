@@ -40,7 +40,7 @@ def deepseek_config() -> ModelConfig:
 def local_config() -> ModelConfig:
     """本地 llama.cpp server（OpenAI 兼容），零 API 成本后端。
 
-    启动：scripts/start_local_server.bat（24k 上下文 + FA + q8_0 KV）
+    Windows 开发入口 launch/dev/start-local-llm.bat（24k 上下文 + FA + q8_0 KV）
     """
     return ModelConfig(
         name=os.environ.get("LOCAL_MODEL", "qwen3-4b-instruct-2507"),

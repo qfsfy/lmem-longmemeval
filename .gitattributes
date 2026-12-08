@@ -1,5 +1,6 @@
 *.bat text eol=crlf
 *.py text
 *.sh text eol=lf
+*.command text eol=lf
 # Keep published evaluation artifacts byte-identical to their recorded hashes.
 docs/evidence/oracle500-20261127/** -text whitespace=trailing-space,space-before-tab,cr-at-eol

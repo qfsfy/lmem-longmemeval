@@ -1,5 +1,8 @@
 include README.md THIRD_PARTY_NOTICES.md LICENSE pyproject.toml MANIFEST.in .env.example .gitignore .gitattributes
-include run.py run.bat run.sh start_desktop.bat start_web.bat
+include launch/windows/lmem-desktop.bat launch/windows/lmem-web.bat launch/windows/lmem.bat launch/windows/setup.bat
+include launch/macos/LMem-Desktop.command launch/macos/LMem-Web.command launch/macos/lmem.sh launch/macos/setup.sh
+include launch/linux/lmem-desktop.sh launch/linux/lmem-web.sh launch/linux/lmem.sh launch/linux/setup.sh
+include launch/dev/lmem.py launch/dev/start-local-llm.bat launch/dev/start-embed-4b.bat launch/dev/start-embed-8b.bat
 recursive-include src/lmem *.py
 recursive-include src/lmem/webui *.html *.css *.js *.mjs *.svg
 recursive-include src/lmem/schemas *.json
@@ -15,7 +18,7 @@ include docs/助手跨会话验收.md docs/记忆类型实验.md
 include docs/release-audit-2026-11-29.md
 include docs/项目架构总览.svg docs/信息更新链路.svg
 include configs/default.yaml configs/lmem.example.json
-include scripts/build_release.py scripts/check_wheel_install.py scripts/install.bat scripts/install.sh
+include scripts/build_release.py scripts/check_wheel_install.py
 include scripts/bootstrap_env.py scripts/bootstrap_unix.sh scripts/launch.py scripts/launch_status.py scripts/windows/ensure-python.ps1
 include scripts/windows/launcher.cs scripts/windows/lmem-cli.cmd scripts/windows/lmem-web.cmd scripts/windows/setup.iss scripts/windows/WINDOWS-QUICKSTART.txt
 include docs/assets/lmem-first-note.png
@@ -30,7 +33,6 @@ include docs/evidence/oracle500-20261127/gpt61-sol-judge/manifest.json docs/evid
 include docs/evidence/oracle500-20261127/gpt61-sol-judge/batch-0[1-9]/manifest.json docs/evidence/oracle500-20261127/gpt61-sol-judge/batch-0[1-9]/attempt-01.json
 include docs/evidence/oracle500-20261127/gpt61-sol-judge/batch-1[0-9]/manifest.json docs/evidence/oracle500-20261127/gpt61-sol-judge/batch-1[0-9]/attempt-01.json
 include docs/evidence/oracle500-20261127/gpt61-sol-judge/batch-2[0-5]/manifest.json docs/evidence/oracle500-20261127/gpt61-sol-judge/batch-2[0-5]/attempt-01.json
-include scripts/start_embed_server.bat scripts/start_embed8b_server.bat scripts/start_local_server.bat
 include scripts/benchmark_semantic_updates.py scripts/benchmark_glm_updates.py
 include scripts/benchmark_working_memory.py scripts/benchmark_product_oracle.py
 include scripts/benchmark_archive_reader.py scripts/oracle_frozen_embeddings.py

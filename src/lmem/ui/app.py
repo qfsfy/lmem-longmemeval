@@ -1,7 +1,7 @@
 """Gradio Web GUI —— 对话 / 记忆库 / 导入 / Agent 接入 / 状态 五个标签页。
 
 易用性设计（面向电脑小白）：
-- 双击 `start_web.bat` 即用：首次自动装依赖、自动开浏览器；
+- Windows 双击 `launch/windows/lmem-web.bat`，macOS 双击 `launch/macos/LMem-Web.command`。
 - 无 API 自动进 Mock 演示模式，一键载入示例记忆即可体验全部流程；
 - Agent 接入页自动检测 Claude Desktop / Cursor，点一次按钮完成 MCP 配置写入
   （自动备份原配置），另有自检按钮验证服务可用。

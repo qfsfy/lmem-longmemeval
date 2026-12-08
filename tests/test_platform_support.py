@@ -114,7 +114,12 @@ def test_missing_embedding_components_report_platform_instructions(tmp_path, mon
     monkeypatch.setenv("LMEM_ASSET_ROOT", str(tmp_path))
     monkeypatch.setattr(embedlaunch, "healthy", lambda _: False)
     ok, message = embedlaunch.ensure("qwen4b")
-    assert not ok and ("install.bat" if os.name == "nt" else "install.sh") in message
+    if os.name == "nt":
+        setup = r"launch\windows\setup.bat"
+    else:
+        platform_dir = "macos" if sys.platform == "darwin" else "linux"
+        setup = f"launch/{platform_dir}/setup.sh"
+    assert not ok and f"{setup} --with-gpu-embed" in message
 
 
 def test_headless_desktop_prints_url_without_starting_gui(monkeypatch, capsys):

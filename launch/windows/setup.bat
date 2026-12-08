@@ -2,7 +2,7 @@
 setlocal DisableDelayedExpansion
 set "PYTHONIOENCODING=utf-8"
 chcp 65001 >nul
-set "INSTALL_DIR=%~dp0"
+for %%I in ("%~dp0..\..") do set "ROOT=%%~fI"
 set "EXTRAS="
 set "DOWNLOAD_DATA="
 set "GPU_EMBED="
@@ -10,6 +10,7 @@ set "PREPARE_CLI="
 set "SELECT_DEV="
 set "ACTION=install"
 set "SEEN_OPTION="
+set "PUSHED="
 set "WAIT_ON_ERROR="
 if "%~1"=="" set "WAIT_ON_ERROR=1"
 set "PSEXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -56,7 +57,7 @@ if /I "%~1"=="--no-gpu-embed" (
   set "GPU_EMBED="
   goto next
 )
-echo [LMem] 未知安装选项。请运行 scripts\install.bat --help。 1>&2
+echo [LMem] 未知安装选项。请运行 launch\windows\setup.bat --help。 1>&2
 exit /b 2
 :next
 set "SEEN_OPTION=1"
@@ -73,14 +74,14 @@ echo [LMem] --user 和 --status 请分别单独运行。 1>&2
 exit /b 2
 
 :install
-if not exist "%INSTALL_DIR%windows\ensure-python.ps1" goto incomplete
+if not exist "%ROOT%\scripts\windows\ensure-python.ps1" goto incomplete
 if /I "%ACTION%"=="user" (
-  "%PSEXE%" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%INSTALL_DIR%windows\ensure-python.ps1" -Mode user -SelectUser
+  "%PSEXE%" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%ROOT%\scripts\windows\ensure-python.ps1" -Mode user -SelectUser
   if errorlevel 1 goto error
   exit /b 0
 )
 set "MODE=user"
-if exist "%INSTALL_DIR%..\.venv\.lmem-dev" if not exist "%INSTALL_DIR%..\.venv\.lmem-dev\" set "MODE=dev"
+if exist "%ROOT%\.venv\.lmem-dev" if not exist "%ROOT%\.venv\.lmem-dev\" set "MODE=dev"
 if defined SELECT_DEV goto dev
 if not defined LMEM_LAUNCH_MODE goto resolved
 rem Delay expansion until after cmd parses metacharacters. Use our own
@@ -106,12 +107,13 @@ if "%MODE%"=="dev" (
   set "VENV=.lmem-runtime"
 )
 if "%ACTION%"=="status" (
-  "%PSEXE%" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%INSTALL_DIR%windows\ensure-python.ps1" -Mode %MODE% -Status
+  "%PSEXE%" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%ROOT%\scripts\windows\ensure-python.ps1" -Mode %MODE% -Status
   if errorlevel 1 goto error
   exit /b 0
 )
-cd /d "%INSTALL_DIR%.." || goto incomplete
-set "PYTHON=%CD%\%VENV%\Scripts\python.exe"
+pushd "%ROOT%" || goto incomplete
+set "PUSHED=1"
+set "PYTHON=%ROOT%\%VENV%\Scripts\python.exe"
 "%PSEXE%" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\windows\ensure-python.ps1 -Mode %MODE%
 if errorlevel 1 goto error
 if defined PREPARE_CLI goto done
@@ -123,6 +125,7 @@ if defined SELECT_DEV (
   type nul >".venv\.lmem-dev" || goto error
 )
 :done
+popd
 endlocal & set "LMEM_PYTHON=%PYTHON%" & set "LMEM_RESOLVED_MODE=%MODE%"
 exit /b 0
 
@@ -139,7 +142,7 @@ if not exist ".models\qwen3-embedding-4b-q8_0.gguf" (
   curl -fL --retry 5 --retry-all-errors -o ".models\qwen3-embedding-4b-q8_0.gguf.tmp" https://hf-mirror.com/Qwen/Qwen3-Embedding-4B-GGUF/resolve/main/Qwen3-Embedding-4B-Q8_0.gguf || exit /b 1
   "%PYTHON%" -I -c "from pathlib import Path; p=Path('.models/qwen3-embedding-4b-q8_0.gguf.tmp'); f=p.open('rb'); magic=f.read(4); f.close(); assert magic == b'GGUF', 'Invalid GGUF download'; p.replace(p.with_suffix(''))" || exit /b 1
 )
-echo Start the service with scripts\start_embed_server.bat.
+echo Start the service with launch\dev\start-embed-4b.bat.
 exit /b 0
 
 :data
@@ -149,7 +152,7 @@ curl -fL --retry 3 -o "data\longmemeval\longmemeval_oracle.json.tmp" https://hf-
 exit /b 0
 
 :help
-echo Usage: scripts\install.bat [options]
+echo Usage: launch\windows\setup.bat [options]
 echo   --with-web         Gradio and REST API extras
 echo   --with-agent       MCP extra
 echo   --with-desktop     pywebview desktop extra
@@ -163,7 +166,8 @@ echo   --no-gpu-embed     Compatibility option; GPU download is off by default
 exit /b 0
 
 :error
-echo [LMem] 环境准备失败。请查看上方错误或运行 scripts\install.bat --status。 1>&2
+if defined PUSHED popd
+echo [LMem] 环境准备失败。请查看上方错误或运行 launch\windows\setup.bat --status。 1>&2
 if defined WAIT_ON_ERROR pause
 exit /b 1
 :incomplete

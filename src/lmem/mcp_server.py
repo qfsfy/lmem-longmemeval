@@ -13,7 +13,7 @@ Claude Desktop / Cursor 配置示例（claude_desktop_config.json）：
     }
   }
 }
-（实际接入无需手写——桌面版「接入」页或 `run.bat connect <agent>` 一键完成）
+（桌面版「接入」页或 CLI 的 `lmem connect <agent>` 可自动配置）
 
 提供工具：
     add_memory(text, date?)      写入记忆（自动抽取/分层/索引；返回本次**落库**原子数
@@ -278,9 +278,9 @@ def _serve_mcp(memory, config, default_store, FastMCP) -> None:
         # 嵌入服务类（GPU 服务未启动 / 档位不可用）
         if "嵌入服务未启动" in msg or "embed" in cls.lower():
             return _wrap("嵌入服务",
-                         "两种解决方式任选：① 运行 scripts/start_embed_server.bat"
-                         "（4B）或 start_embed8b_server.bat（8B）后重试；"
-                         "② 告知用户改用 --embed small（CPU 降级档）或 --embed auto。")
+                         "可启动对应的嵌入服务后重试（Windows 源码入口为 "
+                         "launch/dev/start-embed-4b.bat 或 launch/dev/start-embed-8b.bat），"
+                         "也可改用 --embed small（CPU 降级档）或 --embed auto。")
         # 余额不足
         if "402" in msg or "balance" in msg.lower() or "Insufficient" in msg:
             return _wrap("余额不足",

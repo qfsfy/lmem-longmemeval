@@ -12,13 +12,16 @@ import pytest
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows source launchers")
 ROOT = Path(__file__).resolve().parents[1]
+WINDOWS = Path("launch/windows")
+CLI = WINDOWS / "lmem.bat"
+SETUP = WINDOWS / "setup.bat"
 
 
 @pytest.fixture
 def checkout(tmp_path):
-    root = tmp_path / "中文 checkout"
-    for name in ("run.bat", "start_desktop.bat", "start_web.bat",
-                 "scripts/install.bat", "scripts/launch.py", "scripts/windows/ensure-python.ps1"):
+    root = tmp_path / "中文 & 100%! checkout"
+    for name in (CLI, WINDOWS / "lmem-desktop.bat", WINDOWS / "lmem-web.bat",
+                 SETUP, "scripts/launch.py", "scripts/windows/ensure-python.ps1"):
         dest = root / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, dest)
@@ -51,14 +54,14 @@ def cmd(checkout, args, **overrides):
 def test_gui_launchers_select_extras_and_preserve_caller_directory(checkout):
     caller = checkout.parent
     for entry, args, extras, expected in (
-        ("start_desktop.bat", '--config "配置 file.json"', ["desktop"],
+        (WINDOWS / "lmem-desktop.bat", '--config "配置 file.json"', ["desktop"],
          ["--config", "配置 file.json"]),
-        ("start_web.bat", '--port 7861 --config "配置 file.json"',
+        (WINDOWS / "lmem-web.bat", '--port 7861 --config "配置 file.json"',
          ["--cli", "serve", "--port", "7861", "--config", "配置 file.json"],
          ["serve", "--port", "7861", "--config", "配置 file.json"]),
-        ("run.bat", "web --llm openai", ["--cli", "serve", "--llm", "openai"],
+        (CLI, "web --llm openai", ["--cli", "serve", "--llm", "openai"],
          ["serve", "--llm", "openai"]),
-        ("run.bat", 'desktop --space work', ["desktop"], ["--space", "work"]),
+        (CLI, 'desktop --space work', ["desktop"], ["--space", "work"]),
     ):
         result = cmd(caller, f'"{checkout / entry}" {args}')
         assert result.returncode == 17, result.stderr
@@ -72,8 +75,8 @@ def test_first_launch_repair_mode_selection_and_cli_arguments(checkout):
     (checkout / ".lmem-runtime/pyvenv.cfg").write_text("home = C:\\removed-python\n")
     (checkout / ".lmem-runtime/preserved.txt").touch()
     (checkout / ".lmem-runtime/.lmem-use-runs").touch()
-    args = 'run.bat ingest "中文 & second word"'
-    first = cmd(checkout.parent, f'"{checkout / "run.bat"}" ingest "中文 & second word"')
+    args = f'{CLI} ingest "中文 & second word"'
+    first = cmd(checkout.parent, f'"{checkout / CLI}" ingest "中文 & second word"')
     assert first.returncode == 17, first.stderr
     assert json.loads(first.stdout) == [str(checkout.parent), "ingest", "中文 & second word"]
     assert json.loads((checkout / "bootstrap.json").read_text()) == ["user", "--cli", "ingest", "中文 & second word"]
@@ -81,10 +84,10 @@ def test_first_launch_repair_mode_selection_and_cli_arguments(checkout):
     assert (checkout / ".lmem-runtime/.lmem-use-runs").is_file()
 
     # A failed explicit dev installation must leave the previous default active.
-    failed = cmd(checkout, r"scripts\install.bat --dev", FAIL_INSTALL="1")
+    failed = cmd(checkout, f"{SETUP} --dev", FAIL_INSTALL="1")
     assert failed.returncode == 1
     assert not (checkout / ".venv/.lmem-dev").exists()
-    setup = cmd(checkout, r"scripts\install.bat --dev --with-web")
+    setup = cmd(checkout, f"{SETUP} --dev --with-web")
     assert setup.returncode == 0, setup.stderr + setup.stdout
     assert json.loads((checkout / "bootstrap.json").read_text()) == ["dev", "dev", "ui", "api"]
     assert (checkout / ".venv/.lmem-dev").is_file()
@@ -125,7 +128,7 @@ def test_existing_non_windows_directory_is_preserved(checkout, existing):
     path = checkout / ".lmem-runtime" / existing
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("original file")
-    result = cmd(checkout, "run.bat --help")
+    result = cmd(checkout, f"{CLI} --help")
     assert result.returncode == 1
     assert path.read_text() == "original file"
     assert not (checkout / ".tools").exists()
@@ -140,19 +143,19 @@ def test_read_only_status_safe_user_switch_and_untrusted_mode(checkout):
     keep = marker.parent / "local.txt"
     keep.write_text("keep")
     for option in ("--status", "--doctor"):
-        result = cmd(checkout, rf"scripts\install.bat {option}")
+        result = cmd(checkout, f"{SETUP} {option}")
         assert result.returncode == 0, result.stderr
         assert "read-only status" in result.stdout
         assert marker.exists() and not (checkout / ".tools").exists()
     for options in ("--user --with-web", "--with-agent --doctor", "--dev --user"):
-        assert cmd(checkout, rf"scripts\install.bat {options}").returncode == 2
+        assert cmd(checkout, f"{SETUP} {options}").returncode == 2
         assert marker.exists()
     for mode in ('bad value', 'x" & echo wrong>MAGIC & rem "', '%TEMP%', '!'):
-        result = cmd(checkout, "run.bat --help", LMEM_LAUNCH_MODE=mode)
+        result = cmd(checkout, f"{CLI} --help", LMEM_LAUNCH_MODE=mode)
         assert result.returncode == 2 and "LMEM_LAUNCH_MODE" in result.stderr
         assert not (checkout / "MAGIC").exists()
-    assert cmd(checkout, r"scripts\install.bat --status", lmem_launch_mode="user").returncode == 0
-    result = cmd(checkout, r"scripts\install.bat --user", LMEM_LAUNCH_MODE="dev")
+    assert cmd(checkout, f"{SETUP} --status", lmem_launch_mode="user").returncode == 0
+    result = cmd(checkout, f"{SETUP} --user", LMEM_LAUNCH_MODE="dev")
     assert result.returncode == 0, result.stderr
     assert "切回 user" in result.stdout and "LMEM_LAUNCH_MODE" in result.stdout
     assert not marker.exists() and keep.read_text() == "keep"
@@ -166,19 +169,19 @@ def test_doctor_resolves_env_files_and_relative_overrides_from_caller(tmp_path, 
     config = caller / ".env"
     config.write_text("LMEM_DATA_DIR=relative env data\n", encoding="utf-8")
     for overrides, name in (({}, "relative env data"), ({"LMEM_DATA_DIR": "shell data"}, "shell data")):
-        result = cmd(caller, f'"{ROOT / "scripts/install.bat"}" --doctor', LMEM_LAUNCH_MODE="user",
+        result = cmd(caller, f'"{ROOT / SETUP}" --doctor', LMEM_LAUNCH_MODE="user",
                      LMEM_BOOTSTRAP_PYTHON=sys.executable, **overrides)
         assert result.returncode == 0, result.stderr
         assert str(caller / name) in result.stdout
         assert list(caller.iterdir()) == [config]
 
 
-@pytest.mark.parametrize("entry", ["start_desktop.bat", "start_web.bat", "run.bat"])
+@pytest.mark.parametrize("entry", [WINDOWS / "lmem-desktop.bat", WINDOWS / "lmem-web.bat", CLI, SETUP])
 def test_partial_zip_reports_action_before_install(checkout, entry):
     isolated = checkout.parent / "zip preview"
     isolated.mkdir()
-    shutil.copyfile(checkout / entry, isolated / entry)
-    result = cmd(isolated, entry)
+    shutil.copyfile(checkout / entry, isolated / entry.name)
+    result = cmd(isolated, entry.name)
     assert result.returncode and "完整解压到可写目录" in result.stderr
     (checkout / "pyproject.toml").unlink()
     result = cmd(checkout, entry)
@@ -196,9 +199,9 @@ def test_readonly_checkout_refuses_launch_but_allows_diagnostics(checkout):
     if changed.returncode:
         pytest.skip("Cannot adjust ACLs of temporary checkout")
     try:
-        status = cmd(checkout, r"scripts\install.bat --status")
+        status = cmd(checkout, f"{SETUP} --status")
         assert status.returncode == 0, status.stderr
-        result = cmd(checkout, "start_web.bat --port 7862")
+        result = cmd(checkout, f'"{checkout / WINDOWS / "lmem-web.bat"}" --port 7862')
         assert result.returncode and "项目目录不可写" in result.stderr
         assert not (checkout / ".lmem-runtime").exists()
     finally:
@@ -301,14 +304,21 @@ exit $LASTEXITCODE
         assert not (checkout / ".lmem-runtime").exists()
 
 
-@pytest.mark.parametrize("script", ["start_local_server.bat", "start_embed_server.bat", "start_embed8b_server.bat"])
+@pytest.mark.parametrize("script", ["start-local-llm.bat", "start-embed-4b.bat", "start-embed-8b.bat"])
 def test_gpu_scripts_identify_missing_files_and_recovery(tmp_path, script):
-    entry = f'"{ROOT / "scripts" / script}"'
-    result = cmd(tmp_path, entry, LMEM_ASSET_ROOT=str(tmp_path))
-    assert result.returncode == 1 and "--with-gpu-embed" in result.stderr
+    checkout = tmp_path / "项目"
+    launcher = checkout / "launch/dev" / script
+    launcher.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / "launch/dev" / script, launcher)
+    entry = f'"{launcher}"'
+    for override, expected_root in (("", checkout), (str(tmp_path), tmp_path)):
+        result = cmd(tmp_path, entry, LMEM_ASSET_ROOT=override)
+        assert result.returncode == 1, result.stderr
+        assert str(expected_root / ".tools/llama.cpp/llama-server.exe") in result.stderr
+        assert r"launch\windows\setup.bat --with-gpu-embed" in result.stderr
     binary = tmp_path / ".tools/llama.cpp/llama-server.exe"
     binary.parent.mkdir(parents=True)
     binary.touch()
     result = cmd(tmp_path, entry, LMEM_ASSET_ROOT=str(tmp_path))
     assert result.returncode == 1 and ".gguf" in result.stderr
-    assert ("--with-gpu-embed" if script == "start_embed_server.bat" else "安装部署.md") in result.stderr
+    assert ("--with-gpu-embed" if script == "start-embed-4b.bat" else "安装部署.md") in result.stderr

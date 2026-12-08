@@ -1,13 +1,13 @@
 @echo off
 setlocal DisableDelayedExpansion
 chcp 65001 >nul
-if not exist "%~dp0scripts\install.bat" goto incomplete
-pushd "%~dp0" || goto incomplete
-call scripts\install.bat --prepare-cli 1>&2
+for %%I in ("%~dp0..\..") do set "ROOT=%%~fI"
+if not exist "%ROOT%\launch\windows\setup.bat" goto incomplete
+rem Expand ROOT only on CALL's second pass to preserve literal percent signs in paths.
+call "%%ROOT%%\launch\windows\setup.bat" --prepare-cli 1>&2
 set "LMEM_EXIT=%errorlevel%"
-popd
 if not "%LMEM_EXIT%"=="0" goto failure
-"%LMEM_PYTHON%" -I -X utf8 "%~dp0scripts\launch.py" %LMEM_RESOLVED_MODE% %*
+"%LMEM_PYTHON%" -I -X utf8 "%ROOT%\scripts\launch.py" %LMEM_RESOLVED_MODE% %*
 set "LMEM_EXIT=%errorlevel%"
 if "%LMEM_EXIT%"=="0" exit /b 0
 :failure

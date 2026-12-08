@@ -23,18 +23,26 @@ import tempfile
 import tomllib
 import zipfile
 
-LAUNCHERS = frozenset({"run.py", "run.bat", "run.sh", "start_desktop.bat", "start_web.bat"})
-BOOTSTRAP_SCRIPTS = frozenset({"install.bat", "install.sh", "bootstrap_env.py", "bootstrap_unix.sh",
-                               "launch.py", "launch_status.py"})
+LAUNCHERS = frozenset({
+    "launch/windows/lmem-desktop.bat", "launch/windows/lmem-web.bat",
+    "launch/windows/lmem.bat", "launch/windows/setup.bat",
+    "launch/macos/LMem-Desktop.command", "launch/macos/LMem-Web.command",
+    "launch/macos/lmem.sh", "launch/macos/setup.sh",
+    "launch/linux/lmem-desktop.sh", "launch/linux/lmem-web.sh",
+    "launch/linux/lmem.sh", "launch/linux/setup.sh",
+    "launch/dev/lmem.py", "launch/dev/start-local-llm.bat",
+    "launch/dev/start-embed-4b.bat", "launch/dev/start-embed-8b.bat",
+})
+SHELL_SUFFIXES = (".sh", ".command")
+BOOTSTRAP_SCRIPTS = frozenset({"bootstrap_env.py", "bootstrap_unix.sh", "launch.py", "launch_status.py"})
 ROOT_FILES = frozenset({
     "README.md", "THIRD_PARTY_NOTICES.md", "LICENSE", "pyproject.toml",
     "MANIFEST.in", ".env.example", ".gitignore", ".gitattributes",
-}) | LAUNCHERS
+})
 BENCH_SCRIPTS = frozenset({"benchmark_working_memory.py", "benchmark_product_oracle.py",
                            "benchmark_archive_reader.py", "oracle_frozen_embeddings.py"})
 SCRIPTS = frozenset({
     "build_release.py", "check_wheel_install.py",
-    "start_embed_server.bat", "start_embed8b_server.bat", "start_local_server.bat",
     "benchmark_semantic_updates.py", "benchmark_glm_updates.py",
 }) | BENCH_SCRIPTS | BOOTSTRAP_SCRIPTS
 WINDOWS_SOURCES = frozenset({"launcher.cs", "lmem-cli.cmd", "lmem-web.cmd", "setup.iss",
@@ -128,6 +136,8 @@ def allowed_source(path: PurePosixPath) -> bool:
         return False
     if len(parts) == 1:
         return path.name in ROOT_FILES
+    if parts[0] == "launch":
+        return path.as_posix() in LAUNCHERS
     if parts[0] == "scripts":
         return (len(parts) == 2 and path.name in SCRIPTS or
                 len(parts) == 3 and parts[1] == "windows" and path.name in WINDOWS_SOURCES or
@@ -175,7 +185,7 @@ def source_files(root: Path) -> list[Path]:
             raise ValueError(f"cannot list Git release candidates in {root}") from exc
         candidates = [root / os.fsdecode(path) for path in paths.split(b"\0") if path]
     else:
-        candidates = [root / name for name in ROOT_FILES]
+        candidates = [root / name for name in ROOT_FILES | LAUNCHERS]
         for directory in ("src/lmem", "systems", "configs", "docs", "tests", "scripts"):
             base = root / directory
             if base.is_dir():
@@ -257,7 +267,7 @@ def write_source_zip(staging: Path, files: list[Path], output: Path, prefix: str
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for relative in files:
             info = zipfile.ZipInfo.from_file(staging / relative, f"{prefix}/{relative.as_posix()}")
-            if relative.suffix == ".sh":
+            if relative.suffix in SHELL_SUFFIXES:
                 info.create_system = 3
                 info.external_attr = 0o100755 << 16
             info.compress_type = zipfile.ZIP_DEFLATED
@@ -269,7 +279,7 @@ def preserve_sdist_script_modes(path: Path) -> None:
     fixed = path.with_suffix(".partial")
     with tarfile.open(path, "r:gz") as source:
         members = source.getmembers()
-        scripts = [entry for entry in members if entry.isfile() and entry.name.endswith(".sh")]
+        scripts = [entry for entry in members if entry.isfile() and entry.name.endswith(SHELL_SUFFIXES)]
         if all(entry.mode == 0o755 for entry in scripts):
             return
         for entry in scripts:
@@ -292,9 +302,18 @@ def audit_archive(path: Path) -> list[str]:
             entries = archive.getmembers()
             if any(member.issym() or member.islnk() for member in entries):
                 raise ValueError("release archive contains links")
+            for member in entries:
+                if member.isfile() and member.name.endswith(SHELL_SUFFIXES) and member.mode != 0o755:
+                    raise ValueError(f"source script must be executable (0755): {member.name}")
             names = [m.name for m in entries if m.isfile()]
     else:
         with zipfile.ZipFile(path) as archive:
+            if not wheel:
+                for entry in archive.infolist():
+                    if entry.filename.endswith(SHELL_SUFFIXES) and (
+                        entry.create_system != 3 or entry.external_attr >> 16 != 0o100755
+                    ):
+                        raise ValueError(f"source script must be executable (0755): {entry.filename}")
             names = archive.namelist()
     normalized = []
     for name in names:
@@ -471,9 +490,9 @@ def main(argv: list[str] | None = None) -> int:
         subprocess.run(command, cwd=staging, check=True)
         artifacts = sorted(built.iterdir())
         for artifact in artifacts:
-            audit_archive(artifact)
             if artifact.name.endswith(".tar.gz"):
                 preserve_sdist_script_modes(artifact)
+            audit_archive(artifact)
         if args.windows:
             wheel, = (p for p in artifacts if p.suffix == ".whl")
             build_windows(staging, built, wheel, prefix, version, args.embedded_python.resolve(), args.iscc.resolve(),

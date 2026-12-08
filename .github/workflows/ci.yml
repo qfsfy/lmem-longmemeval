@@ -36,6 +36,18 @@ jobs:
         run: |
           python -m pip install --upgrade "pip>=26.2"
           python -m pip install -e ".[dev,mcp,api,ui]"
+      - name: Diagnose Unix checkout from another directory
+        if: runner.os != 'Windows'
+        working-directory: ${{ runner.temp }}
+        shell: /bin/bash {0}
+        env:
+          LMEM_PLATFORM: ${{ runner.os == 'macOS' && 'macos' || 'linux' }}
+        run: '"$GITHUB_WORKSPACE/launch/$LMEM_PLATFORM/setup.sh" --status'
+      - name: Diagnose Windows checkout from another directory
+        if: runner.os == 'Windows'
+        working-directory: ${{ runner.temp }}
+        shell: pwsh
+        run: '& "$env:GITHUB_WORKSPACE\launch\windows\setup.bat" --status'
       - name: Build and audit distributables
         run: python scripts/build_release.py --output dist/release-build
       - name: Run regression tests

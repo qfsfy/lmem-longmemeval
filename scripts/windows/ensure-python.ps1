@@ -189,11 +189,11 @@ function Show-Status {
                 try { $command = Get-CodexCommand $config } catch {}
             }
             if ($command -is [string] -and [IO.Path]::IsPathRooted($command) -and -not [IO.File]::Exists($command)) {
-                "MCP $config 的 Python 路径已失效。安装后请用 run.bat connect 重新接入。"
+                "MCP $config 的 Python 路径已失效。安装后请用 launch\windows\lmem.bat connect 重新接入。"
             } elseif ($command -is [string] -and [IO.Path]::IsPathRooted($command) -and $command -ine $venvExe) {
-                "MCP $config 指向其他环境。请核对后用 run.bat connect 重新接入。"
+                "MCP $config 指向其他环境。请核对后用 launch\windows\lmem.bat connect 重新接入。"
             } else {
-                "MCP $config 已包含 LMem 配置。安装后运行 --status 核对解释器，用 run.bat connect 重新接入。"
+                "MCP $config 已包含 LMem 配置。安装后运行 --status 核对解释器，用 launch\windows\lmem.bat connect 重新接入。"
             }
             $found = $true
         }
@@ -308,7 +308,7 @@ try {
     }
     $python = Find-Python
     if (-not $python) {
-        if ($Mode -eq 'dev') { throw '开发模式需要适配本机架构的 Python 3.11+（含 venv）。请安装后重新运行 scripts\install.bat --dev。' }
+        if ($Mode -eq 'dev') { throw '开发模式需要适配本机架构的 Python 3.11+（含 venv）。请安装后重新运行 launch\windows\setup.bat --dev。' }
         $python = Install-PrivatePython
     }
     $rememberDev = ($Mode -eq 'dev' -and [IO.File]::Exists((Join-Path $venvDir '.lmem-dev')))

@@ -19,8 +19,8 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 from lmem import autoconfig
 from lmem.envfile import read_env_file
 from lmem.listener.paths import environment_data_root
-from run import resolve_mode
 from scripts import bootstrap_env
+from scripts.launch import resolve_mode
 # A checkout can contain lmem.egg-info from an earlier build. Only the
 # interpreter's original paths may supply distribution metadata in a probe.
 sys.path[:] = _interpreter_paths

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,22 @@ import zipfile
 import pytest
 
 from scripts import build_release as release
+
+
+def test_release_shell_variables_are_braced_before_non_ascii():
+    root = Path(__file__).resolve().parents[1]
+    scripts = [path for path in release.source_files(root) if path.suffix in {".sh", ".command"}]
+    assert {path.suffix for path in scripts} == {".sh", ".command"}
+    # Bash 3.2 can consume the first byte of a UTF-8 character as part of a variable name.
+    unbraced = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*(?=[^\x00-\x7f])")
+    violations = []
+    for path in scripts:
+        content = (root / path).read_bytes()
+        assert b"\r" not in content, f"{path} must use LF line endings"
+        for number, line in enumerate(content.decode("utf-8").splitlines(), 1):
+            for match in unbraced.finditer(line):
+                violations.append(f"{path.as_posix()}:{number}: {match.group()}")
+    assert not violations, "Use braces before non-ASCII text:\n" + "\n".join(violations)
 
 
 def test_published_configuration_is_offline_even_on_a_configured_machine(tmp_path, monkeypatch):
@@ -62,25 +79,38 @@ def test_release_audit_rejects_preconfigured_endpoints(tmp_path):
 
 def test_sdist_preserves_executable_launchers_from_a_windows_checkout(tmp_path):
     path = tmp_path / "test.tar.gz"
-    names = ["run.sh", "scripts/install.sh", "README.md"]
+    names = sorted(release.LAUNCHERS | {"scripts/bootstrap_unix.sh", "README.md"})
     with tarfile.open(path, "w:gz") as archive:
         for name in names:
             file = tmp_path / name
-            file.parent.mkdir(exist_ok=True)
+            file.parent.mkdir(parents=True, exist_ok=True)
             file.write_bytes(name.encode())
             entry = archive.gettarinfo(str(file), arcname="lmem/" + name)
             entry.mode = 0o666
             with file.open("rb") as contents:
                 archive.addfile(entry, contents)
+    with pytest.raises(ValueError, match="must be executable"):
+        release.audit_archive(path)
     release.preserve_sdist_script_modes(path)
     with tarfile.open(path) as archive:
         for name in names:
             entry = archive.getmember("lmem/" + name)
-            assert entry.mode == (0o755 if name.endswith(".sh") else 0o666)
+            assert entry.mode == (0o755 if name.endswith((".sh", ".command")) else 0o666)
             assert archive.extractfile(entry).read() == name.encode()
     original_bytes = path.read_bytes()
     release.preserve_sdist_script_modes(path)
     assert path.read_bytes() == original_bytes
+
+
+def test_archive_audit_rejects_non_executable_finder_launcher(tmp_path):
+    path = tmp_path / "source.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        entry = zipfile.ZipInfo("lmem/launch/macos/LMem-Desktop.command")
+        entry.create_system = 3
+        entry.external_attr = 0o100644 << 16
+        archive.writestr(entry, "#!/bin/bash\n")
+    with pytest.raises(ValueError, match="must be executable.*LMem-Desktop.command"):
+        release.audit_archive(path)
 
 
 def test_all_source_bootstrap_helpers_ship_in_zip_and_sdist():
@@ -88,7 +118,8 @@ def test_all_source_bootstrap_helpers_ship_in_zip_and_sdist():
     manifest = (root / "MANIFEST.in").read_text(encoding="utf-8")
     included = {name for line in manifest.splitlines() if line.startswith("include ")
                 for name in line.split()[1:]}
-    expected = {f"scripts/{name}" for name in release.BOOTSTRAP_SCRIPTS}
+    assert {name for name in included if name.startswith("launch/")} == release.LAUNCHERS
+    expected = {f"scripts/{name}" for name in release.BOOTSTRAP_SCRIPTS} | release.LAUNCHERS
     expected.add("scripts/windows/ensure-python.ps1")
     assert expected <= included
     assert expected <= release.REQUIRED_FILES
@@ -96,6 +127,21 @@ def test_all_source_bootstrap_helpers_ship_in_zip_and_sdist():
                    "tests/test_bootstrap_env.py", "tests/test_unix_launch.py", "tests/test_windows_source_launch.py"}
     assert regressions <= included
     assert expected | regressions <= {p.as_posix() for p in release.source_files(root)}
+
+
+def test_git_index_tracks_executable_source_launchers():
+    root = Path(__file__).resolve().parents[1]
+    if not (root / ".git").exists():
+        pytest.skip("extracted source has no Git index")
+    entries = subprocess.check_output(["git", "ls-files", "--stage", "-z", "--", "launch"], cwd=root)
+    modes = {}
+    for entry in entries.decode("utf-8").split("\0"):
+        if entry:
+            metadata, path = entry.split("\t", 1)
+            modes[path] = metadata.split()[0]
+    for path in release.LAUNCHERS:
+        if path.endswith((".sh", ".command")):
+            assert modes.get(path) == "100755", path
 
 
 def test_published_oracle_answers_and_scores_match_benchmark():
@@ -166,6 +212,7 @@ def test_git_staging_excludes_ignored_local_content_and_keeps_public_files(tmp_p
         _write(checkout, name)
     subprocess.run(["git", "add", "-f", "docs/reviewed.md"], cwd=checkout, check=True)
     for name in ("docs/private-report.md", "tests/test_private.py", "docs/recording.wav",
+                 "launch/windows/local.bat", "launch/macos/local.command",
                  "tests/fixtures/stop_transcript_zcode.jsonl",
                  "docs/evidence/memory-types-20261125/raw-predictions.json"):
         _write(checkout, name, "local content excluded from release")
@@ -177,8 +224,14 @@ def test_git_staging_excludes_ignored_local_content_and_keeps_public_files(tmp_p
     release.audit_archive(archive)
     with zipfile.ZipFile(archive) as source:
         names = {name.removeprefix("lmem-source/") for name in source.namelist()}
+        for name in names:
+            if name.endswith((".sh", ".command")):
+                entry = source.getinfo("lmem-source/" + name)
+                assert entry.create_system == 3
+                assert entry.external_attr >> 16 == 0o100755
     assert release.REQUIRED_FILES | {"docs/reviewed.md", "tests/test_public.py"} <= names
     assert {"docs/private-report.md", "tests/test_private.py", "docs/recording.wav",
+            "launch/windows/local.bat", "launch/macos/local.command",
             "tests/fixtures/stop_transcript_zcode.jsonl",
             "docs/evidence/memory-types-20261125/raw-predictions.json"}.isdisjoint(names)
     assert release.source_files(stage) == files

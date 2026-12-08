@@ -415,7 +415,7 @@ class LlamaCppEmbedder(_ClosableEmbedder):
     用于 Qwen3-Embedding GGUF（指令感知模型）：
     - 文档侧不加指令，查询侧加任务指令前缀（官方用法）；
     - 逐文本 sqlite 缓存（与 ZhipuEmbedder 同库，按嵌入器名+侧别区分键）；
-    - 启动：scripts/start_embed_server.bat（端口 8322）。
+    - Windows 开发入口 launch/dev/start-embed-4b.bat（端口 8322）。
     """
 
     BATCH = 64
