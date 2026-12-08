@@ -16,6 +16,8 @@ import json
 import hashlib
 import logging
 import os
+import subprocess
+import sys
 import threading
 import time
 import webbrowser
@@ -26,6 +28,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from lmem import apiprofiles, autoconfig
+from lmem.protocols import API_EMBED_TIERS
 from lmem.apiprofiles import Profile
 
 _WEBUI = Path(__file__).resolve().parent / "webui"
@@ -112,9 +115,9 @@ class State:
         self.memory = None
         self.memory_revision = uuid4().hex
         # .env 统一走 load_env：CWD 相对与仓库根各读一次（setdefault，不覆盖已有）
-        from systems.config import load_env
+        from systems.config import load_checkout_env, load_env
         load_env()
-        load_env(_ROOT / ".env")
+        load_checkout_env(_ROOT)
         from lmem.runtime import resolve_store_path
         from lmem.spaces import validate_space
         self._store_override = store_path
@@ -1064,9 +1067,18 @@ class State:
                 p.base_url = self._normalize_endpoint(p.protocol, p.base_url)
                 if not p.model:
                     raise InvalidRequest("请先查询并选择模型，或手动填写模型名")
+            if "extra_body" in data:
+                from lmem.settings import ProfileDocument
+                try:
+                    p.extra_body = ProfileDocument(name=name, extra_body=data["extra_body"]).extra_body
+                except ValueError:
+                    raise InvalidRequest("extra_body 需要 JSON 对象，密钥请填在专用字段") from None
             if original:
                 for i, old in enumerate(self.profiles):
                     if old.name == original:
+                        if "extra_body" not in data and self._same_endpoint(
+                                p.protocol, p.base_url, old.protocol, old.base_url):
+                            p.extra_body = old.extra_body
                         # 密钥留空 = 沿用旧值（避免每次编辑都要重输）
                         if (not p.api_key and not data.get("clear_api_key")
                                 and self._same_endpoint(p.protocol, p.base_url,
@@ -1114,15 +1126,16 @@ class State:
                           for k in ("base_url", "model", "api_key")}
                 if config.get("clear_api_key"):
                     values["api_key"] = ""
-                if tier == "openai":
-                    values["base_url"] = self._normalize_endpoint("openai", values["base_url"])
+                if tier in API_EMBED_TIERS:
+                    values["base_url"] = self._normalize_endpoint(tier, values["base_url"])
                     if not values["model"]:
                         raise InvalidRequest("请先查询并选择嵌入模型，或手动填写模型名")
                 if (not values["api_key"] and not config.get("clear_api_key")
-                        and self._same_endpoint("openai", values["base_url"], "openai",
+                        and self._same_endpoint(tier, values["base_url"], self.embed_tier,
                                                 self.embedding.get("base_url", ""))):
                     values["api_key"] = self.embedding.get("api_key", "")
-            elif tier == "openai" and not (values.get("base_url") and values.get("model")):
+            elif tier in API_EMBED_TIERS and (tier != self.embed_tier or
+                                             not (values.get("base_url") and values.get("model"))):
                 raise InvalidRequest("请填写嵌入服务地址并选择模型")
             self.embed_tier = tier
             self.embedding = values
@@ -1175,8 +1188,8 @@ class State:
         with self.lock:
             if draft.get("purpose") == "embedding":
                 old = self.embedding
-                if self._same_endpoint("openai", url,
-                                       "openai", old.get("base_url", "")):
+                if self._same_endpoint(_string_field(draft, "protocol") or "openai", url,
+                                       self.embed_tier, old.get("base_url", "")):
                     return old.get("api_key", "")
             else:
                 for p in self.profiles:
@@ -1222,24 +1235,24 @@ class State:
                                self._draft_key(draft) or None)
 
     def api_status(self) -> dict:
-        """API 可用性报告（限流/余额/密钥/网络分类 + 嵌入 + 降级链）。
-
-        端点/模型解析复用 interactive.resolve_openai_endpoint，
-        保证探测端点 == 实际调用端点（不再自造不完整副本）。
-        """
+        """使用当前连接的协议探测主模型与嵌入服务，并报告备用配置。"""
         with self.lock:
             from systems.health import health_report
             profile = self.active_profile()
             fallback = None if self._legacy_state else self._runtime_config().fallback
             extra = {} if fallback is None else {
-                "fallback": bool(fallback.enabled and fallback.base_url and fallback.model)}
+                "fallback": fallback.enabled and (fallback.protocol == "mock" or bool(fallback.base_url and fallback.model))}
+            if self.embed_tier in API_EMBED_TIERS and self.embedding.get("base_url"):
+                extra.update(embed_url=self.embedding["base_url"], embed_protocol=self.embed_tier,
+                             embed_model=self.embedding.get("model"), embed_api_key=self.embedding.get("api_key"))
             r = health_report(profile.protocol, profile.base_url,
                               profile.api_key, profile.model, **extra)
             mem = self.memory.stats() if self.memory else {}
             r["degraded_to"] = mem.get("degraded_to", "")
             r["llm_status"] = mem.get("llm_status", "")
-            r["embed_summary"] = (f"{mem.get('embed', self.embed_tier)} · "
-                                  f"{mem.get('embed_status', '启动后按实际检索报告状态')}")
+            if not r.get("embed"):
+                r["embed_summary"] = (f"{mem.get('embed', self.embed_tier)} · "
+                                      f"{mem.get('embed_status', '启动后按实际检索报告状态')}")
             if fallback is not None:
                 # Configuration availability is not a second network probe. Keep
                 # that distinction explicit while returning only JSON primitives.
@@ -1623,6 +1636,47 @@ def _serve() -> ThreadingHTTPServer:
         return srv
 
 
+def _native_window(url: str) -> bool:
+    try:
+        import webview
+        webview.create_window("LMem · 长交互式AI记忆系统", url, width=1280, height=860,
+                              min_size=(1080, 760), background_color="#F4F4F2")
+        webview.start()
+        return True
+    except Exception as exc:
+        print(f"[LMem] 无法打开原生窗口（{type(exc).__name__}）。", flush=True)
+        return False
+
+
+def _show_desktop(url: str) -> bool:
+    """Return after a native window closes, or leave the HTTP service available."""
+    display = os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    if not display and (sys.platform.startswith("linux") or
+                        (sys.platform == "darwin" and os.environ.get("SSH_CONNECTION"))):
+        print(f"[LMem] 未检测到图形会话。请在浏览器打开 {url}；按 Ctrl+C 停止服务。", flush=True)
+        return False
+    if sys.platform.startswith("linux"):
+        # GTK/Qt can terminate the process if the display or its native libraries
+        # are unavailable. Keep the loopback HTTP server in the parent process.
+        try:
+            child = subprocess.run([sys.executable, "-I", "-c",
+                                    "import sys; from lmem.desktop import _native_window; "
+                                    "sys.exit(0 if _native_window(sys.argv[1]) else 1)", url])
+            if child.returncode == 0:
+                return True
+        except OSError:
+            pass
+    elif _native_window(url):
+        return True
+    try:
+        opened = webbrowser.open(url)
+    except (OSError, webbrowser.Error):
+        opened = False
+    message = "已请求系统浏览器打开" if opened else "请手动在浏览器打开"
+    print(f"[LMem] {message} {url}；按 Ctrl+C 停止服务。", flush=True)
+    return False
+
+
 def main(argv=None) -> None:
     import argparse
     parser = argparse.ArgumentParser(description="LMem 桌面版 · CLI 共用 JSON 配置")
@@ -1643,21 +1697,8 @@ def main(argv=None) -> None:
         STATE.listener.start_background()
         print(f"[LMem] 桌面版服务已启动：{url}", flush=True)
 
-        try:  # 首选：pywebview 桌面窗口（可选 desktop 依赖）
-            import webview  # noqa: PLC0415
-            webview.create_window("LMem · 长交互式AI记忆系统", url,
-                                  width=1280, height=860, min_size=(1080, 760),
-                                  background_color="#F4F4F2")
-            webview.start()
+        if _show_desktop(url):
             return
-        except ImportError:
-            pass
-        except Exception as e:  # noqa: BLE001 - webview 初始化失败也回退浏览器
-            print(f"[LMem] 桌面窗口不可用（{e}），回退浏览器")
-
-        webbrowser.open(url)
-        print(f"[LMem] 已在浏览器打开 {url}。安装 pywebview 可获得桌面窗口："
-              'pip install "lmem[desktop]"。关闭本窗口即退出。')
         try:
             while True:
                 time.sleep(3600)

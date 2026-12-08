@@ -204,6 +204,10 @@ def main() -> None:
     ap.add_argument("--base-url")
     ap.add_argument("--model")
     args = ap.parse_args()
+    if not Path(args.hyp_file).is_file():
+        ap.error(f"找不到预测文件 {args.hyp_file}。请传入评测生成的 JSONL 文件。")
+    if not Path(args.ref).is_file():
+        ap.error(f"找不到参考数据 {args.ref}。请用 --ref 指定已有的 LongMemEval JSON 文件。")
     load_env()
     judge_file(args.hyp_file, args.ref, base_url=args.base_url, model=args.model)
 

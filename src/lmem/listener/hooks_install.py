@@ -133,9 +133,9 @@ def _ours(hook_obj) -> bool:
 
 def _hook_block(agent: str, listen_root: Path, recall: bool = False) -> dict:
     """单条 hook 定义（按 agent 结构差异生成 command / process 型）。"""
-    py = sys.executable.replace("\\", "/")
-    script = str(_hook_script()).replace("\\", "/")
-    root = str(Path(listen_root).resolve()).replace("\\", "/")
+    py = Path(sys.executable).as_posix()
+    script = _hook_script().as_posix()
+    root = Path(listen_root).resolve().as_posix()
     args = [script, "--agent", agent, "--listen-root", root, "--lmem-hook"]
     if recall:
         args.append("--recall")
@@ -145,8 +145,10 @@ def _hook_block(agent: str, listen_root: Path, recall: bool = False) -> dict:
                 "timeoutMs": 10000}
     if agent == "claude-code" and recall:
         return {"type": "command", "command": py, "args": args, "timeout": 10}
-    if agent == "codex":
-        command = _windows_codex_command([py, *args]) if os.name == "nt" else shlex.join([py, *args])
+    if os.name != "nt":
+        command = shlex.join([py, *args])
+    elif agent == "codex":
+        command = _windows_codex_command([py, *args])
     else:
         command = f'"{py}" "{script}" --agent {agent} --listen-root "{root}" --lmem-hook'
         if recall:
@@ -408,8 +410,8 @@ def status(agent: str, listen_root: Path | None = None) -> dict:
                      "actual": rt_list[0], "expected": str(root)})
             else:
                 path_status = PATH_OK
-                cur_py = sys.executable.replace("\\", "/")
-                cur_sc = str(_hook_script()).replace("\\", "/")
+                cur_py = Path(sys.executable).as_posix()
+                cur_sc = _hook_script().as_posix()
                 if any(_norm(p) != _norm(cur_py) or _norm(s) != _norm(cur_sc)
                        for p, s in zip(py_list, sc_list)):
                     base["update_available"] = True

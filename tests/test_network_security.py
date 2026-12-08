@@ -177,8 +177,9 @@ def test_local_proxy_defaults_preserve_redirect_and_explicit_proxy_routing(monke
             assert get_embedding_health(base, 3).content == b"proxied"
             with build_opener(LoopbackProxyHandler()).open(f"{base}/health", timeout=3) as response:
                 assert response.read() == b"proxied"
-            assert openai_http_client() is None
-            assert proxy_requests[-2:] == [f"{base}/health", f"{base}/health"]
+            with openai_http_client() as client:
+                assert client.get(f"{base}/health", timeout=3).content == b"proxied"
+            assert proxy_requests[-3:] == [f"{base}/health"] * 3
         finally:
             for server in (origin, proxy):
                 server.shutdown()

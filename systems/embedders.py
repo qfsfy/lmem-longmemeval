@@ -1,13 +1,7 @@
-"""可插拔语义向量后端（V6.1 修订）。
+"""Embedding protocols for explicit connections and previously saved legacy tiers.
 
-三个实现（EMBED_BACKEND 选择）：
-- fastembed（默认，= V5 精确路径）：官方 fastembed bge-small-en-v1.5，与 V2/V3/V5
-  全量结果完全同分布；其原生内存在分块 runner 下实测可完成全量（V3/V5 先例）。
-- onnx：直连 ONNX + arena 关闭（MAX_LEN 192 / BATCH 32）——内存有界但截断与
-  分词细节与 fastembed 存在分布差异，V6.0 全量 0.838 证明会损失检索质量，仅备用。
-- onnx_sub：同上但子进程隔离（彻底防碎片增长），同样仅备用。
-- zhipu：智谱 embedding-3 API（逐文本 sqlite 缓存）；当前 key 持续 RPM 过低
-  （~17 向量/分钟）不足以全量，换高配额 key 即可启用。
+The product defaults to lexical retrieval. Online embedders are selected via
+the profile's tier, endpoint, model ID and optional credential.
 """
 
 from __future__ import annotations
@@ -22,7 +16,8 @@ import time
 import threading
 from pathlib import Path
 from lmem.listener.paths import asset_root, data_root
-from lmem.network import loopback_proxy_mounts, normalize_base_url, openai_http_client
+from lmem.network import (gemini_model_path, loopback_proxy_mounts, normalize_base_url,
+                          openai_http_client, protocol_headers)
 
 _CACHE_PATH = data_root() / "emb_cache.sqlite3"
 
@@ -94,8 +89,8 @@ class _ClosableEmbedder:
         self.close()
 
 
-class OpenAIEmbedder(_ClosableEmbedder):
-    """Explicit OpenAI-compatible embedding service, without local model discovery."""
+class _HTTPEmbedder(_ClosableEmbedder):
+    """Batch requests and validate vectors before the index can consume them."""
 
     BATCH = 32
 
@@ -103,15 +98,29 @@ class OpenAIEmbedder(_ClosableEmbedder):
                  timeout_s: float = 15.0) -> None:
         super().__init__()
         import httpx
-        self.base_url = normalize_base_url("openai", base_url)
+        self.base_url = normalize_base_url(self.protocol, base_url)
         if not model or not model.strip():
             raise ValueError("请查询并选择嵌入模型")
         self.model = model.strip()
-        self.name = f"openai:{self.model}"
+        self.name = f"{self.protocol}:{self.model}"
+        self._headers = protocol_headers(self.protocol, api_key)
         self._client = httpx.Client(timeout=httpx.Timeout(timeout_s, connect=min(3.0, timeout_s)),
-                                    mounts=loopback_proxy_mounts())
-        self._headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+                                    mounts=loopback_proxy_mounts(), follow_redirects=False)
         self._dimensions = None
+        self._timeout_s = timeout_s
+
+    def _post(self, operation, body, deadline):
+        from lmem.llm.client import remaining_request_budget
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("嵌入请求超时")
+        response = self._client.post(f"{self.base_url}/{operation}", headers=self._headers,
+                                     json=body, timeout=remaining_request_budget(remaining))
+        response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, dict):
+            raise ValueError("嵌入响应必须是 JSON 对象")
+        return result
 
     def embed(self, texts: list[str]):
         import numpy as np
@@ -120,20 +129,10 @@ class OpenAIEmbedder(_ClosableEmbedder):
             out = []
             for start in range(0, len(texts), self.BATCH):
                 batch = texts[start:start + self.BATCH]
-                response = self._client.post(
-                    self.base_url + "/embeddings", headers=self._headers,
-                    json={"model": self.model, "input": batch, "encoding_format": "float"})
-                response.raise_for_status()
-                payload = response.json()
-                items = payload.get("data") if isinstance(payload, dict) else None
+                items = self._batch(batch, time.monotonic() + self._timeout_s)
                 if not isinstance(items, list) or len(items) != len(batch):
                     raise ValueError("嵌入接口返回的向量数量与输入不符")
-                if any(not isinstance(item, dict) for item in items):
-                    raise ValueError("嵌入接口返回了无效向量")
-                if sorted(item.get("index", -1) for item in items) != list(range(len(batch))):
-                    raise ValueError("嵌入接口返回的索引缺失或重复")
-                items.sort(key=lambda item: item["index"])
-                vectors = np.asarray([item.get("embedding") for item in items], dtype=np.float32)
+                vectors = np.asarray(items, dtype=np.float32)
                 if vectors.ndim != 2 or vectors.shape[1] == 0 or not np.isfinite(vectors).all():
                     raise ValueError("嵌入接口返回了无效向量")
                 if self._dimensions is not None and vectors.shape[1] != self._dimensions:
@@ -144,6 +143,61 @@ class OpenAIEmbedder(_ClosableEmbedder):
 
     def query_embed(self, questions: list[str]):
         return self.embed(questions)
+
+
+class OpenAIEmbedder(_HTTPEmbedder):
+    protocol = "openai"
+
+    def _batch(self, texts, deadline):
+        payload = self._post("embeddings", {"model": self.model, "input": texts,
+                                           "encoding_format": "float"}, deadline)
+        items = payload.get("data")
+        if not isinstance(items, list) or not all(isinstance(item, dict) and
+                                                  type(item.get("index")) is int for item in items):
+            raise ValueError("嵌入接口返回了无效向量")
+        if sorted(item["index"] for item in items) != list(range(len(texts))):
+            raise ValueError("嵌入接口返回的索引缺失或重复")
+        return [item.get("embedding") for item in sorted(items, key=lambda item: item["index"])]
+
+
+class GeminiEmbedder(_HTTPEmbedder):
+    protocol = "gemini"
+
+    def _batch(self, texts, deadline):
+        import httpx
+        path = gemini_model_path(self.model)
+        model = "models/" + self.model.removeprefix("models/")
+        requests = [{"model": model, "content": {"parts": [{"text": text}]}} for text in texts]
+        try:
+            result = self._post(path + ":batchEmbedContents", {"requests": requests}, deadline)
+            items = result.get("embeddings")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in {400, 404, 405, 422, 501}:
+                raise
+            items = [self._post(path + ":embedContent", item, deadline).get("embedding")
+                     for item in requests]
+        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+            raise ValueError("Gemini 嵌入响应缺少 embeddings 或 embedding")
+        return [item.get("values") for item in items]
+
+
+class OllamaEmbedder(_HTTPEmbedder):
+    protocol = "ollama"
+
+    def _batch(self, texts, deadline):
+        import httpx
+        try:
+            return self._post("embed", {"model": self.model, "input": texts}, deadline).get("embeddings")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in {400, 422}:
+                raise
+        vectors = []
+        for text in texts:
+            row = self._post("embed", {"model": self.model, "input": text}, deadline).get("embeddings")
+            if not isinstance(row, list) or len(row) != 1:
+                raise ValueError("Ollama 单条嵌入响应的向量数量不正确")
+            vectors.append(row[0])
+        return vectors
 
 
 class FastembedEmbedder(_ClosableEmbedder):
@@ -293,8 +347,8 @@ class ZhipuEmbedder(_ClosableEmbedder):
         self.dimensions = dimensions
         self.name = f"{model}-{dimensions}d"
         self._max_attempts = max_attempts
-        self._client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout_s, max_retries=0,
-                              http_client=openai_http_client())
+        self._client = OpenAI(base_url=normalize_base_url("openai", base_url), api_key=api_key,
+                              timeout=timeout_s, max_retries=0, http_client=openai_http_client(api_key=api_key))
         self._init_cache(cache_path)
 
     def _hash(self, text: str) -> str:
@@ -375,18 +429,17 @@ class LlamaCppEmbedder(_ClosableEmbedder):
         super().__init__()
         import os
         from openai import OpenAI
-        self.base_url = base_url or os.environ.get(
-            "LLAMACPP_EMBED_URL", "http://127.0.0.1:8322/v1")
+        self.base_url = normalize_base_url("openai", base_url or os.environ.get(
+            "LLAMACPP_EMBED_URL", "http://127.0.0.1:8322/v1"))
         if not embed_server_alive(self.base_url, timeout=min(1.5, timeout_s)):
             raise RuntimeError(
-                "GPU 嵌入服务未启动（默认档位 qwen4b）。二选一：\n"
-                "  1) 启动：scripts/start_embed_server.bat（需先 scripts/install.bat 下载模型）\n"
-                "  2) 降级：--embed small（bge-small CPU 子进程，本地零开销）")
+                "当前历史档位的 llama.cpp 嵌入服务不可用。请按 docs/安装部署.md 启动服务，"
+                "或使用 --embed none 进行离线检索。")
         self.model = model
         self.name = f"llamacpp-{model}"
         self._max_attempts = max_attempts
         self._client = OpenAI(base_url=self.base_url, api_key="EMPTY", timeout=timeout_s, max_retries=0,
-                              http_client=openai_http_client())
+                              http_client=openai_http_client(api_key=""))
         self._init_cache(cache_path)
 
     def _hash(self, side: str, text: str) -> str:
@@ -480,8 +533,9 @@ def make_embedder(backend=None, *, url=None, model=None, api_key=None, timeout_s
         print(f"[embed] auto 档位解析为 {backend}", file=sys.stderr, flush=True)
     if backend in ("none",):
         return None
-    if backend == "openai":
-        return OpenAIEmbedder(url or "", model or "", api_key or "", timeout_s=timeout_s)
+    http_embedders = {"openai": OpenAIEmbedder, "gemini": GeminiEmbedder, "ollama": OllamaEmbedder}
+    if backend in http_embedders:
+        return http_embedders[backend](url or "", model or "", api_key or "", timeout_s=timeout_s)
     if backend == "zhipu":
         key = api_key or os.environ.get("ZHIPU_EMBED_KEY")
         if not key:

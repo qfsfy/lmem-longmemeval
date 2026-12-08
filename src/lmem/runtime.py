@@ -54,7 +54,7 @@ def connection_env(config, *, snapshot: bool = False) -> dict[str, str]:
     document = loaded.document
     document["profiles"] = [{"name": "connection", "protocol": config.protocol,
                               "base_url": config.base_url or "", "model": config.model or "",
-                              "api_key": config.api_key or ""}]
+                              "api_key": config.api_key or "", "extra_body": config.extra_body}]
     document["active_profile"] = "connection"
     document["embedding"] = {"tier": config.embed_tier, "base_url": config.embed_url or "",
                              "model": config.embed_model or "", "api_key": config.embed_api_key or ""}
@@ -79,13 +79,15 @@ class FallbackConfig:
     base_url: str = ""
     model: str = ""
     api_key: str = field(default="", repr=False)
+    extra_body: dict = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_env(cls, env=None):
         values = os.environ if env is None else env
         url = values.get("LMEM_FALLBACK_URL", "")
         model = values.get("LMEM_FALLBACK_MODEL", "")
-        return cls(bool(url and model), values.get("LMEM_FALLBACK_PROTOCOL", "openai"),
+        protocol = values.get("LMEM_FALLBACK_PROTOCOL", "openai")
+        return cls(protocol == "mock" or bool(url and model), protocol,
                    url, model, values.get("LMEM_FALLBACK_API_KEY", ""))
 
 
@@ -137,6 +139,7 @@ class RuntimeConfig:
     diagnostics: tuple[str, ...] = field(default=(), compare=False)
     overrides_applied: bool = field(default=False, compare=False)
     store_overridden: bool = field(default=False, compare=False)
+    extra_body: dict = field(default_factory=dict, repr=False)
 
     def __post_init__(self):
         from lmem.spaces import validate_space
@@ -185,7 +188,7 @@ class RuntimeConfig:
         active = document.get("active_profile", "")
         profile = next((p for p in document["profiles"] if p["name"] == active), {})
         embedding = document["embedding"]
-        result = dict(protocol=profile.get("protocol", "mock"),
+        result = dict(protocol=profile.get("protocol", "mock"), extra_body=profile.get("extra_body", {}),
                       model=profile.get("model") or None, base_url=profile.get("base_url") or None,
                       api_key=profile.get("api_key") or None, embed_tier=embedding["tier"],
                       embed_url=embedding.get("base_url") or None, embed_model=embedding.get("model") or None,
@@ -205,7 +208,25 @@ class RuntimeConfig:
         stored = document["storage"]["path"]
         result["store_path"] = (":memory:" if stored == ":memory:" else
                                 str(resolve_storage_path(document, path=config_path, env=env)))
-        for name, value in (overrides or {}).items():
+        overrides = overrides or {}
+        # Credentials and provider options belong to the selected connection.
+        # A one-off CLI endpoint switch must not send a saved secret to another service.
+        for protocol_key, url_key, secret_key in (
+                ("protocol", "base_url", "api_key"), ("embed_tier", "embed_url", "embed_api_key")):
+            protocol = overrides.get(protocol_key) or result[protocol_key]
+            changed = protocol != result[protocol_key]
+            if not changed and overrides.get(url_key) is not None and overrides[url_key] != result[url_key]:
+                from lmem.network import normalize_base_url
+                try:
+                    changed = (normalize_base_url(protocol, overrides[url_key])
+                               != normalize_base_url(protocol, result[url_key]))
+                except ValueError:
+                    changed = True
+            if changed:
+                result[secret_key] = None
+                if protocol_key == "protocol":
+                    result["extra_body"] = {}
+        for name, value in overrides.items():
             if value is not None:
                 result[name] = (resolve_store_path(value, env={})
                                 if name == "store_path" else value)
@@ -226,7 +247,7 @@ class RuntimeConfig:
         from lmem.memory.strength import DecayConfig
         memory = create_memory(
             llm=LLMChoice(protocol=self.protocol, model=self.model,
-                          base_url=self.base_url, api_key=self.api_key),
+                          base_url=self.base_url, api_key=self.api_key, extra_body=self.extra_body),
             embed=EmbedChoice(tier=embed_tier or self.embed_tier, url=self.embed_url,
                               model=self.embed_model, api_key=self.embed_api_key),
             store_path=self.store_path,

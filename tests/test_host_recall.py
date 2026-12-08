@@ -54,6 +54,7 @@ def test_automatic_stdio_client_consumes_while_desktop_is_closed(tmp_path, monke
     from mcp.client.stdio import stdio_client
     from lmem.listener import alive, spool
     from lmem.listener.host_lookup import try_lookup
+    monkeypatch.setenv("HOME", str(tmp_path / "profile"))
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "profile"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "profile"))
     target = tmp_path / "lmem.json"

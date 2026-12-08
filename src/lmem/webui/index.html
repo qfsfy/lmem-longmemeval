@@ -217,8 +217,11 @@
             <label class="field"><span>名称</span><input id="pf-name" autocomplete="off" /></label>
             <label class="field"><span>协议</span>
               <select id="pf-protocol">
-                <option value="openai">OpenAI 兼容（智谱 / DeepSeek / vLLM / Ollama …）</option>
+                <option value="openai">OpenAI Chat Completions</option>
+                <option value="openai_responses">OpenAI Responses</option>
                 <option value="anthropic">Anthropic Messages</option>
+                <option value="gemini">Gemini 原生 API</option>
+                <option value="ollama">Ollama 原生 API</option>
                 <option value="mock">离线规则（无需 API）</option>
               </select>
             </label>
@@ -248,7 +251,9 @@
             <label class="field"><span>检索方式</span>
               <select id="embed-tier">
                 <option value="none">词法检索 BM25（默认，无需模型）</option>
-                <option value="openai">通用嵌入 API（OpenAI 兼容）</option>
+                <option value="openai">OpenAI 兼容嵌入 API</option>
+                <option value="gemini">Gemini 原生嵌入 API</option>
+                <option value="ollama">Ollama 原生嵌入 API</option>
               </select>
               <small>保存后点「启动系统」生效。嵌入服务不可用时自动使用 BM25；不会下载或启动本地模型。</small>
             </label>
@@ -328,8 +333,12 @@
             <div class="form-grid two-columns">
               <label class="field"><span>备用协议</span>
                 <select id="fb-protocol">
-                  <option value="openai">OpenAI 兼容</option>
+                  <option value="mock">离线规则</option>
+                  <option value="openai">OpenAI Chat Completions</option>
+                  <option value="openai_responses">OpenAI Responses</option>
                   <option value="anthropic">Anthropic Messages</option>
+                  <option value="gemini">Gemini 原生 API</option>
+                  <option value="ollama">Ollama 原生 API</option>
                 </select>
               </label>
               <label class="field"><span>备用模型名</span><input id="fb-model" placeholder="例如 backup-chat" autocomplete="off" /></label>

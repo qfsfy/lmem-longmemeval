@@ -15,6 +15,12 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         python: ['3.11', '3.12']
+        include:
+          # Match the pinned Python archive used by the Windows source bootstrap.
+          - os: windows-latest
+            python: '3.14.10'
+          - os: macos-latest
+            python: '3.12'
     runs-on: ${{ matrix.os }}
     env:
       LMEM_LLM: mock
@@ -33,6 +39,9 @@ jobs:
       - name: Build and audit distributables
         run: python scripts/build_release.py --output dist/release-build
       - name: Run regression tests
+        env:
+          # Exercise the Apple-supplied Bash 3.2 instead of Homebrew's bash.
+          LMEM_TEST_BASH: ${{ runner.os == 'macOS' && '/bin/bash' || 'bash' }}
         run: python -m pytest -q tests
       - name: Install and exercise wheel outside source checkout
         run: python scripts/check_wheel_install.py --wheel-dir dist/release-build

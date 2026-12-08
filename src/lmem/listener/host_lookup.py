@@ -27,8 +27,10 @@ _IO_TIMEOUT = 1.0
 
 def _directory(root, agent):
     # Keep credentials in the user's own profile even when the memory store is shared.
-    if os.name == "nt":
+    if sys.platform == "win32":
         cache = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    elif sys.platform == "darwin":
+        cache = Path.home() / "Library/Caches"
     else:
         cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     identity = hashlib.sha256(os.fsencode(os.path.normcase(str(Path(root).resolve())))).hexdigest()

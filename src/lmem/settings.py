@@ -16,8 +16,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Callable, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, JsonValue, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from lmem.protocols import API_EMBED_TIERS, EMBED_TIERS, LLM_PROTOCOLS, EmbeddingTier, LLMProtocol
 from lmem.verification import DEFAULT_VERIFICATION_STRATEGY, VerificationStrategy
 from lmem.listener.fileops import LockTimeout, atomic_write_json, file_lock
 from lmem.listener.paths import data_root
@@ -27,10 +28,8 @@ from lmem.resilience import ResilienceDocument, resilience_from_environment
 CONFIG_VERSION = 1
 REDACTED = "<redacted:keep-existing>"
 MAX_DOCUMENT_BYTES = 2 * 1024 * 1024
-_SOURCE_NAMES = ("zcode", "claude-code", "claude-desktop", "cursor", "codex",
-                 "opencode", "trae", "custom")
-_EMBED_TIERS = {"none", "openai", "small", "qwen4b", "qwen8b", "zhipu",
-                "onnx", "onnx_sub", "auto", "fastembed"}
+_SOURCE_NAMES = ("claude-code", "claude-desktop", "codex", "cursor", "opencode",
+                 "trae", "zcode", "custom")
 
 
 class ConfigError(ValueError):
@@ -58,6 +57,13 @@ class _Connection(_StrictModel):
     model: str = ""
     api_key: str = ""
 
+    @field_validator("base_url", mode="before")
+    @classmethod
+    def valid_url_characters(cls, value):
+        if isinstance(value, str) and any(c.isspace() for c in value):
+            raise ValueError("Base URL cannot contain whitespace")
+        return value
+
     @field_validator("api_key")
     @classmethod
     def valid_key(cls, value: str) -> str:
@@ -70,26 +76,47 @@ class _Connection(_StrictModel):
     @model_validator(mode="after")
     def valid_endpoint(self):
         if self.base_url:
-            protocol = getattr(self, "protocol", "openai")
+            tier = getattr(self, "tier", None)
+            protocol = getattr(self, "protocol", tier if tier in API_EMBED_TIERS else "openai")
             self.base_url = normalize_base_url(protocol, self.base_url)
         return self
 
 
-class ProfileDocument(_Connection):
+class _ModelConnection(_Connection):
+    extra_body: dict[str, JsonValue] = Field(default_factory=dict)
+
+    @field_validator("extra_body")
+    @classmethod
+    def no_credentials_in_request_options(cls, value):
+        # These values are visible in the settings editor and exported JSON.
+        pending = [value]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, dict):
+                if any(key.lower().replace("_", "-") in {
+                    "authorization", "api-key", "x-api-key", "x-goog-api-key", "access-token",
+                } for key in item):
+                    raise ValueError("Use the api_key connection field for credentials")
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item)
+        return value
+
+
+class ProfileDocument(_ModelConnection):
     name: Annotated[str, Field(min_length=1, max_length=128)]
-    protocol: Literal["mock", "openai", "anthropic"] = "openai"
+    protocol: LLMProtocol = "openai"
     note: str = ""
     preset: bool = False
 
 
 class EmbeddingDocument(_Connection):
-    tier: Literal["none", "openai", "small", "qwen4b", "qwen8b", "zhipu",
-                  "onnx", "onnx_sub", "auto", "fastembed"] = "none"
+    tier: EmbeddingTier = "none"
 
 
-class FallbackDocument(_Connection):
+class FallbackDocument(_ModelConnection):
     enabled: bool = False
-    protocol: Literal["openai", "anthropic"] = "openai"
+    protocol: LLMProtocol = "openai"
 
 
 class StorageDocument(_StrictModel):
@@ -149,8 +176,8 @@ class ListenerDocument(_StrictModel):
     version: Literal[2] = 2
     enabled: bool = False
     require_consumer_alive: bool = True
-    sources: dict[Literal["zcode", "claude-code", "claude-desktop", "cursor", "codex",
-                          "opencode", "trae", "custom"], bool] = Field(
+    sources: dict[Literal["claude-code", "claude-desktop", "codex", "cursor", "opencode",
+                          "trae", "zcode", "custom"], bool] = Field(
         default_factory=lambda: {name: False for name in _SOURCE_NAMES})
     rounds_per_store: Annotated[int, Field(ge=1, le=50)] = 5
     session_idle_minutes: Annotated[int, Field(ge=10, le=1440)] = 120
@@ -342,7 +369,7 @@ def _legacy_profiles(raw: dict) -> dict:
             continue
         protocol = row.get("protocol", "openai")
         protocol = protocol.strip().lower() if isinstance(protocol, str) else "mock"
-        if protocol not in {"mock", "openai", "anthropic"}:
+        if protocol not in LLM_PROTOCOLS:
             protocol = "mock"
         profile = {key: value.strip() if isinstance(value, str) else ""
                    for key, value in ((key, row.get(key)) for key in
@@ -356,7 +383,7 @@ def _legacy_profiles(raw: dict) -> dict:
         active = active.strip() if isinstance(active, str) else None
         document["active_profile"] = active if active in names else profiles[0]["name"]
     tier = raw.get("embed")
-    document["embedding"]["tier"] = tier if isinstance(tier, str) and tier in _EMBED_TIERS else "none"
+    document["embedding"]["tier"] = tier if isinstance(tier, str) and tier in EMBED_TIERS else "none"
     embedding = raw.get("embedding", {})
     if isinstance(embedding, dict):
         document["embedding"].update({key: value.strip() for key, value in embedding.items()
@@ -399,7 +426,7 @@ def _migrate_environment(document: dict, values: dict, *, profiles_from_legacy: 
             elif section == "embedding":
                 document[section] = EmbeddingDocument.model_validate(updates).model_dump(mode="json")
             elif section == "fallback":
-                updates["enabled"] = bool(updates.get("base_url") and updates.get("model"))
+                updates["enabled"] = updates.get("protocol") == "mock" or bool(updates.get("base_url") and updates.get("model"))
                 document[section] = FallbackDocument.model_validate(updates).model_dump(mode="json")
             elif section == "resilience":
                 document[section] = resilience_from_environment(selected).model_dump(mode="json")

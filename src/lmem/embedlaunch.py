@@ -127,20 +127,25 @@ def ensure(tier: str, log=print, wait_s: int = 180) -> tuple[bool, str]:
     exe, model = Path(command[0]), Path(command[2])
     missing = [str(p) for p in (exe, model) if not p.exists()]
     if missing:
-        return False, ("未找到 GPU 嵌入栈：" + "、".join(missing) +
-                       "。请运行 scripts\\install.bat --with-gpu-embed（Linux/macOS 需另备 llama.cpp），"
-                       "或设置 LMEM_ASSET_ROOT，或改用 small / none 档位")
+        if os.name == "nt":
+            hint = r"可用 scripts\install.bat --with-gpu-embed 安装 4B 模型和 Windows 服务程序"
+        else:
+            hint = "可用 bash scripts/install.sh --with-gpu-embed 下载 4B 模型；请另备本平台的 llama-server"
+        return False, f"缺少嵌入服务文件：{'、'.join(missing)}。{hint}。8B 模型需自行准备，详见 docs/安装部署.md。"
     log_path = data_root() / "embed_server.log"
     proc, ready, cleanup_error = None, False, ""
     failure = f"嵌入服务 {wait_s} 秒内未就绪，详见 {log_path}"
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            detached = {"creationflags": (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+                                          | subprocess.CREATE_NO_WINDOW)}
+        else:
+            detached = {"start_new_session": True}
         with log_path.open("ab") as lf:
             proc = subprocess.Popen(          # 成功就绪后继续独立常驻
-                command, cwd=str(root), stdout=lf, stderr=subprocess.STDOUT,
-                creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
-                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                | getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                command, cwd=str(root), stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT,
+                **detached)
         log(f"[embed] 嵌入服务启动中（pid={proc.pid}，GPU 装载约 30-90 秒，"
             f"日志 {log_path}）", flush=True)
         deadline = time.monotonic() + max(0, wait_s)

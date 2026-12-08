@@ -51,8 +51,8 @@ for _p in (str(_ROOT / "src"), str(_ROOT)):
 
 def _load_repo_env() -> None:
     """agent 拉起的子进程没有 .env 里的密钥——启动时补读（不覆盖已有变量）。"""
-    from systems.config import load_env
-    load_env(_ROOT / ".env")
+    from systems.config import load_checkout_env
+    load_checkout_env(_ROOT)
 
 
 class SearchWhitelist:

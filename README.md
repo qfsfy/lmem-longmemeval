@@ -20,13 +20,19 @@
 
 **[下载源码 ZIP](https://github.com/qfsfy/lmem-longmemeval/archive/refs/heads/main.zip)** · [各平台安装](#源码与-wheel) · [构建 Windows 安装包](#构建和验证)
 
-1. **启动 LMem。** Windows 从源码双击 `start_desktop.bat`，或从已解压的便携目录打开 `LMem.exe`。安装版可从开始菜单打开。macOS / Linux 安装后运行 `lmem-desktop`。
+1. **启动 LMem。** 下载并解压源码 ZIP。Windows 双击 `start_desktop.bat`，macOS / Linux 在源码目录运行 `bash run.sh desktop`。首次启动请联网，脚本会检测 Python 并安装所选入口需要的依赖。Windows 便携版可直接打开 `LMem.exe`，安装版从开始菜单打开。
 2. **离线试用。** 在 **总览** 点击 **离线试用**，用临时内存体验保存和搜索。
 3. **保存笔记。** 点击 **记录一条记忆 → 保存笔记**，再到 **记忆库** 搜索关键词。保存时会自动启动当前空间。
 
 <p align="center">
   <img src="docs/assets/lmem-first-note.png" width="680" alt="在 LMem 记忆库用关键词查找刚保存的笔记">
 </p>
+
+## 连接模型
+
+首次启动使用离线规则 `mock` 和 BM25 检索 `none`。需要模型时，在桌面「连接」选择协议、填写自己的服务地址和模型 ID。可引用 `ENV:MY_LLM_KEY` 使用环境变量中的密钥。主连接与备用连接可独立选择 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages、Gemini 或 Ollama。嵌入可选 OpenAI 兼容、Gemini 或 Ollama，也可以继续使用 BM25。[协议与配置示例](docs/安装部署.md#设置远程模型)
+
+Windows 用 `run.bat desktop` 或 `run.bat web`，macOS 与 Linux 用 `bash run.sh desktop` 或 `bash run.sh web`。已有 Python 时也可用 `python run.py desktop` 或 `python run.py web`。在无桌面的 Linux 或 WSL 中，打开终端打印的本地 URL。
 
 ## 能力
 
@@ -101,38 +107,40 @@ curl -X POST http://127.0.0.1:8000/memory/search \
 
 ## 源码与 wheel
 
-源码与 wheel 安装依赖 **Python 3.11+**。本次发布审查提高了最低版本，以使用已修复的图片处理和文件锁依赖；旧 Python 3.10 环境需要先升级。首次安装需获取 pip 依赖，已有本地依赖包时可完全离线安装。[各平台安装与离线安装](docs/安装部署.md)
+### GitHub 用户
+
+源码 ZIP 和 `git clone` 都默认使用用户模式。下载 ZIP 后先选择**全部解压**，进入可写目录中含 `pyproject.toml` 和 `scripts` 的那一层，再运行入口。启动器优先复用可用的 **Python 3.11+**，缺少时下载并校验项目专用 Python。运行依赖安装在 `.lmem-runtime`。已就绪的入口可以离线重启，首次切换到网页等功能时会补齐依赖。
 
 ~~~sh
 git clone https://github.com/qfsfy/lmem-longmemeval.git
 cd lmem-longmemeval
 ~~~
 
-| 系统 | 源码安装 | 打开桌面 |
-| --- | --- | --- |
-| Windows | `scripts\install.bat --with-agent --with-desktop --with-web` | 双击 `start_desktop.bat` |
-| macOS / Linux | `bash scripts/install.sh --with-agent --with-web` | `.venv/bin/lmem-desktop --config ./state/lmem.json` |
+| 系统 | 桌面 | 网页 | CLI |
+| --- | --- | --- | --- |
+| Windows | `run.bat desktop` 或双击 `start_desktop.bat` | `run.bat web` 或双击 `start_web.bat` | `run.bat --version` |
+| macOS / Linux | `bash run.sh desktop` | `bash run.sh web` | `bash run.sh --version` |
+| 已有 Python 3.11+ | `python run.py desktop` | `python run.py web` | `python run.py --version` |
+
+网页沿用当前配置。在 Windows 中可运行 `.\start_web.bat --config ".\state\lmem.json" --port 7861`；同一组参数也可跟在任一平台的 `web` 后面。
 
 也可在虚拟环境用 `python -m pip install` 安装已有的 wheel，按需选择 `mcp,api,desktop,ui` 依赖组。安装 `ui` 后可用 `lmem serve --no-api` 打开 Gradio。要同时开启 REST，可安装 `ui,api` 后运行 `lmem serve`。桌面无法打开原生窗口时会回退到系统浏览器。
 
-从终端试用时，先激活安装所在的虚拟环境。下例把示例记忆写入独立的演示配置目录。
+例如，在 Windows PowerShell 中运行下面的命令，把示例记忆写入独立的演示配置目录。macOS / Linux 将 `.\run.bat` 换为 `bash run.sh`。
 
-~~~sh
-lmem --config ./demo-state/lmem.json --llm mock --embed none demo
+~~~powershell
+.\run.bat --config ./demo-state/lmem.json --llm mock --embed none demo
 ~~~
 
-### 英文运行入口
+### 开发环境
 
-| 用途 | 源码运行入口 |
-| --- | --- |
-| Windows 桌面 | `start_desktop.bat` |
-| Windows 网页界面 | `start_web.bat` |
-| CLI | Windows：`run.bat`；macOS / Linux：`bash run.sh`；通用：`python run.py` |
-| 安装依赖 | `scripts/install.bat` / `bash scripts/install.sh` |
-| 构建发布包 | `python scripts/build_release.py` |
-| 独立安装验收 | `python scripts/check_wheel_install.py` |
+准备 Python 3.11+ 后，在项目根目录执行一次 `scripts\install.bat --dev`（Windows）或 `bash scripts/install.sh --dev`（macOS / Linux）。脚本在 `.venv` 以可编辑方式安装当前源码和测试工具，并写入本地标记。之后同一目录的桌面、网页和 CLI 入口都会使用开发环境，改动源码后可直接重新启动。
 
-原中文启动脚本已更名，已有快捷方式请更新目标。网页界面需要 `ui` 依赖组，CLI 和桌面命令详见 [安装部署](docs/安装部署.md)。
+开发者可用 `python run.py test` 跑测试，或用 `python run.py eval`、`python run.py judge` 运行评测。在同一份源码中验证用户首次启动时，可在当前终端设置 `LMEM_LAUNCH_MODE=user`，再运行表中的入口。也可以用 `LMEM_LAUNCH_MODE=dev` 临时选择开发模式。
+
+用 `scripts\install.bat --status` 查看当前模式、Python、数据目录、依赖组和助手 MCP 配置。用 `scripts\install.bat --user` 将目录的默认模式切回用户模式，并保留开发环境。macOS / Linux 将命令开头换为 `bash scripts/install.sh`。`--doctor` 与 `--status` 等效。国内网络可分别为 Python、uv 安装器和 pip 包设置镜像。[镜像变量与下载排错](docs/安装部署.md#镜像与下载排错)
+
+开发模式默认读取仓库的 `runs/`，新用户默认读取系统用户数据目录。旧源码用户在原目录升级时，首次用户安装会识别并沿用 `runs/` 中已有的配置或默认记忆库。也可用 `LMEM_DATA_DIR` 或 `--config` 指向原来使用的位置。[数据位置与离线安装](docs/安装部署.md)
 
 ## 项目结构
 

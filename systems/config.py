@@ -6,35 +6,25 @@
 from __future__ import annotations
 
 import os
-import logging
-import re
+import sys
 from pathlib import Path
 
 from lmem.config import ModelConfig
+from lmem.envfile import read_env_file
 
 
 def load_env(env_path: str | Path = ".env") -> None:
     """把 .env 的键值写入环境变量（已存在的环境变量优先，不覆盖）。"""
-    p = Path(env_path)
-    try:
-        contents = p.read_text(encoding="utf-8-sig")
-    except FileNotFoundError:
-        return
-    except (OSError, UnicodeError) as exc:
-        logging.getLogger(__name__).warning(
-            "忽略不可读取的环境配置 %s（%s）；继续使用现有配置或离线默认值",
-            p, type(exc).__name__)
-        return
-    for number, line in enumerate(contents.splitlines(), 1):
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            k, v = line.split("=", 1)
-            k, v = k.strip(), v.strip()
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) or "\0" in v:
-                logging.getLogger(__name__).warning(
-                    "忽略环境配置 %s 第 %s 行：格式无效", p, number)
-                continue
-            os.environ.setdefault(k, v)
+    for key, value in read_env_file(Path(env_path)).items():
+        os.environ.setdefault(key, value)
+
+
+def load_checkout_env(source_root: Path) -> None:
+    """Locate the launcher's .env even when its installed package is in a venv."""
+    prefix = Path(sys.prefix)
+    if prefix.name == ".lmem-runtime" and (prefix / ".lmem-install.json").is_file():
+        source_root = prefix.parent
+    load_env(source_root / ".env")
 
 
 def deepseek_config() -> ModelConfig:
@@ -55,7 +45,7 @@ def local_config() -> ModelConfig:
     return ModelConfig(
         name=os.environ.get("LOCAL_MODEL", "qwen3-4b-instruct-2507"),
         base_url=os.environ.get("LOCAL_BASE_URL", "http://127.0.0.1:8321/v1"),
-        api_key_env="LOCAL_API_KEY",  # 未设置时客户端回退 "EMPTY"
+        api_key_env="LOCAL_API_KEY",  # 本地无鉴权服务可留空
         temperature=0.0,
         max_tokens=200,
     )

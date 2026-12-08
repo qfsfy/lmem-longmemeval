@@ -28,8 +28,8 @@ MIN_ROUNDS, MAX_ROUNDS = 1, 50
 
 # 8 个来源归组标签（7 个内建 Agent + custom）。来源 id 只是记录偏好与归组
 # 标签，不是认证结果。
-BUILTIN_SOURCES = ("zcode", "claude-code", "claude-desktop", "cursor",
-                   "codex", "opencode", "trae", "custom")
+BUILTIN_SOURCES = ("claude-code", "claude-desktop", "codex", "cursor", "opencode",
+                   "trae", "zcode", "custom")
 
 CONFIG_VERSION = 2
 CONFIG_SOURCE_NAME = "config-source.json"

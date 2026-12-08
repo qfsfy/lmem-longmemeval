@@ -5,6 +5,7 @@
       "base_url": "",
       "model": "",
       "api_key": "",
+      "extra_body": {},
       "name": "离线规则",
       "protocol": "mock",
       "note": "",
@@ -22,6 +23,7 @@
     "base_url": "",
     "model": "",
     "api_key": "",
+    "extra_body": {},
     "enabled": false,
     "protocol": "openai"
   },
@@ -63,13 +65,13 @@
     "enabled": false,
     "require_consumer_alive": true,
     "sources": {
-      "zcode": false,
       "claude-code": false,
       "claude-desktop": false,
-      "cursor": false,
       "codex": false,
+      "cursor": false,
       "opencode": false,
       "trae": false,
+      "zcode": false,
       "custom": false
     },
     "rounds_per_store": 5,

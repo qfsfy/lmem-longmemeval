@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
 from contextlib import contextmanager
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 from urllib.request import ProxyHandler
 
 _OPERATIONS = ("/chat/completions", "/embeddings", "/messages", "/responses", "/models")
@@ -18,8 +19,8 @@ def normalize_base_url(protocol: str, base_url: str) -> str:
     fragments and embedded credentials are rejected rather than copied into a
     different request or exposed in diagnostics.
     """
-    value = (base_url or "").strip()
-    if any(ord(char) < 33 or char == "\\" for char in value):
+    value = base_url or ""
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 or char == "\\" for char in value):
         raise ValueError("Base URL 不能包含空格、控制字符或反斜杠")
     try:
         parsed = urlsplit(value)
@@ -27,14 +28,17 @@ def normalize_base_url(protocol: str, base_url: str) -> str:
         raise ValueError("Base URL 地址格式无效") from exc
     if (parsed.scheme not in {"http", "https"} or not parsed.hostname
             or parsed.username is not None or parsed.password is not None
-            or parsed.query or parsed.fragment):
+            or "?" in value or "#" in value):
         raise ValueError("Base URL 必须是 http(s) 地址，且不含用户名、密码、查询参数或片段")
     try:
         parsed.port
     except ValueError as exc:
         raise ValueError("Base URL 的端口无效") from exc
     path = parsed.path.rstrip("/")
-    for suffix in _OPERATIONS:
+    if protocol == "gemini":
+        path = re.sub(r"/models/[^/]+:(?:generateContent|embedContent|batchEmbedContents)$", "", path)
+    operations = ("/api/chat", "/api/tags", "/api/embed") if protocol == "ollama" else _OPERATIONS
+    for suffix in operations:
         if path.endswith(suffix):
             path = path[:-len(suffix)]
             break
@@ -42,14 +46,48 @@ def normalize_base_url(protocol: str, base_url: str) -> str:
         # AnthropicMessagesBackend appends /v1/messages itself.
         path = path.removesuffix("/v1")
     elif protocol == "ollama":
-        path = "/api"
+        path = path.removesuffix("/api") + "/api"
     elif protocol == "openai" and path in {"/api", "/api/tags"}:
         # An Ollama catalog URL is often pasted from its native API docs.
         # OpenAI clients must use its compatible /v1 root for inference too.
         path = "/v1"
     elif not path:
-        path = "/v1"
+        path = "/v1beta" if protocol == "gemini" else "/v1"
     return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+
+
+def gemini_model_path(model: str) -> str:
+    name = model.removeprefix("models/")
+    if not name or name in {".", ".."} or any(c in name for c in "/\\?#%") or any(
+        c.isspace() or ord(c) < 32 or ord(c) == 127 for c in name
+    ):
+        raise ValueError("Gemini 模型名称无效")
+    return "models/" + quote(name, safe="")
+
+
+def protocol_headers(protocol: str, api_key: str = "") -> dict[str, str]:
+    if api_key and any(ord(c) < 32 or ord(c) > 126 for c in api_key):
+        raise ValueError("API Key 含无效字符")
+    if protocol == "anthropic":
+        return {"anthropic-version": "2023-06-01", **({"x-api-key": api_key} if api_key else {})}
+    if not api_key:
+        return {}
+    if protocol == "gemini":
+        return {"x-goog-api-key": api_key}
+    return {"Authorization": f"Bearer {api_key}"}
+
+
+def redact_detail(detail: str, key: str = "") -> str:
+    """Sanitize upstream error text before returning it to clients or logs."""
+    text = str(detail)
+    if key:
+        text = text.replace(key, "[已隐藏密钥]")
+    text = re.sub(r'''(?i)(["']?(?:authorization|x-goog-api-key|x-api-key|api[_-]key)["']?\s*[:=]\s*)'''
+                  r'''(?:\[[^\]\r\n]*\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\r\n,;}\]]+)''',
+                  r"\1[已隐藏密钥]", text)
+    text = re.sub(r'''(?i)(bearer\s+)[^\s"',;]+''', r"\1[已隐藏密钥]", text)
+    text = re.sub(r"(?:sk-|AIza)[A-Za-z0-9_-]+", "[已隐藏密钥]", text)
+    return " ".join(text.split())[:300]
 
 
 def _default_loopback_bypass() -> bool:
@@ -83,13 +121,22 @@ def default_loopback_proxy_environment():
                 os.environ.pop(key, None)
 
 
-def openai_http_client():
-    mounts = loopback_proxy_mounts()
-    if mounts is None:
-        return None
+def openai_http_client(*, api_key: str | None = None):
     from openai import DefaultHttpxClient
 
-    return DefaultHttpxClient(mounts=mounts)
+    hooks = {}
+    if api_key is not None:
+        auth = protocol_headers("openai", api_key)
+        # Some SDK versions inherit arbitrary OPENAI_CUSTOM_HEADERS and account
+        # identifiers. Product connections carry only explicitly configured auth.
+        ambient = {line.partition(":")[0].strip().lower() for line in
+                   os.environ.get("OPENAI_CUSTOM_HEADERS", "").splitlines() if ":" in line}
+        def explicit_auth(request):
+            for name in ambient | {"authorization", "openai-organization", "openai-project"}:
+                request.headers.pop(name, None)
+            request.headers.update(auth)
+        hooks["request"] = [explicit_auth]
+    return DefaultHttpxClient(mounts=loopback_proxy_mounts(), follow_redirects=False, event_hooks=hooks)
 
 
 class LoopbackProxyHandler(ProxyHandler):

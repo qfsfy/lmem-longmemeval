@@ -1,6 +1,6 @@
 """LLM 后端抽象。
 
-- OpenAICompatBackend：任何 OpenAI 兼容端点（智谱/Z.ai/OpenAI/本地 vLLM）；
+- 在线协议：OpenAI Chat Completions、Responses、Anthropic Messages、Gemini 与 Ollama。
 - MockBackend：零依赖离线演示——规则化抽取 + 启发式查询分析 + 模板生成，
   让未配 Key 的用户也能完整体验 harness 全流程（含 UI）。
 
@@ -22,7 +22,8 @@ from typing import Any, Optional, Type
 from pydantic import BaseModel, ValidationError
 
 from ..config import ModelConfig
-from ..network import loopback_proxy_mounts, openai_http_client
+from ..network import (gemini_model_path, loopback_proxy_mounts, normalize_base_url,
+                       openai_http_client, protocol_headers, redact_detail)
 from ..textutils import tokenize
 
 
@@ -31,6 +32,22 @@ operation_deadline: ContextVar[float | None] = ContextVar("llm_operation_deadlin
 
 class OperationBudgetExceeded(TimeoutError):
     """The caller's shared model budget expired before another request."""
+
+
+class ProtocolStatusError(RuntimeError):
+    """Provider status and sanitized diagnostics safe for the product's fallback trace."""
+
+    def __init__(self, status_code: int, detail: str, api_key: str = ""):
+        self.status_code = status_code
+        super().__init__(f"HTTP {status_code}: {redact_detail(detail, api_key)}")
+
+
+def _deadline(total_budget_s: float) -> float | None:
+    local = time.monotonic() + total_budget_s if total_budget_s > 0 else None
+    shared = operation_deadline.get()
+    if shared is None:
+        return local
+    return min(local, shared) if local is not None else shared
 
 
 def remaining_request_budget(timeout_s: float) -> float:
@@ -137,15 +154,17 @@ class OpenAICompatBackend(BaseBackend):
         self._closed = False
 
     def _client(self, model_cfg: ModelConfig):
-        key = (model_cfg.base_url, model_cfg.api_key() or "")
         with self._client_lock:
             if self._closed:
                 raise RuntimeError("LLM backend is closed")
+            if not model_cfg.name or not model_cfg.base_url:
+                raise ValueError("请配置服务地址并查询选择模型")
+            key = (normalize_base_url("openai", model_cfg.base_url), model_cfg.api_key() or "")
             if key not in self._clients:
                 from openai import OpenAI
                 self._clients[key] = OpenAI(
-                    base_url=model_cfg.base_url, api_key=model_cfg.api_key() or "EMPTY",
-                    max_retries=0, http_client=openai_http_client(),
+                    base_url=key[0], api_key=key[1] or "EMPTY",
+                    max_retries=0, http_client=openai_http_client(api_key=key[1]),
                 )
             return self._clients[key]
 
@@ -179,7 +198,7 @@ class OpenAICompatBackend(BaseBackend):
         """
         last_exc: Optional[Exception] = None
         conn_fails = 0
-        deadline = (time.monotonic() + total_budget_s) if total_budget_s > 0 else None
+        deadline = _deadline(total_budget_s)
         for attempt in range(max_attempts):
             _rate_limiter.wait_turn(deadline=deadline)
             if deadline is not None:
@@ -191,6 +210,9 @@ class OpenAICompatBackend(BaseBackend):
                 return client.chat.completions.create(**kwargs)
             except Exception as e:  # noqa: BLE001 - 按异常类名分流
                 name = type(e).__name__
+                code = getattr(e, "status_code", None)
+                if code is not None and code not in {408, 429} and code < 500:
+                    raise
                 if not any(s in name for s in RETRYABLE_EXC_FRAGMENTS):
                     raise
                 last_exc = e
@@ -222,11 +244,7 @@ class OpenAICompatBackend(BaseBackend):
     def complete(self, *, task, model_cfg, system="", user="", schema=None,
                  extra=None, temperature=None, max_tokens=None,
                  fast_fail: bool = False) -> Completion:
-        if not model_cfg.base_url or not model_cfg.name:
-            raise ValueError("请配置服务地址并查询选择模型")
         client = self._client(model_cfg)
-        retry_kw = dict(max_attempts=1, total_budget_s=remaining_request_budget(
-            self.fast_fail_timeout_s)) if fast_fail else {}
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         if schema is not None:
             messages[0]["content"] += _schema_instructions(schema)
@@ -237,18 +255,34 @@ class OpenAICompatBackend(BaseBackend):
             max_tokens=model_cfg.max_tokens if max_tokens is None else max_tokens,
         )
         eb = self._extra_body(model_cfg)
-        if (fast_fail and schema is not None and task in ("extract", "adjudicate_update", "read_update_timeline")
-                and model_cfg.name == "glm-5.3-flash"
-                and model_cfg.base_url.rstrip("/") == "https://open.bigmodel.cn/api/coding/paas/v4"):
-            # Reasoning and JSON share the output budget on this endpoint.
-            eb.setdefault("reasoning_effort", "low")
         if eb:
             kwargs["extra_body"] = eb
         if schema is not None:
             kwargs["response_format"] = {"type": "json_object"}
 
         t0 = time.time()
-        resp = self._create_with_retry(client, kwargs, **retry_kw)
+        budget = remaining_request_budget(self.fast_fail_timeout_s) if fast_fail else 0.0
+        deadline = _deadline(budget)
+
+        def request():
+            remaining = budget
+            while True:
+                retry = dict(max_attempts=1, total_budget_s=remaining) if fast_fail else {}
+                try:
+                    return self._create_with_retry(client, kwargs, **retry)
+                except Exception as exc:
+                    code = getattr(exc, "status_code", None)
+                    if code is None:
+                        raise
+                    detail = redact_detail(str(exc), model_cfg.api_key() or "")
+                    if code not in (400, 422) or not _adapt_chat_request(kwargs, detail):
+                        raise ProtocolStatusError(code, detail) from None
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise OperationBudgetExceeded("LLM operation budget exhausted")
+
+        resp = request()
         text = resp.choices[0].message.content or ""
         usage = {}
         if getattr(resp, "usage", None):
@@ -265,7 +299,7 @@ class OpenAICompatBackend(BaseBackend):
                     f"{user}\n\n你上一次的输出无法按 Schema 解析，请严格重新输出 JSON：\n{text[:2000]}"
                 )
                 kwargs["messages"] = messages + [{"role": "user", "content": retry_user}]
-                resp = self._create_with_retry(client, kwargs, **retry_kw)
+                resp = request()
                 text = resp.choices[0].message.content or ""
                 data = _try_parse(schema, text)
         return Completion(
@@ -279,85 +313,113 @@ class OpenAICompatBackend(BaseBackend):
         )
 
 
+def _may_reject_json_mode(detail: str) -> bool:
+    # Older gateways sometimes return only "invalid argument" or an empty 422.
+    # Do not spend another request on a recognizable credential or model error.
+    return not re.search(
+        r"api[ _-]?key|unauthori[sz]ed|authentication|permission|credential|access denied|quota|billing|"
+        r"(?:invalid|unknown|unsupported|missing|unavailable)\s+model\b|"
+        r"\bmodel\b.{0,100}?(?:not found|does not exist|not available)|model[_-]not[_-]found|"
+        r"密钥|鉴权|模型不存在|无效模型", detail, flags=re.I)
+
+
+def _adapt_chat_request(kwargs: dict, detail: str) -> bool:
+    """Negotiation only removes each compatibility option once."""
+    detail = detail.lower()
+    if not _may_reject_json_mode(detail):
+        return False
+    changed = False
+    if "max_tokens" in kwargs and ("max_tokens" in detail or "max_completion_tokens" in detail):
+        # extra_body also works with older supported SDKs whose method signature
+        # predates max_completion_tokens.
+        kwargs.setdefault("extra_body", {}).setdefault("max_completion_tokens", kwargs.pop("max_tokens"))
+        changed = True
+    if "temperature" in kwargs and "temperature" in detail:
+        del kwargs["temperature"]
+        changed = True
+    rejects_format = any(name in detail for name in ("response_format", "json_object", "json mode"))
+    if "response_format" in kwargs and (rejects_format or not changed):
+        del kwargs["response_format"]
+        changed = True
+    return changed
+
+
+def _post_json(url, payload, headers, api_key, max_attempts, total_budget_s):
+    import httpx
+
+    deadline = _deadline(total_budget_s)
+    with httpx.Client(follow_redirects=False, mounts=loopback_proxy_mounts()) as client:
+        for attempt in range(max_attempts):
+            _rate_limiter.wait_turn(deadline=deadline)
+            timeout = deadline - time.monotonic() if deadline is not None else 300.0
+            if timeout <= 0:
+                raise OperationBudgetExceeded("LLM operation budget exhausted")
+            try:
+                resp = client.post(url, json=payload, headers=headers, timeout=timeout)
+            except httpx.TransportError as exc:
+                # Connection details may contain proxy credentials. Report only the category.
+                err = ConnectionError(f"Connection error ({type(exc).__name__})")
+                if attempt >= 1:
+                    raise err from None
+            else:
+                if resp.is_success:
+                    data = resp.json()
+                    if not isinstance(data, dict):
+                        raise ValueError("模型接口返回的 JSON 格式无效")
+                    return data
+                err = ProtocolStatusError(resp.status_code, resp.text, api_key)
+                if resp.status_code not in (408, 429) and resp.status_code < 500:
+                    raise err
+            wait = min(60.0, (2 ** attempt) * 2.5)
+            if attempt + 1 == max_attempts or (deadline is not None and time.monotonic() + wait >= deadline):
+                raise err from None
+            time.sleep(wait)
+
+
 class AnthropicMessagesBackend(BaseBackend):
     """Anthropic Messages 协议客户端（httpx 直连，兼容任何 anthropic-messages 端点）。
 
-    环境变量/参数：ANTHROPIC_BASE_URL（默认 https://api.anthropic.com）、
-    ANTHROPIC_API_KEY、ANTHROPIC_MODEL（默认 claude-sonnet-4-20250514）。
-    JSON Schema 约束以提示词后缀方式下发（该协议无 response_format）。
+    连接来自显式构造参数或当前 ModelConfig，JSON Schema 附在系统提示词中。
     """
 
     def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None,
                  model: Optional[str] = None) -> None:
-        import os
-        self.base_url = (base_url if base_url is not None else os.environ.get(
-            "ANTHROPIC_BASE_URL", "https://api.anthropic.com")).rstrip("/")
-        self.api_key = api_key if api_key is not None else os.environ.get("ANTHROPIC_API_KEY", "")
-        self.model = model if model is not None else os.environ.get("ANTHROPIC_MODEL", "")
+        self.base_url = base_url
+        self.api_key = (ModelConfig(api_key_value=api_key).api_key() or "") if api_key is not None else None
+        self.model = model
 
-    def _post(self, payload: dict, max_attempts: int = 8,
-              total_budget_s: float = 0.0) -> dict:
-        """POST /v1/messages：HTTP 状态类长退避；fast_fail 时 1 次 + 15s 预算
-        （design §3.2，与 OpenAICompatBackend 的 fast_fail 语义对齐——交互
-        路径总是传 fast_fail=True，不支持该形参会直接 TypeError）。"""
-        import httpx
-        base = self.base_url.removesuffix("/messages").removesuffix("/v1")
-        url = f"{base}/v1/messages"
-        headers = {"x-api-key": self.api_key, "anthropic-version": "2023-06-01",
-                   "content-type": "application/json"}
-        last = None
-        deadline = (time.monotonic() + total_budget_s) if total_budget_s > 0 else None
-        for attempt in range(max_attempts):
-            _rate_limiter.wait_turn(deadline=deadline)
-            remaining = deadline - time.monotonic() if deadline is not None else 300.0
-            if remaining <= 0:
-                raise last or TimeoutError("LLM request budget exhausted")
-            try:
-                with httpx.Client(timeout=remaining if deadline else 300.0,
-                                  mounts=loopback_proxy_mounts()) as cli:
-                    r = cli.post(url, json=payload, headers=headers)
-                if r.status_code in (429, 500, 502, 503, 529):
-                    last = RuntimeError(f"{r.status_code}: {r.text[:200]}")
-                else:
-                    r.raise_for_status()
-                    return r.json()
-            except Exception as e:  # noqa: BLE001
-                resp = getattr(e, "response", None)
-                if resp is not None and getattr(resp, "status_code", 0) \
-                        not in (408, 429, 500, 502, 503, 529):
-                    raise  # 永久性 4xx（密钥/参数错误）不重试，快速暴露
-                name = type(e).__name__
-                if not any(x in name for x in RETRYABLE_EXC_FRAGMENTS + ("Status", "HTTP")):
-                    raise
-                last = e
-            if attempt + 1 >= max_attempts:
-                raise last
-            wait = min(60.0, (2 ** attempt) * 2.5)
-            if deadline is not None and time.monotonic() + wait > deadline:
-                raise last  # type: ignore[misc]
-            print(f"[anthropic] backoff {wait:.0f}s (attempt {attempt + 1})",
-                  file=sys.stderr, flush=True)
-            time.sleep(wait)
-        raise last  # type: ignore[misc]
+    def _post(self, payload: dict, max_attempts: int = 8, total_budget_s: float = 0.0,
+              *, base_url: str | None = None, api_key: str | None = None) -> dict:
+        base = normalize_base_url("anthropic", self.base_url if base_url is None else base_url)
+        key = (self.api_key if api_key is None else api_key) or ""
+        return _post_json(base + "/v1/messages", payload, protocol_headers("anthropic", key),
+                          key, max_attempts, total_budget_s)
 
     def complete(self, *, task, model_cfg, system="", user="", schema=None,
                  extra=None, temperature=None, max_tokens=None,
                  fast_fail: bool = False) -> Completion:
-        if not self.base_url or not model_cfg.name:
+        model = model_cfg.name or self.model
+        base = self.base_url if self.base_url is not None else model_cfg.base_url
+        if not base or not model:
             raise ValueError("请配置服务地址并查询选择模型")
         t0 = time.time()
         sys_text = system
         if schema is not None:
             sys_text += _schema_instructions(schema)
         payload = {
-            "model": model_cfg.name,
+            "model": model,
             "max_tokens": model_cfg.max_tokens if max_tokens is None else max_tokens,
             "temperature": model_cfg.temperature if temperature is None else temperature,
             "system": sys_text,
             "messages": [{"role": "user", "content": user}],
         }
+        payload.update(model_cfg.extra_body)
         retry_kw = dict(max_attempts=1, total_budget_s=remaining_request_budget(
             self.fast_fail_timeout_s)) if fast_fail else {}
+        if self.base_url is None:
+            retry_kw["base_url"] = base
+        if self.api_key is None:
+            retry_kw["api_key"] = model_cfg.api_key() or ""
         data = self._post(payload, **retry_kw)
         blocks = data.get("content", [])
         text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
@@ -379,15 +441,134 @@ class AnthropicMessagesBackend(BaseBackend):
                                if b.get("type") == "text")
                 parsed = _try_parse(schema, text)
         return Completion(text=text, data=parsed, usage=usage,
-                          model=data.get("model", model_cfg.name),
+                          model=data.get("model", model),
                           latency_ms=int((time.time() - t0) * 1000),
                           finish_reason=_normalize_stop_reason(
                               data.get("stop_reason", "")))
 
 
+class NativeAPIBackend(BaseBackend):
+    """REST transports sharing the product's timeout, authentication and JSON contracts."""
+
+    def __init__(self, protocol: str):
+        self.protocol = protocol
+
+    def _request(self, cfg, system, user, temperature, tokens, structured):
+        base = normalize_base_url(self.protocol, cfg.base_url)
+        if self.protocol == "openai_responses":
+            return base + "/responses", {"model": cfg.name, "instructions": system, "input": user,
+                                         "temperature": temperature, "max_output_tokens": tokens}
+        if self.protocol == "gemini":
+            generation = {"temperature": temperature, "maxOutputTokens": tokens}
+            if structured:
+                generation["responseMimeType"] = "application/json"
+            return base + "/" + gemini_model_path(cfg.name) + ":generateContent", {
+                "systemInstruction": {"parts": [{"text": system}]},
+                "contents": [{"role": "user", "parts": [{"text": user}]}],
+                "generationConfig": generation,
+            }
+        payload = {"model": cfg.name, "stream": False,
+                   "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                   "options": {"temperature": temperature, "num_predict": tokens}}
+        if structured:
+            payload["format"] = "json"
+        return base + "/chat", payload
+
+    def _completion(self, data: dict, cfg: ModelConfig, key: str) -> Completion:
+        if data.get("error") or data.get("status") == "failed":
+            raise RuntimeError(redact_detail(data.get("error") or "模型请求失败", key))
+        if self.protocol == "openai_responses":
+            text = data.get("output_text") or "".join(
+                part.get("text", "") for item in data.get("output", [])
+                if item.get("type") == "message"
+                for part in item.get("content", []) if part.get("type") == "output_text")
+            usage = data.get("usage") or {}
+            finish = data.get("status", "")
+            if finish == "completed":
+                finish = "stop"
+            elif finish == "incomplete":
+                finish = (data.get("incomplete_details") or {}).get("reason") or finish
+                if finish == "max_output_tokens":
+                    finish = "length"
+            counts = (usage.get("input_tokens", 0), usage.get("output_tokens", 0))
+        elif self.protocol == "gemini":
+            candidates = data.get("candidates") or []
+            first = candidates[0] if candidates else {}
+            text = "".join(part.get("text", "") for part in first.get("content", {}).get("parts", [])
+                           if not part.get("thought"))
+            reason = first.get("finishReason") or (data.get("promptFeedback") or {}).get("blockReason", "")
+            finish = {"MAX_TOKENS": "length", "STOP": "stop"}.get(reason, reason)
+            usage = data.get("usageMetadata") or {}
+            counts = (usage.get("promptTokenCount", 0),
+                      usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0))
+        else:
+            text = (data.get("message") or {}).get("content") or ""
+            finish = data.get("done_reason") or ("stop" if data.get("done") else "")
+            counts = (data.get("prompt_eval_count", 0), data.get("eval_count", 0))
+        return Completion(text=text, model=data.get("model") or data.get("modelVersion") or cfg.name,
+                          finish_reason=finish,
+                          usage={"prompt_tokens": counts[0], "completion_tokens": counts[1]})
+
+    def complete(self, *, task, model_cfg, system="", user="", schema=None, extra=None,
+                 temperature=None, max_tokens=None, fast_fail=False) -> Completion:
+        if not model_cfg.name or not model_cfg.base_url:
+            raise ValueError("请配置服务地址并查询选择模型")
+        key = model_cfg.api_key() or ""
+        headers = protocol_headers(self.protocol, key)
+        if schema is not None:
+            system += _schema_instructions(schema)
+        temp = model_cfg.temperature if temperature is None else temperature
+        tokens = model_cfg.max_tokens if max_tokens is None else max_tokens
+        url, payload = self._request(model_cfg, system, user, temp, tokens, schema is not None)
+        payload.update(model_cfg.extra_body)
+        started = time.monotonic()
+        deadline = _deadline(self.fast_fail_timeout_s if fast_fail else 0)
+        while True:
+            remaining = (deadline - time.monotonic()) if deadline is not None else 0
+            if deadline is not None and remaining <= 0:
+                raise OperationBudgetExceeded("LLM operation budget exhausted")
+            try:
+                data = _post_json(url, payload, headers, key, 1 if fast_fail else 8, remaining)
+                break
+            except ProtocolStatusError as exc:
+                detail = str(exc).lower()
+                if exc.status_code not in (400, 422):
+                    raise
+                if self.protocol == "openai_responses" and "temperature" in detail and "temperature" in payload:
+                    del payload["temperature"]
+                    continue
+                generation = payload.get("generationConfig", {})
+                if (self.protocol != "gemini" or "responseMimeType" not in generation
+                        or not _may_reject_json_mode(detail)):
+                    raise
+                # Keep the schema in the system prompt for older compatible gateways.
+                del generation["responseMimeType"]
+        result = self._completion(data, model_cfg, key)
+        result.latency_ms = int((time.monotonic() - started) * 1000)
+        if schema is not None:
+            result.data = _try_parse(schema, result.text)
+        return result
+
+
+def make_protocol_backend(protocol: str, model_cfg: ModelConfig | None = None) -> BaseBackend:
+    if protocol == "mock":
+        return MockBackend()
+    if protocol == "openai":
+        return OpenAICompatBackend()
+    if protocol == "anthropic":
+        if model_cfg is None:
+            return AnthropicMessagesBackend()
+        return AnthropicMessagesBackend(model_cfg.base_url, model_cfg.api_key() or "", model_cfg.name)
+    if protocol in {"openai_responses", "gemini", "ollama"}:
+        return NativeAPIBackend(protocol)
+    raise ValueError(f"不支持的 LLM 协议：{protocol}")
+
+
 def make_backend(cfg) -> BaseBackend:
+    if isinstance(cfg, ModelConfig):
+        return make_protocol_backend(cfg.protocol, cfg)
     mode = cfg.effective_backend() if hasattr(cfg, "effective_backend") else str(cfg)
-    return MockBackend() if mode == "mock" else OpenAICompatBackend()
+    return make_protocol_backend(mode)
 
 
 # Anthropic stop_reason → 统一 finish_reason（design §3.2 评审第 2 条）：

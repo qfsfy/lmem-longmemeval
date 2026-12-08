@@ -2,16 +2,11 @@
 
 协议选择（--llm）：
 - mock       零 API 离线演示（规则抽取 + 模板生成）
-- openai     任意显式配置的 OpenAI 兼容端点
-- anthropic  Anthropic Messages 协议
+- openai / openai_responses / anthropic / gemini / ollama 使用显式选择的远端或本地服务
 
 嵌入档位（--embed）：
 - none    纯词法（BM25，默认，零模型）
-- openai  通用嵌入服务（显式地址、模型和可选密钥）
-- small   旧版 bge-small-en-v1.5 兼容档（需可选依赖）
-- qwen4b  本地 GPU Qwen3-Embedding-4B（llama.cpp --embedding 服务，8322 端口）
-- zhipu   智谱 embedding-3 API
-- onnx    直连 ONNX（备用）
+- openai / gemini / ollama 使用显式嵌入服务；已保存的历史档位继续兼容
 """
 
 from __future__ import annotations
@@ -27,8 +22,7 @@ from typing import Optional
 from lmem.verification import (DEFAULT_VERIFICATION_STRATEGY, VerificationStrategy,
                                validate_verification_strategy)
 
-from lmem.llm.client import (AnthropicMessagesBackend, BaseBackend, MockBackend,
-                             OpenAICompatBackend, OperationBudgetExceeded,
+from lmem.llm.client import (BaseBackend, OperationBudgetExceeded, make_protocol_backend,
                              operation_deadline, remaining_request_budget)
 from lmem.memory.forget import ForgetService
 from lmem.memory.excerpts import (MAX_CONFIGURED_EXCERPTS, MAX_EXCERPTS, MAX_FUSED_EXCERPTS,
@@ -42,7 +36,7 @@ from lmem.memory.strength import DecayConfig, load_decay_config
 from lmem.memory.store import MemoryStore
 from lmem.memory.timebase import normalize_day_strict, query_dates, today_iso
 from lmem.memory.writer import delete_session_cards
-from lmem.network import normalize_base_url
+from lmem.network import normalize_base_url, redact_detail
 from systems.index import DenseIndex
 from systems.write import (AtomStore, _EXTRACT_REASON_CN, dedupe_atoms,
                            extract_atoms_with_status)
@@ -100,10 +94,11 @@ def _guard_initialization(method):
 
 @dataclass
 class LLMChoice:
-    protocol: str = "mock"          # mock | openai | anthropic
+    protocol: str = "mock"
     model: Optional[str] = None
     base_url: Optional[str] = None
     api_key: Optional[str] = field(default=None, repr=False)   # 明文或 ENV:VARNAME
+    extra_body: dict = field(default_factory=dict, repr=False)
 
     def resolve_key(self) -> Optional[str]:
         if not self.api_key:
@@ -126,7 +121,7 @@ class EmbedChoice:
 def resolve_embedder(choice: EmbedChoice):
     from systems.embedders import make_embedder
     from systems.model_catalog import resolve_api_key
-    if choice.tier not in ("openai", "none", "small", "qwen4b", "qwen8b", "zhipu", "onnx",
+    if choice.tier not in ("openai", "gemini", "ollama", "none", "small", "qwen4b", "qwen8b", "zhipu", "onnx",
                             "onnx_sub", "auto", "fastembed"):
         raise ValueError(f"未知嵌入档位: {choice.tier}")
     key, error = resolve_api_key(choice.api_key)
@@ -137,16 +132,23 @@ def resolve_embedder(choice: EmbedChoice):
                          timeout_s=choice.timeout_s, **kwargs)
 
 
-def resolve_openai_endpoint(c: "LLMChoice") -> tuple[str, str, str]:
-    """LLMChoice(openai) → explicit (base_url, model, key), without host discovery.
-
-    _model_cfg 与 desktop /api/status 共用，保证探测端点 == 实际调用端点。
-    """
+def resolve_openai_endpoint(c: LLMChoice) -> tuple[str, str, str]:
+    """Compatibility helper for callers inspecting an OpenAI-compatible profile."""
     try:
         base = normalize_base_url("openai", c.base_url) if c.base_url else ""
     except ValueError:
-        base = ""  # An invalid connection still permits local memory operations.
+        base = ""
     return base, (c.model or "").strip(), c.resolve_key() or ""
+
+
+def _connection_model(choice, max_tokens):
+    from lmem.config import ModelConfig
+    if choice.protocol == "mock":
+        return ModelConfig(protocol="mock", name="mock", temperature=0.0, max_tokens=max_tokens)
+    return ModelConfig(protocol=choice.protocol, name=(choice.model or "").strip(),
+                       base_url=normalize_base_url(choice.protocol, choice.base_url) if choice.base_url else "",
+                       api_key_value=choice.api_key or "", temperature=0.0, max_tokens=max_tokens,
+                       extra_body=dict(choice.extra_body))
 
 
 # ---------------------------------------------------------------- 门面
@@ -318,13 +320,13 @@ class InteractiveMemory:
 
     # ------------------------------------------------------------ 后端/配置
     def _make_backend(self) -> BaseBackend:
+        # Defer endpoint validation until a model operation so an incomplete
+        # profile still permits local memory management and diagnostics.
+        from lmem.config import ModelConfig
         c = self.llm_choice
-        if c.protocol == "mock":
-            return MockBackend()
-        if c.protocol == "anthropic":
-            return AnthropicMessagesBackend(base_url=c.base_url or "",
-                                            api_key=c.resolve_key() or "", model=c.model or "")
-        return OpenAICompatBackend()
+        cfg = ModelConfig(protocol=c.protocol, name=c.model or "", base_url=c.base_url or "",
+                          api_key_value=c.api_key or "")
+        return make_protocol_backend(c.protocol, cfg)
 
     def _model_cfg(self, purpose: str = "gen"):
         """解析当前 LLM 配置（purpose ∈ gen/extract 决定 max_tokens 预算）。
@@ -332,27 +334,16 @@ class InteractiveMemory:
         配置只来自当前连接，缺失模型保持空值；查询按钮负责模型发现。
         解析结果缓存到 _resolved_cache，供降级链与 api_health 复用。
         """
-        from lmem.config import ModelConfig
         if self._injected_model_config is not None:
             return self._injected_model_config
         max_tokens = 800 if purpose == "extract" else 400   # 抽取 JSON 易截断，800 安全
         c = self.llm_choice
-        if c.protocol == "mock":
-            return ModelConfig(name="mock", temperature=0.0, max_tokens=max_tokens)
         key_error = self._llm_key_error
-        if key_error:
+        if c.protocol != "mock" and key_error:
             raise ValueError("连接配置不可用：" + key_error)
-        if c.protocol == "anthropic":
-            self._resolved_cache = {"base_url": c.base_url or "", "model": c.model or "", "key": c.resolve_key() or ""}
-            return ModelConfig(name=c.model or "",
-                               base_url=c.base_url or "",
-                               api_key_value=c.resolve_key() or "", temperature=0.0,
-                               max_tokens=max_tokens, thinking=False)
-        base, model, key = resolve_openai_endpoint(c)
-        self._resolved_cache = {"base_url": base, "model": model, "key": key}
-        return ModelConfig(name=model, base_url=base,
-                           api_key_value=key, temperature=0.0,
-                           max_tokens=max_tokens)
+        cfg = _connection_model(c, max_tokens)
+        self._resolved_cache = {"base_url": cfg.base_url, "model": cfg.name, "key": cfg.api_key() or ""}
+        return cfg
 
     # ------------------------------------------------------------ 降级链
     @staticmethod
@@ -368,32 +359,24 @@ class InteractiveMemory:
 
     def _fallback_cfg(self):
         """Read the instance snapshot; other connections cannot change this backup."""
-        from lmem.config import ModelConfig
         choice = self.fallback
-        url, model = choice.base_url, choice.model
-        if not choice.enabled or not url or not model or self._fallback_key_error:
+        if not choice.enabled:
+            return None
+        if choice.protocol != "mock" and (not choice.base_url or not choice.model or self._fallback_key_error):
             return None
         try:
-            url = normalize_base_url(choice.protocol, url)
+            return _connection_model(choice, 800)
         except ValueError:
             return None
-        return ModelConfig(
-            name=model, base_url=url,
-            api_key_value=choice.api_key, temperature=0.0, max_tokens=800)
 
     def _fallback_backend(self, fb=None):
         """The backup has its own protocol, credentials and request budget."""
-        from lmem.llm.client import OpenAICompatBackend, AnthropicMessagesBackend
         fb = fb or self._fallback_cfg()
         if fb is None:
             return None
         with self._route_lock:
             if self._fallback_instance is None:
-                if self.fallback.protocol == "anthropic":
-                    self._fallback_instance = AnthropicMessagesBackend(
-                        base_url=fb.base_url, api_key=fb.api_key(), model=fb.name)
-                else:
-                    self._fallback_instance = OpenAICompatBackend()
+                self._fallback_instance = make_protocol_backend(self.fallback.protocol, fb)
                 self._fallback_instance.fast_fail_timeout_s = self.resilience.llm_timeout_s
             return self._fallback_instance
 
@@ -491,7 +474,7 @@ class InteractiveMemory:
         """主端点失败后：切备用供应商重试抽取（fast_fail 预算，design §3.5）。
 
         成功返回 ExtractionResult，失败/无备用返回 None。
-        备用后端按备用协议构造（OpenAICompatBackend），不复用主协议 backend。
+        备用后端使用备用连接的协议、模型与密钥。
         """
         status, _ = getattr(self._route_trace, "result", (self.llm_status, None))
         self._record_route(status, "rules")
@@ -535,7 +518,10 @@ class InteractiveMemory:
         r = self._resolved_cache
         return health_report(self.llm_choice.protocol, r.get("base_url"),
                              r.get("key") or self.llm_choice.api_key,
-                             r.get("model"), embed_url,
+                             r.get("model"), embed_url or self.embed_choice.url,
+                             embed_protocol=self.embed_choice.tier if not embed_url else None,
+                             embed_model=self.embed_choice.model, embed_api_key=self.embed_choice.api_key,
+                             embed_timeout_s=self.resilience.embedding_timeout_s,
                              fallback=self._fallback_cfg() is not None,
                              configuration_error=self._llm_key_error,
                              timeout_s=self.resilience.llm_timeout_s)
@@ -765,7 +751,7 @@ class InteractiveMemory:
             trace["primary_extract_status"] = "extract_exception"
             if is_mock:
                 # Mock 异常必须可见（§3.4）：无备用可降级
-                trace["llm_status"] = f"extract_failed: {exc_name}: {str(exc)[:100]}"
+                trace["llm_status"] = f"extract_failed: {exc_name}: {redact_detail(str(exc), self.llm_choice.api_key or '')[:100]}"
                 self.llm_status = trace["llm_status"]
             else:
                 detail = str(exc) if str(exc).startswith("连接配置不可用：") else exc_name

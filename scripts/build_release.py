@@ -11,6 +11,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import re
 from pathlib import Path, PurePosixPath
 import shutil
 import stat
@@ -23,6 +24,8 @@ import tomllib
 import zipfile
 
 LAUNCHERS = frozenset({"run.py", "run.bat", "run.sh", "start_desktop.bat", "start_web.bat"})
+BOOTSTRAP_SCRIPTS = frozenset({"install.bat", "install.sh", "bootstrap_env.py", "bootstrap_unix.sh",
+                               "launch.py", "launch_status.py"})
 ROOT_FILES = frozenset({
     "README.md", "THIRD_PARTY_NOTICES.md", "LICENSE", "pyproject.toml",
     "MANIFEST.in", ".env.example", ".gitignore", ".gitattributes",
@@ -30,11 +33,12 @@ ROOT_FILES = frozenset({
 BENCH_SCRIPTS = frozenset({"benchmark_working_memory.py", "benchmark_product_oracle.py",
                            "benchmark_archive_reader.py", "oracle_frozen_embeddings.py"})
 SCRIPTS = frozenset({
-    "build_release.py", "check_wheel_install.py", "install.bat", "install.sh",
+    "build_release.py", "check_wheel_install.py",
     "start_embed_server.bat", "start_embed8b_server.bat", "start_local_server.bat",
     "benchmark_semantic_updates.py", "benchmark_glm_updates.py",
-}) | BENCH_SCRIPTS
-WINDOWS_SOURCES = frozenset({"launcher.cs", "lmem-cli.cmd", "lmem-web.cmd", "setup.iss", "WINDOWS-QUICKSTART.txt"})
+}) | BENCH_SCRIPTS | BOOTSTRAP_SCRIPTS
+WINDOWS_SOURCES = frozenset({"launcher.cs", "lmem-cli.cmd", "lmem-web.cmd", "setup.iss",
+                             "WINDOWS-QUICKSTART.txt", "ensure-python.ps1"})
 BENCH_SOURCES = frozenset({"build_competition_evidence.py", "audit_typed_memory.py"})
 ORACLE500_EVIDENCE_DIR = "docs/evidence/oracle500-20261127"
 PUBLIC_EVIDENCE = frozenset(f"docs/evidence/memory-types-20261125/{name}" for name in (
@@ -92,7 +96,7 @@ WINDOWS_VENDOR_EXCLUDES = {
 BRAND_ASSETS = frozenset({"lmem.ico", "isla-avatar.png", "lmem-isla.ico",
                           "isla-avatar-v2.png", "lmem-isla-v2.ico"})
 BLOCKED_DIRS = frozenset({
-    ".git", ".venv", "__pycache__", ".pytest_cache", "runs", "data", "dist",
+    ".git", ".venv", ".lmem-runtime", "__pycache__", ".pytest_cache", "runs", "data", "dist",
     "build", "deliverables", "integrations", "tmp", "tts-assets", "rules",
     "research", ".models", ".tools", "艾拉语音包",
 })
@@ -100,7 +104,8 @@ MAX_FILE_BYTES = 2 * 1024 * 1024
 REQUIRED_FILES = frozenset({
     "pyproject.toml", "MANIFEST.in", "README.md", "LICENSE",
     "THIRD_PARTY_NOTICES.md",
-    "src/lmem/__init__.py", "src/lmem/settings.py",
+    "src/lmem/__init__.py", "src/lmem/settings.py", "src/lmem/envfile.py", "src/lmem/protocols.py",
+    ".env.example", "configs/default.yaml",
     "src/lmem/schemas/config.schema.json", "configs/lmem.example.json",
     "src/lmem/presets/bge16.json", "src/lmem/memory/context_slices.py",
     "src/lmem/assets/fonts/OFL-Saira.txt",
@@ -109,7 +114,7 @@ REQUIRED_FILES = frozenset({
 }) | LAUNCHERS | {f"src/lmem/assets/{name}" for name in BRAND_ASSETS} | {
     f"scripts/windows/{name}" for name in WINDOWS_SOURCES} | {
     f"scripts/bench/{name}" for name in BENCH_SOURCES} | PUBLIC_EVIDENCE | {
-    f"scripts/{name}" for name in BENCH_SCRIPTS} | {"docs/助手跨会话验收.md", "docs/记忆类型实验.md"}
+    f"scripts/{name}" for name in BENCH_SCRIPTS | BOOTSTRAP_SCRIPTS} | {"docs/助手跨会话验收.md", "docs/记忆类型实验.md"}
 
 
 def allowed_source(path: PurePosixPath) -> bool:
@@ -192,6 +197,50 @@ def source_files(root: Path) -> list[Path]:
     return sorted(set(selected), key=lambda p: p.as_posix())
 
 
+def audit_model_templates() -> None:
+    """Run inside the staged source tree using only its code and the standard library."""
+    from dataclasses import asdict
+    from lmem import apiprofiles
+    from lmem.config import HarnessConfig
+
+    cfg = HarnessConfig()
+    if cfg.backend != "mock" or cfg.store_path != ":memory:" or apiprofiles.default_profile().protocol != "mock":
+        raise ValueError("Default product and harness connections must be offline")
+    for model in (cfg.flash, cfg.flagship, cfg.judge):
+        if (model.protocol != "openai" or model.name or model.base_url or model.api_key_value
+                or model.api_key_env or model.extra_body):
+            raise ValueError("A default harness model contains service-specific configuration")
+    templates = [*(asdict(profile) for profile in apiprofiles.PRESETS), *apiprofiles.EMBED_PRESETS]
+    if any(row.get(key) for row in templates for key in ("model", "base_url", "api_key", "extra_body")):
+        raise ValueError("Connection templates must leave service parameters empty")
+
+
+def audit_default_connections(root: Path) -> None:
+    """Check the actual staged product defaults, independently of the build host's environment."""
+    env = (root / ".env.example").read_text(encoding="utf-8")
+    assignments = [line.strip() for line in env.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    if sorted(assignments) != ["LMEM_EMBED=none", "LMEM_LLM=mock"]:
+        raise ValueError("The active .env.example settings must select offline LLM and embedding")
+    config = json.loads((root / "configs/lmem.example.json").read_text(encoding="utf-8"))
+    rows = [*config["profiles"], config["embedding"], config["fallback"]]
+    if (not config["profiles"] or any(p["protocol"] != "mock" for p in config["profiles"])
+            or config["embedding"]["tier"] != "none" or config["fallback"]["enabled"]
+            or any(row.get(k) for row in rows for k in ("base_url", "model", "api_key", "extra_body"))):
+        raise ValueError("The shared configuration example contains a preconfigured connection")
+    harness = (root / "configs/default.yaml").read_text(encoding="utf-8")
+    if not re.search(r"(?m)^backend:\s*mock\s*(?:#.*)?$", harness):
+        raise ValueError("The default harness must be offline")
+    for field in re.finditer(r"(?m)^\s+(?:name|base_url|api_key_env|api_key_value):[ \t]*([^#\n]*)", harness):
+        if field[1].strip() not in {"", '""', "''"}:
+            raise ValueError("The default harness contains an endpoint, model, or credential")
+    for name in (".env.example", "configs/default.yaml", "configs/lmem.example.json",
+                 "src/lmem/config.py", "src/lmem/apiprofiles.py"):
+        content = (root / name).read_text(encoding="utf-8").lower()
+        if any(token in content for token in ("bigmodel.cn", "glm-5.3", "deepseek.com", ":8322",
+                                               "zai_api_key", "zai_coding_key", "deepseek_api_key")):
+            raise ValueError(f"Provider-specific defaults in {name}")
+
+
 def stage_sources(root: Path, destination: Path) -> list[Path]:
     files = source_files(root)
     missing = REQUIRED_FILES - {p.as_posix() for p in files}
@@ -213,6 +262,26 @@ def write_source_zip(staging: Path, files: list[Path], output: Path, prefix: str
                 info.external_attr = 0o100755 << 16
             info.compress_type = zipfile.ZIP_DEFLATED
             archive.writestr(info, (staging / relative).read_bytes())
+
+
+def preserve_sdist_script_modes(path: Path) -> None:
+    """A Windows build cannot infer POSIX execute bits from its checkout."""
+    fixed = path.with_suffix(".partial")
+    with tarfile.open(path, "r:gz") as source:
+        members = source.getmembers()
+        scripts = [entry for entry in members if entry.isfile() and entry.name.endswith(".sh")]
+        if all(entry.mode == 0o755 for entry in scripts):
+            return
+        for entry in scripts:
+            entry.mode = 0o755
+        with tarfile.open(fixed, "w:gz", pax_headers=source.pax_headers) as target:
+            for entry in members:
+                if entry.isfile():
+                    with source.extractfile(entry) as contents:
+                        target.addfile(entry, contents)
+                else:
+                    target.addfile(entry)
+    fixed.replace(path)
 
 
 def audit_archive(path: Path) -> list[str]:
@@ -388,6 +457,11 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="lmem-release-") as temporary:
         staging, built = Path(temporary) / "source", Path(temporary) / "artifacts"
         files = stage_sources(root, staging)
+        audit_default_connections(staging)
+        subprocess.run([sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c",
+                        "import sys; sys.path[:0] = ['src', 'scripts']; "
+                        "from build_release import audit_model_templates; audit_model_templates()"],
+                       cwd=staging, check=True)
         built.mkdir()
         source_zip = built / f"{prefix}-source.zip"
         write_source_zip(staging, files, source_zip, prefix)
@@ -398,6 +472,8 @@ def main(argv: list[str] | None = None) -> int:
         artifacts = sorted(built.iterdir())
         for artifact in artifacts:
             audit_archive(artifact)
+            if artifact.name.endswith(".tar.gz"):
+                preserve_sdist_script_modes(artifact)
         if args.windows:
             wheel, = (p for p in artifacts if p.suffix == ".whl")
             build_windows(staging, built, wheel, prefix, version, args.embedded_python.resolve(), args.iscc.resolve(),

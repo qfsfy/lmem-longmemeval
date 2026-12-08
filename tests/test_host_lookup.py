@@ -15,6 +15,7 @@ from lmem.runtime import RuntimeConfig
 
 @pytest.fixture
 def bound(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "profile"))
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "profile"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "profile"))
     target = tmp_path / "runtime.json"

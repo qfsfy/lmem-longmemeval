@@ -2,15 +2,100 @@
 from collections import Counter
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import zipfile
 
 import pytest
 
 from scripts import build_release as release
+
+
+def test_published_configuration_is_offline_even_on_a_configured_machine(tmp_path, monkeypatch):
+    from dataclasses import asdict
+    from lmem import apiprofiles
+    from lmem.config import HarnessConfig, load_config
+    from lmem.runtime import RuntimeConfig
+    from lmem.settings import default_document
+
+    root = Path(__file__).resolve().parents[1]
+    release.audit_default_connections(root)
+    release.audit_model_templates()
+    for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "ZAI_API_KEY", "DEEPSEEK_API_KEY"):
+        monkeypatch.setenv(key, "host-only")
+    for key in list(os.environ):
+        if key.startswith("LMEM_"):
+            monkeypatch.delenv(key)
+    cfg = RuntimeConfig.load(config_path=tmp_path / "first-start.json")
+    assert (cfg.protocol, cfg.embed_tier, cfg.fallback.enabled) == ("mock", "none", False)
+    assert not any((cfg.base_url, cfg.model, cfg.api_key, cfg.embed_url, cfg.embed_model, cfg.embed_api_key))
+    assert json.loads((root / "configs/lmem.example.json").read_text("utf8")) == default_document()
+    for harness in (HarnessConfig(), load_config(str(root / "configs/default.yaml"))):
+        assert (harness.backend, harness.store_path) == ("mock", ":memory:")
+        for model in (harness.flash, harness.flagship, harness.judge):
+            assert model.protocol == "openai"
+            assert not any((model.name, model.base_url, model.api_key_env, model.api_key(), model.extra_body))
+    for preset in [*(asdict(p) for p in apiprofiles.PRESETS), *apiprofiles.EMBED_PRESETS]:
+        assert not any(preset.get(key) for key in ("base_url", "model", "api_key"))
+    assert {p.protocol for p in apiprofiles.PRESETS} == {"mock", "openai", "openai_responses", "anthropic", "gemini", "ollama"}
+    assert {p["tier"] for p in apiprofiles.EMBED_PRESETS} == {"openai", "gemini", "ollama"}
+
+
+def test_release_audit_rejects_preconfigured_endpoints(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    for name in (".env.example", "configs/lmem.example.json", "configs/default.yaml",
+                 "src/lmem/config.py", "src/lmem/apiprofiles.py"):
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / name, target)
+    target = tmp_path / "configs/lmem.example.json"
+    doc = json.loads(target.read_text("utf8"))
+    doc["embedding"]["base_url"] = "https://unrelated.example/api"
+    target.write_text(json.dumps(doc), encoding="utf8")
+    with pytest.raises(ValueError, match="preconfigured"):
+        release.audit_default_connections(tmp_path)
+
+
+def test_sdist_preserves_executable_launchers_from_a_windows_checkout(tmp_path):
+    path = tmp_path / "test.tar.gz"
+    names = ["run.sh", "scripts/install.sh", "README.md"]
+    with tarfile.open(path, "w:gz") as archive:
+        for name in names:
+            file = tmp_path / name
+            file.parent.mkdir(exist_ok=True)
+            file.write_bytes(name.encode())
+            entry = archive.gettarinfo(str(file), arcname="lmem/" + name)
+            entry.mode = 0o666
+            with file.open("rb") as contents:
+                archive.addfile(entry, contents)
+    release.preserve_sdist_script_modes(path)
+    with tarfile.open(path) as archive:
+        for name in names:
+            entry = archive.getmember("lmem/" + name)
+            assert entry.mode == (0o755 if name.endswith(".sh") else 0o666)
+            assert archive.extractfile(entry).read() == name.encode()
+    original_bytes = path.read_bytes()
+    release.preserve_sdist_script_modes(path)
+    assert path.read_bytes() == original_bytes
+
+
+def test_all_source_bootstrap_helpers_ship_in_zip_and_sdist():
+    root = Path(__file__).resolve().parents[1]
+    manifest = (root / "MANIFEST.in").read_text(encoding="utf-8")
+    included = {name for line in manifest.splitlines() if line.startswith("include ")
+                for name in line.split()[1:]}
+    expected = {f"scripts/{name}" for name in release.BOOTSTRAP_SCRIPTS}
+    expected.add("scripts/windows/ensure-python.ps1")
+    assert expected <= included
+    assert expected <= release.REQUIRED_FILES
+    regressions = {"tests/test_launch_dispatch.py", "tests/test_launch_status.py",
+                   "tests/test_bootstrap_env.py", "tests/test_unix_launch.py", "tests/test_windows_source_launch.py"}
+    assert regressions <= included
+    assert expected | regressions <= {p.as_posix() for p in release.source_files(root)}
 
 
 def test_published_oracle_answers_and_scores_match_benchmark():

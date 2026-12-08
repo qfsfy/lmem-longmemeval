@@ -16,6 +16,7 @@ include docs/release-audit-2026-11-29.md
 include docs/项目架构总览.svg docs/信息更新链路.svg
 include configs/default.yaml configs/lmem.example.json
 include scripts/build_release.py scripts/check_wheel_install.py scripts/install.bat scripts/install.sh
+include scripts/bootstrap_env.py scripts/bootstrap_unix.sh scripts/launch.py scripts/launch_status.py scripts/windows/ensure-python.ps1
 include scripts/windows/launcher.cs scripts/windows/lmem-cli.cmd scripts/windows/lmem-web.cmd scripts/windows/setup.iss scripts/windows/WINDOWS-QUICKSTART.txt
 include docs/assets/lmem-first-note.png
 include docs/evidence/memory-types-20261125/working-local12.json
@@ -51,6 +52,9 @@ include tests/test_host_memory_hooks.py tests/test_host_recall.py tests/test_mem
 include tests/test_network_security.py tests/test_product_oracle_eval.py tests/test_reader_grounding.py
 include tests/test_release_sources.py tests/test_source_excerpt_channel.py tests/test_typed_memory_interfaces.py
 include tests/test_verification_strategy.py tests/test_working_memory.py tests/test_write_identity.py
+include tests/test_bootstrap_env.py tests/test_unix_launch.py tests/test_windows_source_launch.py
+include tests/test_launch_dispatch.py tests/test_launch_status.py
+include tests/test_protocol_configuration.py tests/test_llm_protocols.py tests/test_provider_services.py tests/test_platform_support.py
 prune .zcode
 prune tts-assets
 prune 艾拉语音包

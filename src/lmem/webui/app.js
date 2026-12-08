@@ -20,9 +20,9 @@ const PAGE_KEYS = ['overview', 'records', 'link', 'agents', 'listen', 'config'];
 const PAGE_LABELS = { overview: '总览', records: '记忆库', link: '连接',
   agents: '接入', listen: '监听', config: '配置' };
 const SOURCE_CN = {
-  'zcode': 'ZCode（智谱）', 'claude-code': 'Claude Code',
-  'claude-desktop': 'Claude 桌面版', 'cursor': 'Cursor', 'codex': 'Codex CLI',
-  'opencode': 'OpenCode', 'trae': 'Trae', 'custom': '自定义 MCP / REST',
+  'claude-code': 'Claude Code', 'claude-desktop': 'Claude 桌面版', 'codex': 'Codex CLI',
+  'cursor': 'Cursor', 'opencode': 'OpenCode', 'trae': 'Trae', 'zcode': 'ZCode',
+  'custom': '自定义 MCP / REST',
 };
 
 let state = null;          // /api/state 的最新快照
@@ -290,13 +290,13 @@ async function saveStructuredConfig(kind, document, successText) {
 
 function renderFallbackChain(st) {
   const fallback = configView?.document?.fallback || {};
-  const configured = !!(fallback.enabled && fallback.base_url && fallback.model);
+  const configured = !!(fallback.enabled && (fallback.protocol === 'mock' || (fallback.base_url && fallback.model)));
   const degraded = st?.degraded_to || '';
   $('#chain-primary-detail').textContent = st?.running
     ? `${st.active_profile || '未选择连接'} │ ${st.llm || '—'}` : '系统尚未启动';
   $('#chain-primary-state').textContent = !st?.running ? '未启动'
     : degraded ? '已降级' : st.llm === 'mock' ? '离线规则' : '主链路';
-  $('#chain-fallback-detail').textContent = fallback.model
+  $('#chain-fallback-detail').textContent = fallback.protocol === 'mock' ? '离线规则' : fallback.model
     ? `${fallback.protocol || 'openai'} │ ${fallback.model}` : '尚未填写备用连接';
   $('#chain-fallback-state').textContent = degraded === 'fallback' ? '使用中'
     : configured ? '已配置' : fallback.enabled ? '待补充' : '未启用';
@@ -430,7 +430,7 @@ function bindConfig() {
     const enabled = $('#fallback-enabled').checked;
     const baseUrl = $('#fb-url').value.trim();
     const model = $('#fb-model').value.trim();
-    if (enabled && (!baseUrl || !model)) {
+    if (enabled && $('#fb-protocol').value !== 'mock' && (!baseUrl || !model)) {
       notice('#fallback-notice', '启用备用模型前，请填写备用 Base URL 和模型名。'); return;
     }
     const apiKey = $('#fb-key').value.trim();
@@ -440,10 +440,13 @@ function bindConfig() {
     let document;
     try {
       document = structuredDocument(draft => {
+        const prior = draft.fallback;
+        const protocol = $('#fb-protocol').value;
+        const same = protocol === prior.protocol && baseUrl.replace(/\/+$/, '') === prior.base_url.replace(/\/+$/, '');
         draft.fallback = {
-          ...draft.fallback, enabled, protocol: $('#fb-protocol').value,
-          base_url: baseUrl, model,
-          api_key: $('#fb-clear-key').checked ? '' : apiKey || draft.fallback.api_key || '',
+          enabled, protocol, base_url: baseUrl, model,
+          api_key: $('#fb-clear-key').checked ? '' : apiKey || (same ? prior.api_key : ''),
+          extra_body: same ? prior.extra_body : {},
         };
       });
     } catch (error) { notice('#fallback-notice', error.message); return; }
@@ -743,6 +746,8 @@ function openEditor(p, originalName) {
   $('#panel-editor').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
+const apiEmbeddingProtocols = ['openai', 'gemini', 'ollama'];
+
 function renderConnectionOptions(st) {
   const key = JSON.stringify([st.presets, st.embed_presets]);
   if (key !== lastConnectionOptions) {
@@ -764,7 +769,7 @@ function renderConnectionOptions(st) {
   if (!embedDirty) {
     const tier = $('#embed-tier');
     tier.querySelectorAll('[data-legacy]').forEach(option => option.remove());
-    const legacy = !['none', 'openai'].includes(st.embed_tier);
+    const legacy = st.embed_tier !== 'none' && !apiEmbeddingProtocols.includes(st.embed_tier);
     if (legacy) {
       const option = el('option', '', `已保存的旧配置：${st.embed_tier}`);
       option.value = st.embed_tier; option.dataset.legacy = 'true';
@@ -773,7 +778,8 @@ function renderConnectionOptions(st) {
     tier.value = st.embed_tier;
     $('#em-url').value = st.embedding?.base_url || '';
     $('#em-model').value = st.embedding?.model || '';
-    $('#embed-api-fields').hidden = tier.value !== 'openai';
+    $('#embed-api-fields').hidden = !apiEmbeddingProtocols.includes(tier.value);
+    $('#em-url').placeholder = endpointHint(tier.value);
     notice('#embed-legacy-notice', legacy
       ? '当前保留旧版配置。可选择通用嵌入 API 填写自己的服务，或切换 BM25；保存后再启动生效。' : '');
   }
@@ -781,7 +787,7 @@ function renderConnectionOptions(st) {
 
 function modelDraft(kind) {
   return {
-    protocol: kind === 'pf' ? $('#pf-protocol').value : 'openai',
+    protocol: kind === 'pf' ? $('#pf-protocol').value : $('#embed-tier').value,
     base_url: $(`#${kind}-url`).value.trim(),
     api_key: $(`#${kind}-key`).value.trim(),
     clear_api_key: $(`#${kind}-clear-key`).checked,
@@ -803,7 +809,15 @@ function resetModelQuery(kind) {
     : '查询无需模型名。服务可能同时返回聊天模型，请选择支持嵌入的模型。';
 }
 
+// Examples appear only as hints after selecting a protocol. The user supplies the endpoint.
+function endpointHint(protocol) {
+  if (protocol === 'gemini') return 'https://generativelanguage.googleapis.com/v1beta';
+  if (protocol === 'ollama') return 'http://localhost:11434';
+  return 'https://your-service.example/v1';
+}
+
 function updateProfileProtocol() {
+  $('#pf-url').placeholder = endpointHint($('#pf-protocol').value);
   const offline = $('#pf-protocol').value === 'mock';
   for (const id of ['pf-url', 'pf-key', 'pf-model', 'pf-clear-key', 'btn-list-models'])
     $(`#${id}`).disabled = offline;
@@ -1940,6 +1954,7 @@ function bind() {
       embedDirty = true;
       resetModelQuery('em');
       $('#embed-tier').value = preset.tier;
+      $('#em-url').placeholder = endpointHint(preset.tier);
       $('#em-url').value = preset.base_url;
       $('#em-model').value = preset.model;
       $('#em-key').value = '';
@@ -2045,7 +2060,8 @@ function bind() {
   $('#embed-tier').onchange = () => {
     embedDirty = true;
     resetModelQuery('em');
-    $('#embed-api-fields').hidden = $('#embed-tier').value !== 'openai';
+    $('#embed-api-fields').hidden = !apiEmbeddingProtocols.includes($('#embed-tier').value);
+    $('#em-url').placeholder = endpointHint($('#embed-tier').value);
     notice('#embed-legacy-notice', '');
   };
   $('#form-embed').onsubmit = async (event) => {

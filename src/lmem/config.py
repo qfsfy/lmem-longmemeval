@@ -13,8 +13,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Optional
 
-import yaml
-
 from lmem.verification import (DEFAULT_VERIFICATION_STRATEGY, VerificationStrategy,
                                validate_verification_strategy)
 
@@ -34,20 +32,27 @@ def _apply_fields(obj, d: dict):
 
 @dataclass
 class ModelConfig:
-    name: str = "glm-5.3-flash"
-    base_url: str = "https://open.bigmodel.cn/api/paas/v4"
-    api_key_env: str = "ZAI_API_KEY"
+    name: str = ""
+    base_url: str = ""
+    api_key_env: str = ""
     temperature: float = 0.2
     max_tokens: int = 1500
     # None = 不向 API 传思考开关；True/False = 显式传 extra_body.thinking
     thinking: Optional[bool] = None
     extra_body: dict = field(default_factory=dict)
     api_key_value: Optional[str] = field(default=None, repr=False)
+    protocol: str = "openai"
 
     def api_key(self) -> Optional[str]:
         if self.api_key_value is not None:
+            if self.api_key_value.startswith("ENV:"):
+                name = self.api_key_value[4:].strip()
+                value = env_or_none(name) if name else None
+                if not value:
+                    raise ValueError("显式引用的 API Key 环境变量未设置")
+                return value
             return self.api_key_value or None
-        return env_or_none(self.api_key_env)
+        return env_or_none(self.api_key_env) if self.api_key_env else None
 
     def has_key(self) -> bool:
         return self.api_key() is not None
@@ -112,17 +117,13 @@ class WriterConfig:
 @dataclass
 class HarnessConfig:
     backend: str = "mock"  # Explicit auto remains supported for legacy configurations.
-    store_path: str = "runs/store.sqlite3"
+    store_path: str = ":memory:"
     flash: ModelConfig = field(default_factory=ModelConfig)
     flagship: ModelConfig = field(
-        default_factory=lambda: ModelConfig(
-            name="glm-5.3", base_url="https://open.bigmodel.cn/api/paas/v4", max_tokens=2000
-        )
+        default_factory=lambda: ModelConfig(max_tokens=2000)
     )
     judge: ModelConfig = field(
-        default_factory=lambda: ModelConfig(
-            name="glm-5.3", base_url="https://open.bigmodel.cn/api/paas/v4", max_tokens=800
-        )
+        default_factory=lambda: ModelConfig(max_tokens=800)
     )
     router: RouterConfig = field(default_factory=RouterConfig)
     gate: GateConfig = field(default_factory=GateConfig)
@@ -137,7 +138,9 @@ class HarnessConfig:
     def effective_backend(self) -> str:
         """auto：任一模型配了 Key 就走真实 API，否则 Mock 演示模式。"""
         if self.backend == "auto":
-            return "openai" if (self.flash.has_key() or self.flagship.has_key()) else "mock"
+            return self.flash.protocol if (self.flash.has_key() or self.flagship.has_key()) else "mock"
+        if self.backend == "openai":
+            return self.flash.protocol
         return self.backend
 
     def apply(self, d: dict) -> "HarnessConfig":
@@ -168,6 +171,7 @@ def load_config(path: Optional[str] = None) -> HarnessConfig:
     cfg = HarnessConfig()
     p = Path(path) if path else DEFAULT_CONFIG_PATH
     if p.exists():
+        import yaml
         data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
         cfg = cfg.apply(data)
     return cfg

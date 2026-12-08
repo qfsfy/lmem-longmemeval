@@ -47,6 +47,14 @@ for name in ("index.html", "app.js", "dial.js", "fx.js", "endfield.css", "fonts.
              "lmem.css", "contours/contour-a.svg", "contours/contour-b.svg"):
     assert assets.joinpath(name).is_file(), name
 resources = importlib.resources.files("lmem")
+from lmem import apiprofiles, settings
+from lmem.protocols import LLM_PROTOCOLS, API_EMBED_TIERS
+packaged_schema = json.loads(resources.joinpath("schemas/config.schema.json").read_text("utf-8"))
+assert packaged_schema == settings.schema_document()
+assert apiprofiles.default_profile().protocol == "mock"
+assert settings.default_document()["embedding"]["tier"] == "none"
+assert {p.protocol for p in apiprofiles.PRESETS} == set(LLM_PROTOCOLS)
+assert {p["tier"] for p in apiprofiles.EMBED_PRESETS} == set(API_EMBED_TIERS)
 for name in ("schemas/config.schema.json", "presets/bge16.json", "assets/lmem.ico",
              "assets/isla-avatar.png", "assets/lmem-isla.ico",
              "assets/isla-avatar-v2.png", "assets/lmem-isla-v2.ico",

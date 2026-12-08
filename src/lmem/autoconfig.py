@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """AGENT 一键接入（autoconfig）—— 自动把记忆系统的 MCP 服务注册到常见 AGENT 客户端。
 
-支持检测/接入（配置文件路径均已核实：官方文档 + 本机实证）：
+支持检测和接入以下客户端。表中列出 Windows 路径；macOS 上 Claude Desktop 使用
+`~/Library/Application Support/Claude`，Linux 使用 XDG 配置目录。
 
 | Agent          | 配置文件（Windows）                       | 结构                          |
 |----------------|-------------------------------------------|-------------------------------|
@@ -35,9 +36,8 @@ from pathlib import Path
 
 SERVER_KEY = "lmem-memory"
 
-# 展示顺序（桌面版「接入」页按此渲染；ZCode 是本项目主用 agent，置顶）
-AGENT_ORDER = ["zcode", "claude-code", "claude-desktop", "cursor", "codex",
-               "opencode", "trae"]
+# 桌面版和命令行共用的展示顺序。
+AGENT_ORDER = ["claude-code", "claude-desktop", "codex", "cursor", "opencode", "trae", "zcode"]
 
 AGENT_NAMES = {  # 向后兼容：agent -> 英文名
     "claude-desktop": "Claude Desktop",
@@ -77,7 +77,7 @@ _KINDS = {
 
 
 def _python_exe() -> str:
-    return sys.executable.replace("\\", "/")
+    return Path(sys.executable).as_posix()
 
 
 def _home() -> Path:
@@ -120,7 +120,7 @@ _RUNTIME_ENV_KEYS = (
     "LMEM_CONFIG", "LMEM_SPACE", "LMEM_ASSISTANT_AUTOMATIC",
     "LMEM_LLM", "LMEM_LLM_URL", "LMEM_LLM_MODEL", "LMEM_API_KEY",
     "LMEM_EMBED", "LMEM_EMBED_URL", "LMEM_EMBED_MODEL", "LMEM_EMBED_API_KEY",
-    "LMEM_FALLBACK_URL", "LMEM_FALLBACK_MODEL", "LMEM_FALLBACK_API_KEY",
+    "LMEM_FALLBACK_PROTOCOL", "LMEM_FALLBACK_URL", "LMEM_FALLBACK_MODEL", "LMEM_FALLBACK_API_KEY",
     "LMEM_STORE",
 )
 
@@ -159,12 +159,15 @@ def agent_config_candidates(agent: str) -> list[Path]:
     """一个 agent 的候选配置路径（已存在的优先级自然靠前由调用方判断）。"""
     home = _home()
     if agent == "claude-desktop":
-        out = []
-        if _appdata():
-            out.append(_appdata() / "Claude" / "claude_desktop_config.json")
-        out.append(home / "AppData" / "Roaming" / "Claude" /
-                   "claude_desktop_config.json")
-        out.append(home / ".config" / "Claude" / "claude_desktop_config.json")
+        if sys.platform == "darwin":
+            config = home / "Library/Application Support"
+        elif sys.platform == "win32":
+            config = _appdata() or home / "AppData/Roaming"
+        else:
+            config = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+        # Keep recognizing files created by earlier source launchers.
+        out = [base / "Claude/claude_desktop_config.json" for base in
+               (config, home / ".config", home / "AppData/Roaming")]
     elif agent == "claude-code":
         profile = os.environ.get("CLAUDE_CONFIG_DIR")
         out = [(Path(profile) if profile else home) / ".claude.json"]
@@ -404,12 +407,17 @@ def _configured(kind: str, data: dict) -> bool:
 
 
 # ---------------------------------------------------------------- 应用本体探测
-_CLI_AGENTS = {"claude-code": "claude", "codex": "codex", "opencode": "opencode"}
-_APP_MARKERS = {
+_COMMANDS = {"claude-code": "claude", "claude-desktop": "claude-desktop", "codex": "codex",
+             "cursor": "cursor", "opencode": "opencode", "trae": "trae", "zcode": "zcode"}
+_WINDOWS_MARKERS = {
     "claude-desktop": (r"AnthropicClaude\claude.exe",),
     "cursor": (r"Programs\cursor\Cursor.exe",),
     "trae": (r"Programs\Trae\Trae.exe", r"Programs\Trae CN\Trae.exe"),
+    "zcode": (r"Programs\Zcode\Zcode.exe",),
 }
+_MAC_BUNDLES = {"claude-desktop": ("Claude.app",), "cursor": ("Cursor.app",),
+                "codex": ("Codex.app",), "trae": ("Trae.app", "Trae CN.app"),
+                "opencode": ("OpenCode.app",), "zcode": ("ZCode.app",)}
 
 
 def detect_install(agent: str) -> bool | None:
@@ -418,19 +426,31 @@ def detect_install(agent: str) -> bool | None:
     只在真正找到时返回 True；找不到返回 None（不臆断"未安装"——
     CLI 工具可能不在 PATH、GUI 应用可能装在非标准位置）。
     """
-    import shutil
-    local = os.environ.get("LOCALAPPDATA")
-    if agent in _CLI_AGENTS:
-        return True if shutil.which(_CLI_AGENTS[agent]) else None
-    if agent in _APP_MARKERS and local:
-        return True if any((Path(local) / rel).exists()
-                           for rel in _APP_MARKERS[agent]) else None
-    if agent == "zcode":
-        # ZCode 安装位置不固定（如 D:\Program Files\Zcode）
-        if local and any((Path(local) / rel).exists() for rel in
-                         (r"Programs\Zcode\Zcode.exe", r"Programs\Zcode\zcode.exe")):
-            return True
+    command = _COMMANDS.get(agent)
+    if not command:
         return None
+    if shutil.which(command):
+        return True
+    home = _home()
+    if sys.platform == "win32":
+        local = Path(os.environ.get("LOCALAPPDATA") or home / "AppData/Local")
+        return True if any((local / rel).is_file() for rel in _WINDOWS_MARKERS.get(agent, ())) else None
+    elif sys.platform == "darwin":
+        for directory in (home / "Applications", Path("/Applications")):
+            if any((directory / name).is_dir() for name in _MAC_BUNDLES.get(agent, ())):
+                return True
+        # Finder-launched applications may not inherit a login shell's PATH.
+        executables = [directory / command for directory in
+                       (home / ".local/bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin"))]
+    else:
+        data = os.environ.get("XDG_DATA_HOME") or home / ".local/share"
+        data_dirs = (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(os.pathsep)
+        if any((Path(base) / "applications" / f"{command}.desktop").is_file()
+               for base in (data, *data_dirs) if base):
+            return True
+        executables = [home / ".local/bin" / command, Path("/opt") / command / command]
+    if any(path.is_file() and os.access(path, os.X_OK) for path in executables):
+        return True
     return None
 
 
@@ -610,7 +630,7 @@ def mcp_listen_status(agent: str, listen_root) -> dict:
         return out
     out["effective_root"] = str(effective)
     expected = str(resolve_listen_root(explicit=listen_root))
-    if str(effective).lower() != expected.lower():
+    if os.path.normcase(str(effective)) != os.path.normcase(expected):
         out["mcp_root_status"] = "root_mismatch"
         out["mcp_needs_reconnect"] = True
         out["diagnostics"].append({"channel": "mcp", "kind": "root_mismatch",

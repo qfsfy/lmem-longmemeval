@@ -18,6 +18,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from lmem.listener.paths import data_root
+from lmem.protocols import EMBED_TIERS as SAVED_EMBED_TIERS
 
 _STATE: Path | None = None  # Optional explicit override used by isolated integrations.
 
@@ -26,7 +27,10 @@ def _state_path() -> Path:
     return _STATE if _STATE is not None else data_root() / "api_profiles.json"
 
 PROTOCOLS = {
-    "openai": "OpenAI 兼容（智谱 / DeepSeek / vLLM / Ollama …）",
+    "openai": "OpenAI Chat Completions",
+    "openai_responses": "OpenAI Responses",
+    "gemini": "Gemini 原生 API",
+    "ollama": "Ollama 原生 API",
     "anthropic": "Anthropic Messages",
     "mock": "离线规则（无需 API）",
 }
@@ -35,12 +39,13 @@ PROTOCOLS = {
 @dataclass
 class Profile:
     name: str
-    protocol: str = "openai"          # openai | anthropic | mock
+    protocol: str = "openai"
     base_url: str = ""
     model: str = ""
-    api_key: str = ""                 # 明文或 ENV:VARNAME（推荐）
+    api_key: str = field(default="", repr=False)  # 明文或 ENV:VARNAME
     note: str = ""
     preset: bool = field(default=False)
+    extra_body: dict = field(default_factory=dict, repr=False)
 
     # ------------------------------------------------------------ 转换
     def to_llm_choice(self):
@@ -50,7 +55,7 @@ class Profile:
         return LLMChoice(protocol=self.protocol,
                          model=self.model or None,
                          base_url=self.base_url or None,
-                         api_key=self.api_key or None)
+                         api_key=self.api_key or None, extra_body=self.extra_body)
 
     def to_env(self) -> dict[str, str]:
         """写进 agent MCP 配置的环境变量块。"""
@@ -85,30 +90,20 @@ class Profile:
 PRESETS: list[Profile] = [
     Profile("离线规则", protocol="mock",
             note="无需密钥、模型或 GPU；保存记忆并返回检索证据", preset=True),
-    Profile("通用 OpenAI 兼容 API", protocol="openai",
-            note="适用于云服务、中转与自托管服务；填写地址和密钥后查询模型", preset=True),
-    Profile("OpenAI", protocol="openai",
-            base_url="https://api.openai.com/v1",
-            note="填写自己的密钥，再查询账号可用模型", preset=True),
-    Profile("Anthropic", protocol="anthropic",
-            base_url="https://api.anthropic.com",
-            note="Anthropic Messages 协议；支持查询模型", preset=True),
-    Profile("Ollama", protocol="openai",
-            base_url="http://localhost:11434/v1",
-            note="填写已运行的服务地址；支持远程主机", preset=True),
-    Profile("自托管 OpenAI 兼容服务", protocol="openai",
-            note="适用于 vLLM、llama.cpp、LM Studio 等；填写服务地址后查询", preset=True),
+    *(Profile(label, protocol=protocol, preset=True) for protocol, label in PROTOCOLS.items()
+      if protocol != "mock"),
 ]
 
 EMBED_TIERS = [
-    ("none", "词法检索 BM25（默认，无需模型）"),
-    ("openai", "通用嵌入 API（OpenAI 兼容）"),
+    ("none", "离线 BM25 词法检索"),
+    ("openai", "OpenAI 兼容嵌入 API"),
+    ("gemini", "Gemini 原生嵌入 API"),
+    ("ollama", "Ollama 原生嵌入 API"),
 ]
 
 EMBED_PRESETS = [
-    {"name": "通用嵌入 API", "tier": "openai", "base_url": "", "model": ""},
-    {"name": "OpenAI 嵌入", "tier": "openai", "base_url": "https://api.openai.com/v1", "model": ""},
-    {"name": "Ollama 嵌入", "tier": "openai", "base_url": "http://localhost:11434/v1", "model": ""},
+    {"name": label, "tier": tier, "base_url": "", "model": ""}
+    for tier, label in EMBED_TIERS if tier != "none"
 ]
 
 
@@ -153,6 +148,7 @@ def load_state() -> dict:
             protocol = "mock"
             clean["note"] = "原连接协议不可用，已使用离线规则；请重新选择连接模板"
         profiles.append({"name": name, "protocol": protocol,
+                         "extra_body": row["extra_body"] if isinstance(row.get("extra_body"), dict) else {},
                          "preset": row.get("preset") is True, **clean})
         names.add(name)
     active = data.get("active")
@@ -162,10 +158,8 @@ def load_state() -> dict:
     # Existing explicit legacy tiers remain readable; they are never offered as
     # new templates or selected by inspecting local models.
     embed = data.get("embed")
-    allowed_tiers = {"none", "openai", "small", "qwen4b", "qwen8b", "zhipu",
-                     "onnx", "onnx_sub", "auto", "fastembed"}
     embed = embed.strip() if isinstance(embed, str) else "none"
-    if embed not in allowed_tiers:
+    if embed not in SAVED_EMBED_TIERS:
         embed = "none"
     embedding = data.get("embedding")
     embedding = {key: value.strip() for key, value in embedding.items()

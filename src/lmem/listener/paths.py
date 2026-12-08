@@ -24,12 +24,18 @@ _REPO_ROOT = (_CANDIDATE_ROOT if (_CANDIDATE_ROOT / "pyproject.toml").is_file()
 
 def data_root(env: dict | None = None) -> Path:
     """Writable data root: explicit override, source runs/, or user application data."""
-    values = os.environ if env is None else env
+    return environment_data_root(os.environ if env is None else env, _REPO_ROOT, Path(sys.prefix))
+
+
+def environment_data_root(values, source_root: Path | None, prefix: Path) -> Path:
+    """Also used by --doctor when the selected environment doesn't exist yet."""
     configured = values.get("LMEM_DATA_DIR", "").strip()
     if configured:
         return Path(configured).expanduser().resolve()
-    if _REPO_ROOT is not None:
-        return _REPO_ROOT / "runs"
+    if source_root is not None:
+        return source_root / "runs"
+    if prefix.name == ".lmem-runtime" and (prefix / ".lmem-use-runs").is_file():
+        return prefix.parent / "runs"
     if os.name == "nt":
         base = Path(values.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
     elif sys.platform == "darwin":

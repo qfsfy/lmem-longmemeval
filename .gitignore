@@ -5,6 +5,7 @@ __pycache__/
 build/
 dist/
 .venv/
+.lmem-runtime/
 .pytest_cache/
 .ruff_cache/
 
@@ -63,6 +64,16 @@ deliverables/lmem-clean-*/
 !/tests/test_release_sources.py
 !/tests/test_network_security.py
 !/tests/test_api_validation.py
+!/tests/test_bootstrap_env.py
+!/tests/test_unix_launch.py
+!/tests/test_windows_source_launch.py
+!/tests/test_launch_dispatch.py
+!/tests/test_launch_status.py
+!/tests/test_protocol_configuration.py
+!/tests/test_llm_protocols.py
+!/tests/test_provider_services.py
+!/tests/test_platform_support.py
+/.claude/settings.local.json
 /reports/
 /research/
 /deliverables/

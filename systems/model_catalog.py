@@ -11,7 +11,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from lmem.network import LoopbackProxyHandler, normalize_base_url as normalize_base_url
+from lmem.network import (LoopbackProxyHandler, normalize_base_url, protocol_headers,
+                          redact_detail)
 
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 _MAX_PAGES = 10
@@ -22,18 +23,14 @@ def resolve_api_key(api_key: str | None) -> tuple[str, str]:
     value = (api_key or "").strip()
     if value.startswith("ENV:"):
         variable = value[4:].strip()
-        key = os.environ.get(variable, "").strip() if variable else ""
-        return key, (f"环境变量 {variable or '(未填写)'} 为空，请填写密钥或移除该引用" if not key else "")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", variable):
+            return "", "API Key 环境变量名无效，请使用 ENV:变量名"
+        value = os.environ.get(variable, "").strip()
+        if not value:
+            return "", f"环境变量 {variable} 为空，请填写密钥或移除该引用"
+    if any(ord(c) < 32 or ord(c) > 126 for c in value):
+        return "", "API Key 含无效字符"
     return value, ""
-
-
-def redact_detail(detail: str, key: str = "") -> str:
-    text = str(detail)
-    if key:
-        text = text.replace(key, "[已隐藏密钥]")
-    text = re.sub(r"(?i)(bearer\s+)[^\s\"',;]+", r"\1[已隐藏密钥]", text)
-    text = re.sub(r"\bsk-[A-Za-z0-9_-]+", "[已隐藏密钥]", text)
-    return " ".join(text.split())[:300]
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -67,7 +64,7 @@ def _error_detail(exc: urllib.error.HTTPError, key: str) -> str:
         return f"HTTP {exc.code}"
 
 
-def _model_ids(payload) -> list[str]:
+def _model_ids(payload, protocol: str) -> list[str]:
     if isinstance(payload, list):
         entries = payload
     elif isinstance(payload, dict):
@@ -81,8 +78,12 @@ def _model_ids(payload) -> list[str]:
         value = item if isinstance(item, str) else (
             item.get("id") or item.get("name") or item.get("model")
             if isinstance(item, dict) else None)
-        if isinstance(value, str) and value.strip():
-            result.append(value.strip())
+        if isinstance(value, str):
+            value = value.strip()
+            if protocol == "gemini":
+                value = value.removeprefix("models/")
+            if value:
+                result.append(value)
     if entries and not result:
         raise ValueError("模型列表中没有有效的模型 ID")
     return result
@@ -102,7 +103,7 @@ def discover_models(protocol: str, base_url: str, api_key: str | None = None,
     protocol = (protocol or "openai").strip().lower()
     if protocol == "mock":
         return result | {"status": "unsupported", "message": "离线模式无需查询模型"}
-    if protocol not in {"openai", "anthropic", "ollama"}:
+    if protocol not in {"openai", "openai_responses", "anthropic", "gemini", "ollama"}:
         return result | {"message": "不支持的模型查询协议"}
     if not (base_url or "").strip():
         return result | {"message": "请先填写 Base URL，模型名可以留空"}
@@ -114,17 +115,11 @@ def discover_models(protocol: str, base_url: str, api_key: str | None = None,
     key, key_error = resolve_api_key(api_key)
     if key_error:
         return result | {"status": "not_configured", "message": key_error}
-    headers = {"Accept": "application/json"}
-    if protocol == "anthropic":
-        headers["anthropic-version"] = "2023-06-01"
-        if key:
-            headers["x-api-key"] = key
-    elif key:
-        headers["Authorization"] = f"Bearer {key}"
+    headers = {"Accept": "application/json", **protocol_headers(protocol, key)}
     parsed = urllib.parse.urlsplit(base)
     if protocol == "anthropic":
         endpoints = [base + "/v1/models"]
-    elif protocol == "ollama" or parsed.path == "/api":
+    elif protocol == "ollama":
         endpoints = [base + "/tags"]
     else:
         endpoints = [base + "/models"]
@@ -145,8 +140,15 @@ def discover_models(protocol: str, base_url: str, api_key: str | None = None,
                 break
             try:
                 payload = _request_json(url, headers, remaining)
-                collected.update(_model_ids(payload))
-                has_more = isinstance(payload, dict) and payload.get("has_more") is True
+                collected.update(_model_ids(payload, protocol))
+                if protocol == "gemini" and isinstance(payload, dict):
+                    cursor = payload.get("nextPageToken")
+                    has_more = cursor is not None and cursor != ""
+                    page_params = {"pageToken": cursor}
+                else:
+                    has_more = isinstance(payload, dict) and payload.get("has_more") is True
+                    cursor = payload.get("last_id") if has_more else None
+                    page_params = {"after_id": cursor, "limit": 100}
                 if not has_more:
                     if not collected:
                         return current | {"status": "empty", "http_code": 200,
@@ -154,16 +156,16 @@ def discover_models(protocol: str, base_url: str, api_key: str | None = None,
                     return current | {"ok": True, "status": "ok", "http_code": 200,
                                       "models": sorted(collected),
                                       "message": f"查到 {len(collected)} 个模型，请选择或手动输入模型名"}
-                cursor = payload.get("last_id")
                 if not isinstance(cursor, str) or not cursor or cursor in cursors:
                     failure = current | {"status": "invalid_response", "message": "分页响应缺少有效的下一页标识"}
                     break
                 cursors.add(cursor)
-                url = endpoint + "?" + urllib.parse.urlencode({"after_id": cursor, "limit": 100})
+                url = endpoint + "?" + urllib.parse.urlencode(page_params)
                 if page == _MAX_PAGES - 1:
                     failure = current | {"status": "invalid_response", "message": "模型列表页数超过查询上限"}
             except urllib.error.HTTPError as exc:
-                detail = _error_detail(exc, key)
+                with exc:
+                    detail = _error_detail(exc, key)
                 status, message = {
                     401: ("auth_error", "密钥无效或未填写，请检查后重试"),
                     403: ("auth_error", "当前密钥无权查询模型，请检查账户权限"),

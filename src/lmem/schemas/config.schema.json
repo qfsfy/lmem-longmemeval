@@ -55,6 +55,8 @@
           "enum": [
             "none",
             "openai",
+            "gemini",
+            "ollama",
             "small",
             "qwen4b",
             "qwen8b",
@@ -89,6 +91,13 @@
           "title": "Api Key",
           "type": "string"
         },
+        "extra_body": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Extra Body",
+          "type": "object"
+        },
         "enabled": {
           "default": false,
           "title": "Enabled",
@@ -97,8 +106,12 @@
         "protocol": {
           "default": "openai",
           "enum": [
+            "mock",
             "openai",
-            "anthropic"
+            "openai_responses",
+            "anthropic",
+            "gemini",
+            "ollama"
           ],
           "title": "Protocol",
           "type": "string"
@@ -107,6 +120,7 @@
       "title": "FallbackDocument",
       "type": "object"
     },
+    "JsonValue": {},
     "ListenerDocument": {
       "additionalProperties": false,
       "properties": {
@@ -132,13 +146,13 @@
           },
           "propertyNames": {
             "enum": [
-              "zcode",
               "claude-code",
               "claude-desktop",
-              "cursor",
               "codex",
+              "cursor",
               "opencode",
               "trae",
+              "zcode",
               "custom"
             ]
           },
@@ -327,6 +341,13 @@
           "title": "Api Key",
           "type": "string"
         },
+        "extra_body": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Extra Body",
+          "type": "object"
+        },
         "name": {
           "maxLength": 128,
           "minLength": 1,
@@ -338,7 +359,10 @@
           "enum": [
             "mock",
             "openai",
-            "anthropic"
+            "openai_responses",
+            "anthropic",
+            "gemini",
+            "ollama"
           ],
           "title": "Protocol",
           "type": "string"

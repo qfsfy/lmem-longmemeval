@@ -4,11 +4,11 @@
     lmem [全局参数] <命令> [命令参数]
 
 全局参数：
-    --llm {mock,openai,anthropic}   LLM 协议（默认 mock 离线规则）
+    --llm {mock,openai,openai_responses,anthropic,gemini,ollama}   LLM 协议（默认 mock 离线规则）
     --llm-model M                   指定服务返回的模型名
     --llm-url URL                   指定服务 Base URL
     --api-key KEY | ENV:NAME        覆盖密钥（可用 ENV:VARNAME 引用环境变量）
-    --embed {none,openai,...}        嵌入方式（默认 none；旧档位保留兼容）
+    --embed {none,openai,gemini,ollama,...}        嵌入方式（默认 none；旧档位保留兼容）
     --embed-url URL                 通用嵌入服务地址
     --embed-model M                 嵌入模型名
     --embed-api-key KEY | ENV:NAME   嵌入密钥（无鉴权服务可留空）
@@ -16,11 +16,10 @@
 
 示例：
     lmem demo                                   # 无 API 离线演示
-    lmem --llm openai chat                      # OpenAI 兼容协议对话
-    lmem --llm anthropic --llm-model claude-sonnet-4-20250514 chat
-    lmem --embed qwen4b serve --api             # Web GUI + REST（GPU 嵌入）
+    lmem --config my-api.json chat              # 使用已配置的 API 连接
+    lmem serve                                  # Web GUI 与 REST API
     lmem --llm mock mcp                         # MCP stdio（供电脑 AGENT 接入）
-    lmem eval -- --system v5 --backend zhipu    # 透传评测驱动
+    lmem eval -- --help                         # 透传评测驱动
 """
 
 from __future__ import annotations
@@ -32,31 +31,36 @@ import time
 import sys
 from pathlib import Path
 
+from lmem.protocols import EMBED_TIERS, LLM_PROTOCOLS
+
 # ---------------------------------------------------------------- 参数解析
+
+def _add_runtime_options(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--llm", choices=LLM_PROTOCOLS,
+                   help="LLM 协议。默认 mock 可离线使用")
+    p.add_argument("--llm-model", help="覆盖模型名")
+    p.add_argument("--llm-url", help="覆盖端点 base url")
+    p.add_argument("--api-key",
+                   help="密钥明文，或 ENV:VARNAME 引用环境变量")
+    p.add_argument("--embed",
+                   choices=EMBED_TIERS,
+                   help="文本嵌入：默认 none=纯词法；openai=兼容嵌入 API；旧档位保留兼容")
+    p.add_argument("--embed-url", help="嵌入服务 Base URL")
+    p.add_argument("--embed-model", help="嵌入模型名")
+    p.add_argument("--embed-api-key", help="嵌入密钥或 ENV:VARNAME")
+    p.add_argument("--store",
+                   help="记忆库文件路径（默认由当前配置和数据目录决定）")
+    p.add_argument("--config", help="CLI、桌面与 MCP 共用的 JSON 配置文件")
+    p.add_argument("--space", help="本次运行绑定的记忆空间，例如 personal 或 work")
+
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="lmem",
                                 description="长交互式AI记忆系统 —— CLI / Web GUI / AGENT 接入",
                                 formatter_class=argparse.RawDescriptionHelpFormatter,
                                 epilog=__doc__.split("用法总览：")[-1])
-    p.add_argument("--llm", choices=["mock", "openai", "anthropic"], default=None,
-                   help="LLM 协议：mock=无API离线；openai=OpenAI兼容(智谱/DeepSeek)；anthropic=Messages协议")
-    p.add_argument("--llm-model", default=None, help="覆盖模型名")
-    p.add_argument("--llm-url", default=None, help="覆盖端点 base url")
-    p.add_argument("--api-key", default=None,
-                   help="密钥明文，或 ENV:VARNAME 引用环境变量")
-    p.add_argument("--embed",
-                   choices=["openai", "qwen4b", "qwen8b", "small", "auto", "none", "zhipu", "onnx", "onnx_sub"],
-                   default=None,
-                   help="文本嵌入：默认 none=纯词法；openai=兼容嵌入 API；旧档位保留兼容")
-    p.add_argument("--embed-url", default=None, help="嵌入服务 Base URL")
-    p.add_argument("--embed-model", default=None, help="嵌入模型名")
-    p.add_argument("--embed-api-key", default=None, help="嵌入密钥或 ENV:VARNAME")
-    p.add_argument("--store", default=None,
-                   help="记忆库文件路径（默认锚定仓库根，防 cwd 漂移分库）")
+    _add_runtime_options(p)
     p.add_argument("--version", action="store_true", help="打印版本")
-    p.add_argument("--config", default=None, help="CLI、桌面与 MCP 共用的 JSON 配置文件")
-    p.add_argument("--space", default=None, help="本次运行绑定的记忆空间，例如 personal 或 work")
     sub = p.add_subparsers(dest="cmd")
 
     cfg = sub.add_parser("config", help="管理共享 JSON 配置（默认隐藏密钥）")
@@ -79,14 +83,17 @@ def build_parser() -> argparse.ArgumentParser:
     setting.add_argument("key")
     setting.add_argument("value", help="JSON 值，字符串需要 JSON 双引号")
 
-    sp = sub.add_parser("serve", help="启动 Web GUI（含 REST AGENT 端点）")
+    # An absent option after 'serve' must preserve the same option before it.
+    sp = sub.add_parser("serve", help="启动 Web GUI（含 REST AGENT 端点）",
+                        argument_default=argparse.SUPPRESS)
+    _add_runtime_options(sp)
     sp.add_argument("--host", default="127.0.0.1")
     sp.add_argument("--port", type=int, default=7860)
     sp.add_argument("--api", dest="api", action="store_true", default=True,
                     help="并行启动 REST AGENT 端点（默认开）")
     sp.add_argument("--no-api", dest="api", action="store_false")
     sp.add_argument("--api-port", type=int, default=8000)
-    sp.add_argument("--share", action="store_true", help="创建 gradio 公网临时链接")
+    sp.add_argument("--share", action="store_true", default=False, help="创建 gradio 公网临时链接")
 
     ap = sub.add_parser("api", help="仅启动 REST AGENT 端点（无 GUI）")
     ap.add_argument("--host", default="127.0.0.1")
@@ -116,7 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
     lp.add_argument("--once", action="store_true", help="只消费一轮即退出（调试）")
 
     ep = sub.add_parser("eval", help="历史版本 LongMemEval 评测；比赛派生模式见 scripts/benchmark_product_oracle.py")
-    ep.add_argument("args", nargs=argparse.REMAINDER, help="例如 -- --system v5 --backend zhipu")
+    ep.add_argument("args", nargs=argparse.REMAINDER, help="例如 -- --help")
 
     jp = sub.add_parser("judge", help="官方口径判分")
     jp.add_argument("hyp_file")
@@ -130,8 +137,8 @@ def build_parser() -> argparse.ArgumentParser:
                              "opencode", "trae", "zcode", "all", "status"],
                     help="目标 AGENT；all=全部接入；status=只查看状态")
     cp.add_argument("--remove", action="store_true", help="移除接入（保留备份）")
-    cp.add_argument("--llm", dest="mcp_llm", default=None, help="写入 MCP 环境的 LLM 协议")
-    cp.add_argument("--embed", dest="mcp_embed", default=None, help="写入 MCP 环境的嵌入档位")
+    cp.add_argument("--llm", dest="mcp_llm", choices=LLM_PROTOCOLS, help="写入 MCP 环境的 LLM 协议")
+    cp.add_argument("--embed", dest="mcp_embed", choices=EMBED_TIERS, help="写入 MCP 环境的嵌入档位")
     return p
 
 
@@ -140,9 +147,9 @@ def build_parser() -> argparse.ArgumentParser:
 def runtime_config(args):
     from lmem.runtime import RuntimeConfig
     config = RuntimeConfig.load({
-        "protocol": args.llm, "model": args.llm_model,
+        "protocol": getattr(args, "mcp_llm", None) or args.llm, "model": args.llm_model,
         "base_url": args.llm_url, "api_key": args.api_key,
-        "embed_tier": args.embed,
+        "embed_tier": getattr(args, "mcp_embed", None) or args.embed,
         "embed_url": args.embed_url,
         "embed_model": getattr(args, "embed_model", None),
         "embed_api_key": getattr(args, "embed_api_key", None),
@@ -161,9 +168,9 @@ def make_memory(args):
 
 def _load_env_file() -> None:
     """读 CWD 和应用根的 .env，不覆盖已设置的环境变量。"""
-    from systems.config import load_env
+    from systems.config import load_checkout_env, load_env
     load_env(".env")
-    load_env(Path(__file__).resolve().parents[2] / ".env")
+    load_checkout_env(Path(__file__).resolve().parents[2])
 
 
 # ---------------------------------------------------------------- 命令
@@ -482,15 +489,12 @@ def cmd_connect(args) -> int:
     agents = list(autoconfig.AGENT_NAMES) if args.agent == "all" else [args.agent]
     connection_env = None
     if not args.remove:
-        from dataclasses import replace
         from lmem.runtime import connection_env as runtime_connection_env
         _load_env_file()
         overridden = any(getattr(args, field, None) is not None for field in (
             "llm", "llm_model", "llm_url", "api_key", "embed", "embed_url",
             "embed_model", "embed_api_key", "store", "mcp_llm", "mcp_embed"))
         config = runtime_config(args)
-        config = replace(config, protocol=args.mcp_llm or config.protocol,
-                         embed_tier=args.mcp_embed or config.embed_tier)
         connection_env = runtime_connection_env(config, snapshot=overridden)
     for a in agents:
         out = autoconfig.disconnect(a) if args.remove else autoconfig.connect(a, env=connection_env)
