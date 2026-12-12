@@ -64,7 +64,7 @@ FACT_LABELS = {"name": "姓名", "lives_in": "居住地", "job": "职业", "birt
            "interest": "兴趣", "uses": "使用", "has_quantity": "数量", "budget": "预算", "age": "年龄",
            "booked": "预订", "spent": "花费", "paid": "支付", "saved": "储蓄", "ran": "跑步",
            "walked": "步行", "cycled": "骑行", "won": "获得", "received": "收到",
-           "assistant_detail": "答复细节", "cancelled_move": "已取消搬迁"}
+           "assistant_detail": "答复细节", "assistant_table": "助手表格", "cancelled_move": "已取消搬迁"}
 _SEARCH_TERMS = {
     "name": "名字 称呼 called", "lives_in": "住在 住址 现居 live home moved reside",
     "job": "工作 职业 work occupation", "likes": "喜欢 喜好 偏好 爱好 prefer favorite love enjoy",
@@ -181,10 +181,14 @@ def rule_facts(session: Session, *, skip_turns=None, manual=False):
 
 
 def _candidates(session, skip_turns, manual):
+    from .fact_tables import assistant_table_facts
+    yield from assistant_table_facts(session, skip_turns=skip_turns)
     for ti, turn in enumerate(session.turns):
         if turn.role not in {"user", "assistant"} or (skip_turns and ti in skip_turns):
             continue
         for offset, line in _narrative(turn.content):
+            if turn.role == "assistant" and "|" in line:
+                continue  # Only the table projection may interpret a pipe-separated line.
             if turn.role == "user":
                 homes, _ = residence_claims(line)
                 for residence in homes:

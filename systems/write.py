@@ -35,7 +35,7 @@ from lmem.memory.updates import (completed_move, correction_reference, move_comm
                                 plan_destination, residence_in, update_intent)
 from lmem.llm.client import OperationBudgetExceeded, remaining_request_budget
 
-from systems.prompts import EXTRACT_SYSTEM
+from systems.prompts import EXTRACT_SYSTEM, EXTRACT_SYSTEM_ZH
 from systems.update_review import literal_value as _literal_value, review_updates
 
 _DEFAULT_CAPACITY = object()
@@ -158,6 +158,21 @@ class Atom(BaseModel):
 
 class AtomOut(BaseModel):
     atoms: list[Atom]
+
+    @classmethod
+    def model_json_schema(cls, *args, **kwargs):
+        """Avoid paying for duplicate field instructions on every extraction.
+
+        The extraction prompt supplies semantics. Keep the complete machine
+        contract (including nested references, limits, types and defaults).
+        """
+        schema = super().model_json_schema(*args, **kwargs)
+        for definition in [schema, *schema.get("$defs", {}).values()]:
+            definition.pop("title", None)
+            for prop in definition.get("properties", {}).values():
+                prop.pop("title", None)
+                prop.pop("description", None)
+        return schema
 
 
 def _complete_prefix(text: str) -> list[dict]:
@@ -286,6 +301,18 @@ class ExtractionResult:
     retained_slots: set[tuple] = field(default_factory=set)
 
 
+def _extraction_prompt(turns):
+    """Select one set of instructions from dialogue text alone, without metadata or a model call."""
+    text = "\n".join(turn["content"] for turn in turns)
+    # Span headers, dates and speaker names should not decide the language.
+    # Retain the multilingual prompt for Japanese/Korean and mixed Latin prose.
+    if not re.search(r"[\u3040-\u30ff\uac00-\ud7af]", text):
+        han = len(re.findall(r"[\u3400-\u9fff]", text))
+        if han >= 2 and han * 2 >= sum(ch.isalpha() for ch in text):
+            return EXTRACT_SYSTEM_ZH
+    return EXTRACT_SYSTEM
+
+
 def _extract_call_once(backend, model_cfg: ModelConfig, session: Session,
                        dialogue: str, turns_extra: list[dict],
                        fast_fail: bool, max_tokens: int | None):
@@ -294,7 +321,7 @@ def _extract_call_once(backend, model_cfg: ModelConfig, session: Session,
     if fast_fail:
         remaining_request_budget(float("inf"))
     comp = backend.complete(
-        task="extract", model_cfg=model_cfg, system=EXTRACT_SYSTEM,
+        task="extract", model_cfg=model_cfg, system=_extraction_prompt(turns_extra),
         user=f"Session date: {session.date}\n\nConversation:\n{dialogue}",
         schema=AtomOut,
         extra={"date": session.date, "turns": turns_extra},
@@ -718,19 +745,27 @@ class AtomStore:
     def _find_duplicate(self, a: dict, session: Session, *, indexed: bool = False) -> MemoryCard | None:
         """在同一作用域的有效卡中匹配规范谓词及完整事实值。"""
         day = session.date
-        if canonical_predicate(a["predicate"]) in UPDATE_PREDICATES:
+        predicate = canonical_predicate(a["predicate"])
+        if predicate in UPDATE_PREDICATES:
             day = _fact_start(a, session)
+        single_state = (predicate in UPDATE_PREDICATES or predicate in {"name", "birthday"}) and (
+            a.get("assertion_type", "fact") == "fact" and not a.get("condition"))
+        when = a.get("date", "")
         options = (self.store.active_slot(a.get("subject", "user"), a.get("scope", "personal"),
-                                          canonical_predicate(a["predicate"]), day)
+                                          predicate, day)
                    if indexed and a.get("assertion_type", "fact") == "fact" and not a.get("condition")
-                   and canonical_predicate(a["predicate"]) in UPDATE_PREDICATES
+                   and predicate in UPDATE_PREDICATES
                    else self.store.active_at(day))
         for old in options:
             if (old.forgotten or old.subject != a.get("subject", "user") or old.scope != a.get("scope", "personal")
                     or old.assertion_type != a.get("assertion_type", "fact")
                     or old.condition != a.get("condition", "")):
                 continue
-            if a.get("kind") == "event" and old.event_time != a.get("date", ""):
+            # A dated occurrence can be labelled "other", including a plan
+            # or a negation. Its date must survive changes in the model's kind.
+            if not single_state and when and old.event_time and old.event_time != when:
+                continue
+            if a.get("kind") == "event" and old.event_time != when:
                 continue
             if a.get("kind") == "event" and len(old.event_time) != 10:
                 if (old.session_id != session.session_id or old.turn_start != a.get("turn_start", 0)
@@ -1023,9 +1058,8 @@ class AtomStore:
         held: dict[str, dict] = {}
         blocked_turns: set[int] = set()
         semantic_turns: set[int] = set()
-        if semantic_updates:
-            semantic_turns.update(item["semantic_turn"] for item in deferred_inputs or ()
-                                  if item.get("semantic_turn") is not None)
+        deferred_turns = {item["semantic_turn"] for item in deferred_inputs or ()
+                          if semantic_updates and item.get("semantic_turn") is not None}
 
         def review(card: MemoryCard, quote: str, atom: dict | None = None):
             slot = (card.turn_start, card.subject, card.scope, canonical_predicate(card.predicate))
@@ -1081,14 +1115,15 @@ class AtomStore:
         interpreted = {}
         for atom in atom_dicts:
             interpreted.setdefault(atom.get("turn_start", 0), []).append(atom)
-        for item in (() if self.derived_only else rule_facts(session, skip_turns=semantic_turns)):
+        for item in (() if self.derived_only else rule_facts(session, skip_turns=deferred_turns)):
             card = item.card
             note = card.kind == "note"
-            if _rule_already_covered(item, interpreted.get(card.turn_start, ())):
+            turn = session.turns[card.turn_start].content
+            if _rule_already_covered(item, interpreted.get(card.turn_start, ()), turn,
+                                     typed_update=card.turn_start in semantic_turns):
                 continue
             corrections, confirmations = (), []
             if self.guard_updates and not note:
-                turn = session.turns[card.turn_start].content
                 if (card.turn_start in blocked_turns or any(
                         entry.get("quote") and entry["quote"] in turn for entry in deferred_inputs or ())):
                     continue
@@ -1158,16 +1193,55 @@ class AtomStore:
 _NOTE_MAX_WORDS = 45
 
 
-def _rule_already_covered(item, interpreted):
-    """Keep model-owned slots intact. Distinct assistant list items may share a predicate."""
+def _overlaps_rule(item, atom):
+    start, end = item.start, item.start + len(item.quote)
+    refs = [r for r in atom.get("source_refs") or ()
+            if r.get("session_id") == item.card.session_id and r.get("turn_index") == item.card.turn_start]
+    if refs:
+        return any(r["start"] < end and r["end"] > start for r in refs)
+    quote = atom.get("quote") or ""
+    return not quote or quote in item.quote or item.quote in quote
+
+
+def _separate_statement(item, turn, interpreted):
+    """Require an entire independent sentence, never a list fragment or shared clause."""
+    start, end = item.start, item.start + len(item.quote)
+    left, right = turn[:start].rstrip(" \t"), turn[end:].lstrip(" \t")
+    if (left and left[-1] not in ".!?。！？\r\n") or (
+            right and not re.match(r"[。！？\r\n]|[.!?](?=\s|$)", right)):
+        return False
+    if re.search(r"\b(?:and|or|but|except|unless)\b|[、，；]|以及|或者|除非|(?:而|但|和|与)[我你他她]",
+                 item.quote, re.I):
+        return False
+    return not any(_overlaps_rule(item, atom) for atom in interpreted)
+
+
+def _rule_already_covered(item, interpreted, turn, *, typed_update=False):
+    """Protect model-owned statements while allowing separate, explicit plural facts."""
     card = item.card
     predicate = canonical_predicate(card.predicate)
+    if card.assertion_type != "assistant_statement":
+        same_slot = [a for a in interpreted if canonical_predicate(a["predicate"]) == predicate]
+        if not typed_update and not same_slot:
+            # A different predicate must not strip qualification or transfer a
+            # related person's statement to the user from the very same span.
+            return any((a.get("condition") or a.get("assertion_type", "fact") != "fact"
+                        or a.get("subject", "user") != card.subject or a.get("scope", "personal") != card.scope)
+                       and _overlaps_rule(item, a) for a in interpreted)
+        if (card.assertion_type != "fact" or predicate in UPDATE_PREDICATES or predicate == "cancelled_move"
+                or (card.atom_kind not in {"event", "preference"} and predicate not in {"uses", "plays", "owns"})
+                or not _separate_statement(item, turn, interpreted)):
+            return True
+        for atom in same_slot:
+            if (atom.get("subject", "user") != card.subject
+                    or not same_fact(predicate, card.value, predicate, atom["object"])):
+                continue
+            day = atom.get("date")
+            if not card.event_time or not day or card.event_time.startswith(day):
+                return True
+        return False
     for atom in interpreted:
         same_slot = canonical_predicate(atom["predicate"]) == predicate
-        if card.assertion_type != "assistant_statement":
-            if same_slot:
-                return True
-            continue
         quote = atom.get("quote") or ""
         if (not quote and same_slot) or (quote and (quote in item.quote or item.quote in quote)):
             return True
@@ -1259,7 +1333,8 @@ def _group_cache_key(g: dict, model_cfg=None) -> str:
               ("name", "base_url", "temperature", "max_tokens", "thinking", "extra_body")}
     raw = json.dumps({"pipeline": PIPELINE_VERSION, "group_extraction": GROUP_EXTRACTION_VERSION,
         "grounding": grounding_protocol.GROUNDING_VERSION, "input": asdict(InputConfig()),
-        "prompt": EXTRACT_SYSTEM, "schema": AtomOut.model_json_schema(), "model": config,
+        "prompt": EXTRACT_SYSTEM, "prompt_zh": EXTRACT_SYSTEM_ZH,
+        "schema": AtomOut.model_json_schema(), "model": config,
         "sessions": [[s.session_id, s.date, s.conversation_id,
                       [[t.role, t.content] for t in s.turns],
                       [[c.session_id, c.date, [[t.role, t.content] for t in c.turns]]
