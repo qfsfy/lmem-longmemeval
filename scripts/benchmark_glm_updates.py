@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import benchmark_semantic_updates as bench
-from systems.config import load_env, zhipu_config
+from systems.config import coding_plan_config, load_env
 
 
 def main() -> None:
@@ -31,13 +31,10 @@ def main() -> None:
             parser.error("No selected cases belong to this suite.")
     args.disable_adjudication = False
     load_env()
-    cfg = zhipu_config()
-    if cfg.name != "glm-5.3-flash" or cfg.base_url.rstrip("/") not in (
-        "https://open.bigmodel.cn/api/coding/paas/v4", "https://open.bigmodel.cn/api/paas/v4",
-    ):
-        parser.error("Select glm-5.3-flash at an official BigModel endpoint.")
-    if not cfg.has_key():
-        parser.error("Set ZAI_CODING_KEY in the environment or the working directory's .env file.")
+    try:
+        cfg = coding_plan_config()
+    except ValueError as exc:
+        parser.error(str(exc))
     model = bench.LLMChoice("openai", cfg.name, cfg.base_url, "ENV:" + cfg.api_key_env)
     measured = (
         "src/lmem/llm/client.py", "src/lmem/memory/grounding.py", "src/lmem/memory/schema.py",
@@ -47,7 +44,8 @@ def main() -> None:
     )
     rows = []
     result = {
-        "model": cfg.name, "arm": "structured", "embedding": "none", "workers": args.workers,
+        "model": cfg.name, "endpoint": cfg.base_url, "arm": "structured",
+        "embedding": "none", "workers": args.workers,
         "request_timeout": args.request_timeout, "operation_timeout": args.operation_timeout,
         "source_sha256": {name: hashlib.sha256((bench.ROOT / name).read_bytes()).hexdigest()
                           for name in measured}, "rows": rows,

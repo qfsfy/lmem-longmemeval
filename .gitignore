@@ -43,6 +43,7 @@ deliverables/lmem-clean-*/
 
 # 本地保留但不再发布的资料（评测、回归、答辩与个人素材）
 /tests/*
+!/tests/test_benchmark_routes.py
 !/tests/test_fact_supplement.py
 !/tests/test_fact_tables.py
 !/tests/test_structured_facts.py

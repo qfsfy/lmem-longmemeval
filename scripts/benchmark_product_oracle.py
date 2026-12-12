@@ -53,6 +53,26 @@ def source_hash(root):
     return digest.hexdigest()
 
 
+def check_benchmark_routes(parser, args):
+    # This driver can load older checkouts. Validate before importing their code.
+    coding = "https://open.bigmodel.cn/api/coding/paas/v4"
+
+    def uses(name, reserved):
+        if not name:
+            return False
+        value = os.getenv(name, "").strip()
+        return name.strip().upper() == reserved or bool(value and value == os.getenv(reserved, "").strip())
+
+    for name, url in ((args.api_key_env, args.url),
+                      (args.judge_api_key_env, args.judge_url or args.url)):
+        if uses(name, "ZHIPU_EMBED_KEY"):
+            parser.error("ZHIPU_EMBED_KEY is reserved for embeddings")
+        if uses(name, "ZAI_CODING_KEY") and url.rstrip("/") != coding:
+            parser.error("ZAI_CODING_KEY requires the Coding Plan endpoint")
+    if uses(args.embed_api_key_env, "ZAI_CODING_KEY"):
+        parser.error("ZAI_CODING_KEY cannot be used for embeddings")
+
+
 def use_endpoint(parser, args):
     endpoint = urlsplit(args.url)
     if endpoint.scheme not in ("http", "https") or not endpoint.hostname:
@@ -381,6 +401,7 @@ def main():
                         help="Optional OpenAI-compatible reasoning_effort for first answers only")
     parser.add_argument("--evidence-tokens", type=int)
     args = parser.parse_args()
+    check_benchmark_routes(parser, args)
     root = args.source_root.resolve()
     sys.path[:0] = [str(root / "src"), str(root), str(ROOT)]
     if args.mode in ("snapshot", "snapshot-replay"):

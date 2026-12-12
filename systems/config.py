@@ -51,24 +51,40 @@ def local_config() -> ModelConfig:
     )
 
 
+CODING_BASE_URL = "https://open.bigmodel.cn/api/coding/paas/v4"
+
+
 def zhipu_config() -> ModelConfig:
     """智谱 GLM Coding Plan：flash = 写入抽取/查询分析/默认生成/判分主力。"""
     return ModelConfig(
         name=os.environ.get("ZHIPU_MODEL", "glm-5.3-flash"),
-        base_url=os.environ.get("ZHIPU_BASE_URL",
-                                "https://open.bigmodel.cn/api/coding/paas/v4"),
+        base_url=os.environ.get("ZHIPU_BASE_URL", CODING_BASE_URL),
         api_key_env="ZAI_CODING_KEY",
         temperature=0.0,
         max_tokens=400,
     )
 
 
+def coding_plan_config() -> ModelConfig:
+    """Fail closed when a benchmark specifically requests the Coding Plan."""
+    cfg = zhipu_config()
+    if cfg.base_url.rstrip("/") != CODING_BASE_URL or cfg.api_key_env != "ZAI_CODING_KEY":
+        raise ValueError("Coding Plan 评测只允许使用编程套餐专用端点和 ZAI_CODING_KEY")
+    if cfg.name != "glm-5.3-flash":
+        raise ValueError("本次评测要求 ZHIPU_MODEL 为 glm-5.3-flash")
+    key = (cfg.api_key() or "").strip()
+    if not key:
+        raise ValueError("请设置 ZAI_CODING_KEY")
+    if key == os.environ.get("ZHIPU_EMBED_KEY", "").strip():
+        raise ValueError("生成和嵌入密钥相同，已停止本次评测")
+    return cfg
+
+
 def zhipu_flagship_config() -> ModelConfig:
     """智谱旗舰：难题路由（temporal/multi_session/knowledge_update）。"""
     return ModelConfig(
         name=os.environ.get("ZHIPU_FLAGSHIP_MODEL", "glm-5.3"),
-        base_url=os.environ.get("ZHIPU_BASE_URL",
-                                "https://open.bigmodel.cn/api/coding/paas/v4"),
+        base_url=os.environ.get("ZHIPU_BASE_URL", CODING_BASE_URL),
         api_key_env="ZAI_CODING_KEY",
         temperature=0.0,
         max_tokens=3000,
