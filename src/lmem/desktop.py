@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, urlparse
 from lmem import apiprofiles, autoconfig
 from lmem.protocols import API_EMBED_TIERS
 from lmem.apiprofiles import Profile
+from lmem.ui import answer_from_facts, fact_display, fact_rows
 
 _WEBUI = Path(__file__).resolve().parent / "webui"
 _ASSETS = Path(__file__).resolve().parent / "assets"
@@ -42,7 +43,7 @@ DEMO_TEXT = """2024-01-10 | My name is Xiaoming. I live in Beijing and I work as
 
 2024-05-20 | I finished reading The Three-Body Problem in two weeks. Planning a trip to Japan this summer for the cherry blossoms."""
 
-_TRIAL_NOTE = "周六上午去图书馆取预约的书。"
+_TRIAL_NOTE = "我计划周六上午去图书馆取预约的书。"
 _TRIAL_QUERY = "图书馆"
 
 _CONTENT_TYPES = {
@@ -99,7 +100,7 @@ def offline_trial() -> dict:
 
     with RuntimeConfig(store_path=":memory:").create_memory() as memory:
         note = memory.save_note(_TRIAL_NOTE)
-        hits = memory.search(_TRIAL_QUERY, k=1)
+        hits = fact_rows(memory, _TRIAL_QUERY, limit=1)
         if not hits or hits[0]["id"] != note["id"]:
             raise RuntimeError("未能找回试用笔记")
         return {"query": _TRIAL_QUERY, "result": hits[0]["content"]}
@@ -322,9 +323,12 @@ class State:
                 llm, embed_running = st["llm"], st["embed"]
             except Exception as exc:  # noqa: BLE001 - keep the overview available
                 _log_failure(logging.WARNING, "Desktop memory statistics", exc)
+        configured_derived_only = bool(config and config.memory.derived_only)
+        derived_only = getattr(getattr(mem, "atoms", None), "derived_only", configured_derived_only)
         notice = ""
         if not running:
-            notice = "保存笔记时会启动当前空间。默认可在本地记录和搜索，无需 API 密钥。"
+            notice = ("当前空间仅保存提炼后的事实。启动后可导入会话并检索记忆。" if derived_only
+                      else "保存笔记时会启动当前空间。默认可在本地记录和搜索，无需 API 密钥。")
         elif llm == "mock":
             # P2-8（design §3.10 第 1 条）：配置状态，不是入库失败
             notice = "正在使用离线规则（Mock），可保存和检索记忆。"
@@ -350,7 +354,7 @@ class State:
             "configured_space": configured_space,
             "space_override": self._space_override,
             "persistent": persistent,
-            "derived_only": bool(config and config.memory.derived_only),
+            "derived_only": derived_only, "configured_derived_only": configured_derived_only,
             "sessions": sessions, "by_kind": by_kind,
             "llm": llm, "embed": embed_running, "embed_tier": embed_tier,
             "embedding": {"base_url": self.embedding.get("base_url", ""),
@@ -542,7 +546,7 @@ class State:
             raise InvalidRequest(str(exc)) from exc
         with self.lock:
             memory = self._started_memory()
-            out = memory.answer(question, as_of or None, **axes)
+            out = answer_from_facts(memory, question, as_of or None, **axes)
             self.qa += 1
             out["cards"] = memory.stats()["cards"]
             return out
@@ -602,30 +606,15 @@ class State:
             if mem is None:
                 return {"rows": [], "total": 0, "memory_revision": self.view_revision()}
             total = mem.store.counts()["cards"]
-            if query:
-                hits = mem.search(query, 50, include_invalid=True)
-                rows = [{"id": r["id"], "kind": r["kind"], "date": r["date"],
-                         "session_id": r.get("session_id", ""),
-                         "content": r["content"], "expired": bool(r.get("valid_to")),
-                         "status": r.get("status", "active"),
-                         "access_count": r.get("access_count", 0)}
-                        for r in hits]
-            else:
-                rows = [{"id": c.id, "kind": c.kind, "date": c.valid_from,
-                         "session_id": c.session_id,
-                         "content": c.content, "expired": bool(c.valid_to),
-                         "status": c.card_status,
-                         "access_count": c.access_count}
-                        for c in mem.store.all_cards()[-50:]][::-1]
-            if kind:
-                rows = [r for r in rows if r["kind"] == kind]
+            rows = fact_rows(mem, query, kind)
             return {"rows": rows, "total": total, "space": getattr(mem, "space", "default"),
                     "memory_revision": self.view_revision()}
 
     def delete_card(self, card_id: str) -> dict:
         """删除派生卡及证据链接；原始会话保留，可另行预览会话清除。"""
         with self.lock:
-            return {"ok": self._started_memory().delete_card(card_id), "source_retained": True}
+            memory = self._started_memory()
+            return {"ok": memory.delete_card(card_id), "source_retained": not memory.atoms.derived_only}
 
     def set_validity(self, card_id: str, active: bool) -> dict:
         """P1-3：手动失效/恢复单卡（双时间轴入口）。
@@ -637,9 +626,17 @@ class State:
 
     # ------------------------------------------------------------ 遗忘（REQ-4）
     def forget_preview(self, request: str, request_type: str = "factual") -> dict:
-        """桌面永远先预览（design §8.1）：候选 status/forgotten_at + evidence_span。"""
+        """Show the actual facts affected, without echoing any part of the user's request."""
         with self.lock:
-            return self._started_memory().forget(request, request_type, dry_run=True)
+            memory = self._started_memory()
+            plan = memory.forget(request, request_type, dry_run=True)
+            plan.pop("request", None)
+            for item in plan.get("selected", []):
+                item.pop("evidence_span", None)
+                card = memory.store.get(item["id"])
+                if card and card.kind != "source_excerpt":
+                    item.update(fact_display(card))
+            return plan
 
     def forget_confirm(self, token: str, approved_ids: list | None = None,
                        approval: str = "") -> dict:
@@ -1499,7 +1496,8 @@ def make_handler() -> type:
                     q = _string_field(body, "question").strip()
                     if not q:
                         raise InvalidRequest("问题不能为空")
-                    axes = {key: _string_field(body, key) for key in ("valid_at", "known_at") if key in body}
+                    axes = {key: _string_field(body, key)
+                            for key in ("valid_at", "known_at", "conversation_id") if key in body}
                     self._json(STATE.ask(q, _string_field(body, "as_of"), **axes))
                 elif u.path == "/api/ingest":
                     text = _string_field(body, "text")

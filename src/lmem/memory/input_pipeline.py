@@ -16,7 +16,7 @@ from datetime import date
 
 from .schema import Session, Turn
 
-INPUT_PIPELINE_VERSION = "episodes-v1"
+INPUT_PIPELINE_VERSION = "episodes-v2"
 PIPELINE_VERSION = INPUT_PIPELINE_VERSION
 
 
@@ -181,7 +181,8 @@ def episode_token_count(episode: Episode) -> int:
 
 
 _FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
-_SENTENCE_BOUNDARY = re.compile(r"(?<=[。！？])|(?<=[.!?])(?=\s)")
+_SENTENCE_BOUNDARY = re.compile(r"(?<=[。！？；])(?:[”’」』》]+)?|(?<=[.!?;])(?=\s)")
+_CLAUSE_END = re.compile(r"[，、：,;:](?!\d)|\s+")
 _TOPIC_RE = re.compile(
     r"^(?:另外(?:一件事)?|换个话题|说回|关于另一个|接下来(?:我们)?|"
     r"(?:on another (?:topic|note)|switching (?:topics|gears)|"
@@ -205,7 +206,7 @@ def _structure_ranges(text: str) -> list[tuple[int, int]]:
             return
         start = a
         for match in _SENTENCE_BOUNDARY.finditer(text, a, b):
-            end = match.start()
+            end = match.end()
             if end > start:
                 ranges.append((start, end))
                 start = end
@@ -344,11 +345,13 @@ def build_episodes(session: Session, config: InputConfig | None = None) -> list[
                 if best == start:
                     # Extremely long metadata must not cause a silent drop/loop.
                     raise ValueError("input budget cannot fit one source character and metadata")
-                # Prefer a nearby whitespace break, without losing any characters.
+                # A bounded extraction window is never a stored message. Prefer
+                # natural breaks in CJK as well as whitespace in Latin text.
                 if best < end:
-                    nearby = text.rfind(" ", max(start + 1, best - 80), best)
-                    if nearby > start and nearby - start >= (best - start) // 2:
-                        best = nearby + 1
+                    lower = max(start + (best - start) // 2, best - 96)
+                    nearby = max((m.end() for m in _CLAUSE_END.finditer(text, lower, best)), default=0)
+                    if nearby > start:
+                        best = nearby
                 active = [make_span(start, best)]
                 start = best
                 flush("token_budget")

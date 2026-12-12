@@ -1,0 +1,1182 @@
+{
+  "working_final": {
+    "benchmark": "scoped-working-followups-v1",
+    "settings": {
+      "source_sessions": 24,
+      "evidence_tokens": 512,
+      "excerpt_limit": 6,
+      "excerpt_ranking": "passage",
+      "embedding": "none",
+      "reader": "openai-compatible",
+      "known_at": "2024-10-09",
+      "base_url": "http://127.0.0.1:18431/v1",
+      "model": "qwen3-4b-instruct-2507",
+      "temperature": 0,
+      "max_output_tokens": 400,
+      "request_timeout_s": 45,
+      "operation_timeout_s": 90,
+      "workers": 1
+    },
+    "llama_cpp": {
+      "version": "0.6.0-dev build 11609 fcac19079",
+      "server_sha256": "a3e80f6200d12130a52fed1eb61dfb04d307cd27440c9f5efea7d20d49ecb9f0",
+      "model_sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+      "model_file": "qwen3-4b-instruct-2507-q4km.gguf",
+      "args": "-ngl 99 -c 24576 -fa on -ctk q8_0 -ctv q8_0 --host 127.0.0.1 --port 18431 --threads 6 --parallel 1 --alias qwen3-4b-instruct-2507"
+    },
+    "metric_scope": "Strict normalized target substring and no distractor. All three arms sequential in one benchmark run on one fresh local server. 12 development cases only.",
+    "legacy": "git 8d7f5c2 reference detector and global ranking with no answer focus or typed prompt hints",
+    "stats": {
+      "off": {
+        "queries": 12,
+        "hit_at_1": 2,
+        "hit_at_3": 5,
+        "answer_hits": 2,
+        "target_hits": 2,
+        "distractor_hits": 9,
+        "abstained": 1,
+        "generated": 12,
+        "model_failures": 0,
+        "backend_calls": 13,
+        "completion_tokens": 581
+      },
+      "legacy": {
+        "queries": 12,
+        "hit_at_1": 9,
+        "hit_at_3": 10,
+        "answer_hits": 3,
+        "target_hits": 3,
+        "distractor_hits": 8,
+        "abstained": 1,
+        "generated": 12,
+        "model_failures": 0,
+        "backend_calls": 14,
+        "completion_tokens": 604
+      },
+      "on": {
+        "queries": 12,
+        "hit_at_1": 12,
+        "hit_at_3": 12,
+        "answer_hits": 7,
+        "target_hits": 7,
+        "distractor_hits": 0,
+        "abstained": 4,
+        "generated": 12,
+        "model_failures": 0,
+        "backend_calls": 18,
+        "completion_tokens": 612
+      }
+    },
+    "paired": {
+      "off_to_on": {
+        "gained": [
+          "release-milestone",
+          "visit-cap",
+          "archive-copy",
+          "cn-checkpoint",
+          "cn-delivery-point"
+        ],
+        "lost": [],
+        "two_sided_exact_mcnemar_p": 0.0625
+      },
+      "legacy_to_on": {
+        "gained": [
+          "release-milestone",
+          "visit-cap",
+          "archive-copy",
+          "cn-checkpoint"
+        ],
+        "lost": [],
+        "two_sided_exact_mcnemar_p": 0.125
+      }
+    },
+    "sha256": {
+      "record": "e1bae106e7266d54ad5b2643486fed71f7508e98c7208e16cd938427ad9c4587"
+    }
+  },
+  "working_facts": {
+    "benchmark": "fact-only-working-followups",
+    "settings": {
+      "writer": "mock-rules",
+      "embedding": "none",
+      "model": "qwen3-4b-instruct-2507",
+      "source_excerpts": false,
+      "source_body_reads": 0,
+      "verification": false,
+      "fallback": false,
+      "evidence_tokens": 512,
+      "temperature": 0,
+      "max_output_tokens": 400,
+      "n_ctx": 8192,
+      "workers": 1,
+      "request_timeout_s": 45,
+      "operation_timeout_s": 90
+    },
+    "metrics": {
+      "off": {
+        "queries": 12,
+        "first": 6,
+        "correct": 5,
+        "generated": 12,
+        "target_hit": 7,
+        "distractor_hit": 7,
+        "abstained": 0,
+        "failure": 0,
+        "calls": 12,
+        "backend_errors": 0,
+        "missing_usage": 0,
+        "prompt_tokens": 8454,
+        "completion_tokens": 560,
+        "total_tokens": 9014
+      },
+      "legacy": {
+        "queries": 12,
+        "first": 6,
+        "correct": 5,
+        "generated": 12,
+        "target_hit": 7,
+        "distractor_hit": 7,
+        "abstained": 0,
+        "failure": 0,
+        "calls": 12,
+        "backend_errors": 0,
+        "missing_usage": 0,
+        "prompt_tokens": 8454,
+        "completion_tokens": 562,
+        "total_tokens": 9016
+      },
+      "on": {
+        "queries": 12,
+        "first": 12,
+        "correct": 12,
+        "generated": 12,
+        "target_hit": 12,
+        "distractor_hit": 0,
+        "abstained": 0,
+        "failure": 0,
+        "calls": 12,
+        "backend_errors": 0,
+        "missing_usage": 0,
+        "prompt_tokens": 8167,
+        "completion_tokens": 511,
+        "total_tokens": 8678
+      }
+    },
+    "paired": {
+      "off": {
+        "gained": 7,
+        "lost": 0,
+        "two_sided_exact_mcnemar_p": 0.015625
+      },
+      "legacy": {
+        "gained": 7,
+        "lost": 0,
+        "two_sided_exact_mcnemar_p": 0.015625
+      }
+    },
+    "answers_sha256": "40ad1e0a76cbcdd0a08ba7521dbbd10573f0a47bd8a46c1fb7cb062aaa87b563"
+  },
+  "scope": "Frozen reader input, first-source-turn proxy. Excludes regenerated extraction and live dense retrieval.",
+  "manifest_sha256": "d2ae8f3f9b849b4e7432eb4f430a5a8306e3f96e94492ee27e2e737bee1ae21c",
+  "evidence_sha256": "9129776e8fdbec74c9e60179bac1a4b04bff48ae305e4dfb3b58425a2915dc15",
+  "data_sha256": "821a2034d219ab45846873dd14c14f12cfe7776e73527a483f9dac095d38620c",
+  "ranker_sha256": "e9fd802c6c67dbfceac3afb946fbd21f63ad1fc311d06cc956be98f1df63d2c2",
+  "prompts_sha256": "b75de16e1f8f937ac45048f43327e255b322d8ee020c124347f25ecf36493e33",
+  "split_seed": "lmem-typed-v2/",
+  "facts": {
+    "dev": {
+      "questions": 100,
+      "cards": 931,
+      "nonempty": 99,
+      "gold_turns": 184,
+      "arms": {
+        "off": {
+          "first_hits": 51,
+          "top3": 108,
+          "top8": 149,
+          "available": 156,
+          "changed": 0,
+          "mrr": 0.638524
+        },
+        "legacy": {
+          "first_hits": 53,
+          "top3": 109,
+          "top8": 149,
+          "available": 156,
+          "changed": 54,
+          "mrr": 0.654095
+        },
+        "typed": {
+          "first_hits": 62,
+          "top3": 121,
+          "top8": 149,
+          "available": 156,
+          "changed": 71,
+          "mrr": 0.706107
+        }
+      },
+      "paired_first": {
+        "off": {
+          "gains": 14,
+          "losses": 3,
+          "p": 0.012725830078125
+        },
+        "legacy": {
+          "gains": 12,
+          "losses": 3,
+          "p": 0.03515625
+        }
+      }
+    },
+    "holdout": {
+      "questions": 400,
+      "cards": 3514,
+      "nonempty": 390,
+      "gold_turns": 712,
+      "arms": {
+        "off": {
+          "first_hits": 216,
+          "top3": 422,
+          "top8": 584,
+          "available": 612,
+          "changed": 0,
+          "mrr": 0.654259
+        },
+        "legacy": {
+          "first_hits": 224,
+          "top3": 434,
+          "top8": 585,
+          "available": 612,
+          "changed": 221,
+          "mrr": 0.66983
+        },
+        "typed": {
+          "first_hits": 261,
+          "top3": 470,
+          "top8": 584,
+          "available": 612,
+          "changed": 274,
+          "mrr": 0.732039
+        }
+      },
+      "paired_first": {
+        "off": {
+          "gains": 60,
+          "losses": 15,
+          "p": 1.5877990745379465e-07
+        },
+        "legacy": {
+          "gains": 51,
+          "losses": 14,
+          "p": 4.47522484948754e-06
+        }
+      }
+    },
+    "all": {
+      "questions": 500,
+      "cards": 4445,
+      "nonempty": 489,
+      "gold_turns": 896,
+      "arms": {
+        "off": {
+          "first_hits": 267,
+          "top3": 530,
+          "top8": 733,
+          "available": 768,
+          "changed": 0,
+          "mrr": 0.651112
+        },
+        "legacy": {
+          "first_hits": 277,
+          "top3": 543,
+          "top8": 734,
+          "available": 768,
+          "changed": 275,
+          "mrr": 0.666683
+        },
+        "typed": {
+          "first_hits": 323,
+          "top3": 591,
+          "top8": 733,
+          "available": 768,
+          "changed": 345,
+          "mrr": 0.726852
+        }
+      },
+      "paired_first": {
+        "off": {
+          "gains": 74,
+          "losses": 18,
+          "p": 3.101449556521141e-09
+        },
+        "legacy": {
+          "gains": 63,
+          "losses": 17,
+          "p": 2.2661405044675457e-07
+        }
+      }
+    }
+  },
+  "historical_packet": {
+    "dev": {
+      "questions": 100,
+      "cards": 4133,
+      "nonempty": 100,
+      "gold_turns": 184,
+      "arms": {
+        "off": {
+          "first_hits": 63,
+          "top3": 118,
+          "top8": 148,
+          "available": 182,
+          "changed": 0,
+          "mrr": 0.743687
+        },
+        "legacy": {
+          "first_hits": 54,
+          "top3": 112,
+          "top8": 142,
+          "available": 182,
+          "changed": 72,
+          "mrr": 0.693284
+        },
+        "typed": {
+          "first_hits": 66,
+          "top3": 118,
+          "top8": 148,
+          "available": 182,
+          "changed": 48,
+          "mrr": 0.757854
+        }
+      },
+      "paired_first": {
+        "off": {
+          "gains": 3,
+          "losses": 0,
+          "p": 0.25
+        },
+        "legacy": {
+          "gains": 13,
+          "losses": 1,
+          "p": 0.0018310546875
+        }
+      }
+    },
+    "holdout": {
+      "questions": 400,
+      "cards": 15520,
+      "nonempty": 400,
+      "gold_turns": 712,
+      "arms": {
+        "off": {
+          "first_hits": 271,
+          "top3": 453,
+          "top8": 576,
+          "available": 697,
+          "changed": 0,
+          "mrr": 0.774412
+        },
+        "legacy": {
+          "first_hits": 253,
+          "top3": 434,
+          "top8": 563,
+          "available": 697,
+          "changed": 304,
+          "mrr": 0.747688
+        },
+        "typed": {
+          "first_hits": 273,
+          "top3": 465,
+          "top8": 576,
+          "available": 697,
+          "changed": 196,
+          "mrr": 0.78062
+        }
+      },
+      "paired_first": {
+        "off": {
+          "gains": 7,
+          "losses": 5,
+          "p": 0.7744140625
+        },
+        "legacy": {
+          "gains": 27,
+          "losses": 7,
+          "p": 0.0008213953115046024
+        }
+      }
+    },
+    "all": {
+      "questions": 500,
+      "cards": 19653,
+      "nonempty": 500,
+      "gold_turns": 896,
+      "arms": {
+        "off": {
+          "first_hits": 334,
+          "top3": 571,
+          "top8": 724,
+          "available": 879,
+          "changed": 0,
+          "mrr": 0.768267
+        },
+        "legacy": {
+          "first_hits": 307,
+          "top3": 546,
+          "top8": 705,
+          "available": 879,
+          "changed": 376,
+          "mrr": 0.736807
+        },
+        "typed": {
+          "first_hits": 339,
+          "top3": 583,
+          "top8": 724,
+          "available": 879,
+          "changed": 244,
+          "mrr": 0.776067
+        }
+      },
+      "paired_first": {
+        "off": {
+          "gains": 10,
+          "losses": 5,
+          "p": 0.3017578125
+        },
+        "legacy": {
+          "gains": 40,
+          "losses": 8,
+          "p": 3.305266709219268e-06
+        }
+      }
+    }
+  },
+  "previous_wheel": {
+    "wheel_sha256": "dfe9b2825cdb7c50f1462cf8a972e13b67a9ab297cae2120cf4ff15b03e221db",
+    "facts": {
+      "dev": {
+        "first_hits": 53,
+        "top3": 108,
+        "top8": 149,
+        "available": 156,
+        "changed": 13,
+        "mrr": 0.651857
+      },
+      "holdout": {
+        "first_hits": 221,
+        "top3": 427,
+        "top8": 584,
+        "available": 612,
+        "changed": 50,
+        "mrr": 0.665301
+      },
+      "all": {
+        "first_hits": 274,
+        "top3": 535,
+        "top8": 733,
+        "available": 768,
+        "changed": 63,
+        "mrr": 0.662612
+      },
+      "holdout_paired": {
+        "gains": 54,
+        "losses": 14,
+        "p": 1.109725672785106e-06
+      }
+    },
+    "historical_packet": {
+      "dev": {
+        "first_hits": 62,
+        "top3": 118,
+        "top8": 148,
+        "available": 182,
+        "changed": 5,
+        "mrr": 0.73702
+      },
+      "holdout": {
+        "first_hits": 272,
+        "top3": 453,
+        "top8": 576,
+        "available": 697,
+        "changed": 11,
+        "mrr": 0.775662
+      },
+      "all": {
+        "first_hits": 334,
+        "top3": 571,
+        "top8": 724,
+        "available": 879,
+        "changed": 16,
+        "mrr": 0.767933
+      },
+      "holdout_paired": {
+        "gains": 6,
+        "losses": 5,
+        "p": 1.0
+      }
+    }
+  },
+  "readers": {
+    "model": "qwen3-4b-instruct-2507",
+    "temperature": 0,
+    "max_tokens": 400,
+    "context": 8192,
+    "judge": "same local reader, LongMemEval yes/no prompts",
+    "single_pass": true,
+    "archive_excerpts": false,
+    "initial_rank_only": {
+      "reads": 124,
+      "grades": 79,
+      "all": {
+        "n": 60,
+        "arms": {
+          "off": {
+            "passed": 29,
+            "abstained": 18,
+            "invalid": 0
+          },
+          "legacy": {
+            "passed": 29,
+            "abstained": 19,
+            "invalid": 0
+          },
+          "typed": {
+            "passed": 27,
+            "abstained": 21,
+            "invalid": 0
+          }
+        },
+        "paired": {
+          "off": {
+            "gains": 2,
+            "losses": 4,
+            "p": 0.6875
+          },
+          "legacy": {
+            "gains": 3,
+            "losses": 5,
+            "p": 0.7265625
+          }
+        }
+      },
+      "answerable": {
+        "n": 48,
+        "arms": {
+          "off": {
+            "passed": 22,
+            "abstained": 13,
+            "invalid": 0
+          },
+          "legacy": {
+            "passed": 22,
+            "abstained": 14,
+            "invalid": 0
+          },
+          "typed": {
+            "passed": 20,
+            "abstained": 15,
+            "invalid": 0
+          }
+        },
+        "paired": {
+          "off": {
+            "gains": 1,
+            "losses": 3,
+            "p": 0.625
+          },
+          "legacy": {
+            "gains": 2,
+            "losses": 4,
+            "p": 0.6875
+          }
+        }
+      },
+      "abstention": {
+        "n": 12,
+        "arms": {
+          "off": {
+            "passed": 7,
+            "abstained": 5,
+            "invalid": 0
+          },
+          "legacy": {
+            "passed": 7,
+            "abstained": 5,
+            "invalid": 0
+          },
+          "typed": {
+            "passed": 7,
+            "abstained": 6,
+            "invalid": 0
+          }
+        },
+        "paired": {
+          "off": {
+            "gains": 1,
+            "losses": 1,
+            "p": 1.0
+          },
+          "legacy": {
+            "gains": 1,
+            "losses": 1,
+            "p": 1.0
+          }
+        }
+      },
+      "sha256": "674a6cee21f2a7e632a0d06e2f15bdffd5aa36cc56de133faa2636085c332bfb",
+      "stop_reasons": {
+        "stop": 124
+      },
+      "parse_errors": 0,
+      "usage": {
+        "prompt_tokens": 139535,
+        "completion_tokens": 6482
+      }
+    },
+    "remaining_with_typed_hints": {
+      "reads": 784,
+      "grades": 487,
+      "all": {
+        "n": 340,
+        "arms": {
+          "off": {
+            "passed": 156,
+            "abstained": 96,
+            "invalid": 0
+          },
+          "legacy": {
+            "passed": 154,
+            "abstained": 92,
+            "invalid": 0
+          },
+          "typed": {
+            "passed": 157,
+            "abstained": 90,
+            "invalid": 0
+          }
+        },
+        "paired": {
+          "off": {
+            "gains": 20,
+            "losses": 19,
+            "p": 1.0
+          },
+          "legacy": {
+            "gains": 19,
+            "losses": 16,
+            "p": 0.7358788008568808
+          }
+        }
+      },
+      "answerable": {
+        "n": 328,
+        "arms": {
+          "off": {
+            "passed": 147,
+            "abstained": 88,
+            "invalid": 0
+          },
+          "legacy": {
+            "passed": 147,
+            "abstained": 85,
+            "invalid": 0
+          },
+          "typed": {
+            "passed": 149,
+            "abstained": 84,
+            "invalid": 0
+          }
+        },
+        "paired": {
+          "off": {
+            "gains": 19,
+            "losses": 17,
+            "p": 0.8679394004284404
+          },
+          "legacy": {
+            "gains": 18,
+            "losses": 16,
+            "p": 0.8641662404406816
+          }
+        }
+      },
+      "abstention": {
+        "n": 12,
+        "arms": {
+          "off": {
+            "passed": 9,
+            "abstained": 8,
+            "invalid": 0
+          },
+          "legacy": {
+            "passed": 7,
+            "abstained": 7,
+            "invalid": 0
+          },
+          "typed": {
+            "passed": 8,
+            "abstained": 6,
+            "invalid": 0
+          }
+        },
+        "paired": {
+          "off": {
+            "gains": 1,
+            "losses": 2,
+            "p": 1.0
+          },
+          "legacy": {
+            "gains": 1,
+            "losses": 0,
+            "p": 1.0
+          }
+        }
+      },
+      "sha256": "8b1f41c6c54e77ff6beb01610420e837e4f6e7cf7c46242ae4376e3461a8b33a",
+      "stop_reasons": {
+        "stop": 784
+      },
+      "parse_errors": 0,
+      "usage": {
+        "prompt_tokens": 862970,
+        "completion_tokens": 45704
+      }
+    },
+    "logical_usage_by_arm": {
+      "off": {
+        "prompt_tokens": 364852,
+        "completion_tokens": 19033
+      },
+      "legacy": {
+        "prompt_tokens": 364852,
+        "completion_tokens": 19347
+      },
+      "typed": {
+        "prompt_tokens": 366493,
+        "completion_tokens": 19496
+      }
+    },
+    "by_type_columns": [
+      "n",
+      "off_passed",
+      "legacy_passed",
+      "typed_passed"
+    ],
+    "by_type": {
+      "abstention": [
+        12,
+        9,
+        7,
+        8
+      ],
+      "knowledge-update": [
+        47,
+        28,
+        29,
+        28
+      ],
+      "multi-session": [
+        87,
+        24,
+        23,
+        24
+      ],
+      "single-session-assistant": [
+        38,
+        5,
+        5,
+        5
+      ],
+      "single-session-preference": [
+        13,
+        10,
+        10,
+        13
+      ],
+      "single-session-user": [
+        46,
+        40,
+        40,
+        39
+      ],
+      "temporal-reasoning": [
+        97,
+        40,
+        40,
+        40
+      ]
+    },
+    "blind_review": {
+      "total": 340,
+      "differing": 123,
+      "choices": 270,
+      "agreement": 269,
+      "paired": {
+        "a": {
+          "legacy": {
+            "gains": 18,
+            "losses": 15,
+            "p": 0.7283324808813632
+          },
+          "off": {
+            "gains": 19,
+            "losses": 17,
+            "p": 0.8679394004284404
+          }
+        },
+        "b": {
+          "legacy": {
+            "gains": 17,
+            "losses": 15,
+            "p": 0.860050065908581
+          },
+          "off": {
+            "gains": 18,
+            "losses": 17,
+            "p": 1.0
+          }
+        }
+      }
+    }
+  },
+  "working": {
+    "benchmark": "scoped-working-followups-v1",
+    "settings": {
+      "source_sessions": 24,
+      "evidence_tokens": 512,
+      "excerpt_limit": 6,
+      "excerpt_ranking": "passage",
+      "embedding": "none",
+      "reader": "openai-compatible",
+      "known_at": "2024-10-09",
+      "base_url": "http://127.0.0.1:18431/v1",
+      "model": "qwen3-4b-instruct-2507",
+      "temperature": 0,
+      "max_output_tokens": 400,
+      "request_timeout_s": 45,
+      "operation_timeout_s": 90,
+      "workers": 1
+    },
+    "historical_baseline": "2026-11-25",
+    "replay": "2026-12-12",
+    "llama_cpp": {
+      "version": "0.6.0-dev build 11609 fcac19079",
+      "server_sha256": "a3e80f6200d12130a52fed1eb61dfb04d307cd27440c9f5efea7d20d49ecb9f0",
+      "model_sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+      "model_file": "qwen3-4b-instruct-2507-q4km.gguf",
+      "args": "-ngl 99 -c 24576 -fa on -ctk q8_0 -ctv q8_0 --host 127.0.0.1 --port 18431 --threads 6 --parallel 1 --alias qwen3-4b-instruct-2507"
+    },
+    "sha256": {
+      "working-local12.json": "e411ea5d59b94d5a3b0dfb2e6f06995d6e979bb749f9d72cf98789675bf1d227",
+      "working-legacy12.json": "12648914b70f02429630ae709d40703673ac128622d772717c92a57f3a5d9180",
+      "working-focus12.json": "e10f27b4235dbeeafcc4de724200ad91a279f0025993cda39d21aadee7b2a99c"
+    },
+    "metrics": {
+      "historical_off": {
+        "first": 2,
+        "top3": 5,
+        "answer": 2,
+        "distractor": 9,
+        "abstained": 1,
+        "calls": 14,
+        "completion_tokens": 604
+      },
+      "historical_typed": {
+        "first": 9,
+        "top3": 10,
+        "answer": 4,
+        "distractor": 7,
+        "abstained": 1,
+        "calls": 14,
+        "completion_tokens": 604
+      },
+      "off": {
+        "first": 2,
+        "top3": 5,
+        "answer": 2,
+        "distractor": 9,
+        "abstained": 1,
+        "calls": 13,
+        "completion_tokens": 581
+      },
+      "legacy": {
+        "first": 9,
+        "top3": 10,
+        "answer": 3,
+        "distractor": 8,
+        "abstained": 1,
+        "calls": 14,
+        "completion_tokens": 604
+      },
+      "rank_only": {
+        "first": 12,
+        "top3": 12,
+        "answer": 4,
+        "distractor": 7,
+        "abstained": 1,
+        "calls": 14,
+        "completion_tokens": 598
+      },
+      "focus": {
+        "first": 12,
+        "top3": 12,
+        "answer": 7,
+        "distractor": 0,
+        "abstained": 4,
+        "calls": 17,
+        "completion_tokens": 590
+      }
+    },
+    "paired": {
+      "off_to_focus": {
+        "gained": [
+          "release-milestone",
+          "visit-cap",
+          "archive-copy",
+          "cn-checkpoint",
+          "cn-delivery-point"
+        ],
+        "lost": [],
+        "two_sided_exact_mcnemar_p": 0.0625
+      },
+      "legacy_to_focus": {
+        "gained": [
+          "release-milestone",
+          "visit-cap",
+          "archive-copy",
+          "cn-checkpoint"
+        ],
+        "lost": [],
+        "two_sided_exact_mcnemar_p": 0.125
+      },
+      "rank_only_to_focus": {
+        "gained": [
+          "release-milestone",
+          "visit-cap",
+          "cn-checkpoint"
+        ],
+        "lost": [],
+        "two_sided_exact_mcnemar_p": 0.25
+      },
+      "historical_typed_to_focus": {
+        "gained": [
+          "release-milestone",
+          "archive-copy",
+          "cn-checkpoint"
+        ],
+        "lost": [],
+        "two_sided_exact_mcnemar_p": 0.25
+      }
+    },
+    "limitations": [
+      "Historical comparison uses the recorded settings. Historic server build and weights have no verified matching hashes.",
+      "The off, legacy and rank-only replays shared one process. The focus replay used a fresh process with identical local model, server binary and flags.",
+      "Legacy used the original git revision functions before focus_working_answer existed. Future replay of legacy must also replace focus_working_answer with an identity function.",
+      "12 handwritten development cases only. The exact phrase score counts The room was Juniper. as a miss for Room Juniper."
+    ]
+  },
+  "bm25": {
+    "search": {
+      "questions": 400,
+      "cards": 3514,
+      "nonempty": 390,
+      "gold_turns": 712,
+      "arms": {
+        "off": {
+          "first_hits": 234,
+          "top3": 426,
+          "top8": 553,
+          "available": 553,
+          "changed": 0,
+          "mrr": 0.679381
+        },
+        "legacy": {
+          "first_hits": 222,
+          "top3": 427,
+          "top8": 553,
+          "available": 553,
+          "changed": 158,
+          "mrr": 0.662714
+        },
+        "typed": {
+          "first_hits": 254,
+          "top3": 446,
+          "top8": 553,
+          "available": 553,
+          "changed": 231,
+          "mrr": 0.710899
+        }
+      },
+      "paired_first": {
+        "off": {
+          "gains": 30,
+          "losses": 10,
+          "p": 0.0022214337732293643
+        },
+        "legacy": {
+          "gains": 41,
+          "losses": 9,
+          "p": 5.614100093254137e-06
+        }
+      }
+    },
+    "answer_evidence": {
+      "questions": 400,
+      "cards": 3514,
+      "nonempty": 390,
+      "gold_turns": 712,
+      "arms": {
+        "off": {
+          "first_hits": 186,
+          "top3": 372,
+          "top8": 550,
+          "available": 596,
+          "changed": 0,
+          "mrr": 0.596481
+        },
+        "legacy": {
+          "first_hits": 195,
+          "top3": 380,
+          "top8": 549,
+          "available": 596,
+          "changed": 205,
+          "mrr": 0.611064
+        },
+        "typed": {
+          "first_hits": 242,
+          "top3": 438,
+          "top8": 550,
+          "available": 596,
+          "changed": 282,
+          "mrr": 0.691669
+        }
+      },
+      "paired_first": {
+        "off": {
+          "gains": 65,
+          "losses": 9,
+          "p": 1.3509940352772296e-11
+        },
+        "legacy": {
+          "gains": 55,
+          "losses": 8,
+          "p": 9.761673086614714e-10
+        }
+      }
+    }
+  },
+  "offline_rules": [
+    {
+      "source_excerpts": false,
+      "evidence_tokens": 2400,
+      "reader": "mock",
+      "embedding": "none",
+      "questions": 500,
+      "gold_turns": 896,
+      "cards": 894,
+      "card_gold_available": 57,
+      "questions_with_card_gold": 54,
+      "arms": {
+        "off": {
+          "search_changed": 0,
+          "search_set_changed": 0,
+          "search_first_hits": 36,
+          "search_first_gained": 0,
+          "search_first_lost": 0,
+          "search_gold": 47,
+          "evidence_changed": 0,
+          "evidence_set_changed": 0,
+          "evidence_first_hits": 35,
+          "evidence_first_gained": 0,
+          "evidence_first_lost": 0,
+          "evidence_gold": 50
+        },
+        "legacy": {
+          "search_changed": 22,
+          "search_set_changed": 0,
+          "search_first_hits": 29,
+          "search_first_gained": 0,
+          "search_first_lost": 7,
+          "search_gold": 47,
+          "evidence_changed": 24,
+          "evidence_set_changed": 0,
+          "evidence_first_hits": 29,
+          "evidence_first_gained": 1,
+          "evidence_first_lost": 7,
+          "evidence_gold": 50
+        },
+        "local": {
+          "search_changed": 28,
+          "search_set_changed": 0,
+          "search_first_hits": 38,
+          "search_first_gained": 2,
+          "search_first_lost": 0,
+          "search_gold": 47,
+          "evidence_changed": 43,
+          "evidence_set_changed": 0,
+          "evidence_first_hits": 38,
+          "evidence_first_gained": 3,
+          "evidence_first_lost": 0,
+          "evidence_gold": 50
+        }
+      },
+      "sha256": "821a2034d219ab45846873dd14c14f12cfe7776e73527a483f9dac095d38620c"
+    },
+    {
+      "source_excerpts": true,
+      "evidence_tokens": 2400,
+      "reader": "mock",
+      "embedding": "none",
+      "questions": 500,
+      "gold_turns": 896,
+      "cards": 894,
+      "card_gold_available": 57,
+      "questions_with_card_gold": 54,
+      "arms": {
+        "off": {
+          "search_changed": 0,
+          "search_set_changed": 0,
+          "search_first_hits": 206,
+          "search_first_gained": 0,
+          "search_first_lost": 0,
+          "search_gold": 764,
+          "evidence_changed": 0,
+          "evidence_set_changed": 0,
+          "evidence_first_hits": 202,
+          "evidence_first_gained": 0,
+          "evidence_first_lost": 0,
+          "evidence_gold": 819
+        },
+        "legacy": {
+          "search_changed": 86,
+          "search_set_changed": 5,
+          "search_first_hits": 234,
+          "search_first_gained": 32,
+          "search_first_lost": 4,
+          "search_gold": 764,
+          "evidence_changed": 107,
+          "evidence_set_changed": 0,
+          "evidence_first_hits": 233,
+          "evidence_first_gained": 35,
+          "evidence_first_lost": 4,
+          "evidence_gold": 819
+        },
+        "local": {
+          "search_changed": 436,
+          "search_set_changed": 0,
+          "search_first_hits": 319,
+          "search_first_gained": 128,
+          "search_first_lost": 15,
+          "search_gold": 764,
+          "evidence_changed": 437,
+          "evidence_set_changed": 0,
+          "evidence_first_hits": 318,
+          "evidence_first_gained": 132,
+          "evidence_first_lost": 16,
+          "evidence_gold": 819
+        }
+      },
+      "sha256": "821a2034d219ab45846873dd14c14f12cfe7776e73527a483f9dac095d38620c"
+    }
+  ]
+}

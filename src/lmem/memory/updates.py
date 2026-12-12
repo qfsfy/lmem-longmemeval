@@ -24,9 +24,9 @@ _CHANGE = re.compile(
     r"|(?:已经|刚|已)搬到|搬到[^。！？!?，,\n]+了|(?:现在|目前|如今)(?:我)?(?:住|在|是|做|有|重)|现居|换了工作|入职了|涨到|降到", re.I)
 _RESIDENCE = re.compile(
     r"\b(?:i\s+(?:(?:now|currently)\s+)?(?:live|am living|moved|relocated)\s+(?:in|to))"
-    r"\s+(?P<en>[a-z][^.,!?;\n，。！？；]{0,79})"
+    r"\s+(?P<en>[a-z][^.,!?;\n，。！？；]{0,79})(?=$|[.,!?;\n，。！？；])"
     r"|(?:我(?:现在|目前|已经|刚|已|也许|可能|大概|好像)?|(?:现在|目前)我?)(?:住在?|搬到|现居)"
-    r"\s*(?P<zh>[^.,!?;\n，。！？；]{1,48})", re.I)
+    r"\s*(?P<zh>[^.,!?;\n，。！？；]{1,48})(?=$|[.,!?;\n，。！？；])", re.I)
 # A comma can introduce a geographic qualifier or a new clause/correction.
 # Keep bounded place-like phrases before a boundary, without consuming a new claim.
 _PLACE_QUALIFIER = re.compile(

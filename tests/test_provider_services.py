@@ -80,6 +80,25 @@ def test_catalog_and_health_preserve_gateway_prefix(services, protocol, base_pat
     assert calls[-1][3][body_field]
 
 
+@pytest.mark.parametrize("protocol", ["openai", "openai_responses"])
+def test_openai_catalog_fallback_is_shared_and_only_for_missing_routes(services, protocol):
+    base, routes, calls = services
+    routes["/models"] = (200, {"data": [{"id": "chat-b"}, {"id": "chat-a"}, {"id": "chat-b"}]})
+    result = discover_models(protocol, base, "explicit")
+    assert result["ok"] and result["models"] == ["chat-a", "chat-b"]
+    assert [c[:2] for c in calls] == [("GET", "/v1/models"), ("GET", "/models")]
+    assert all(c[2]["Authorization"] == "Bearer explicit" for c in calls)
+
+    calls.clear()
+    routes["/v1/models"] = (401, {"error": "unauthorized"})
+    assert discover_models(protocol, base, "explicit")["status"] == "auth_error"
+    assert [c[1] for c in calls] == ["/v1/models"]
+
+    calls.clear()
+    assert discover_models(protocol, base + "/private/v1", "explicit")["status"] == "unsupported"
+    assert [c[1] for c in calls] == ["/private/v1/models"]
+
+
 def test_openai_reasoning_health_retry(services):
     base, routes, calls = services
     routes["/v1/chat/completions"] = lambda req: (

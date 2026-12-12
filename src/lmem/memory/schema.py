@@ -33,7 +33,7 @@ CARD_COLUMNS = (
     "turn_start", "turn_end", "confidence", "version", "superseded_by",
     "last_accessed", "access_count", "utility", "forget_request_id", "forgotten_at",
     "scope", "assertion_type", "time_precision", "event_time", "condition", "corrected_by",
-    "retrieval_count", "use_count",
+    "retrieval_count", "use_count", "atom_kind",
 )
 
 
@@ -211,6 +211,8 @@ class MemoryCard:
     corrected_by: str = ""
     retrieval_count: int = 0
     use_count: int = 0
+    # Extractor subtype. Keep kind stable for storage, deduplication and visibility.
+    atom_kind: str = ""
 
     # ------------------------------------------------------------ 状态派生
     @property
@@ -279,7 +281,7 @@ class MemoryCard:
             self.superseded_by, self.last_accessed, self.access_count,
             self.utility, self.forget_request_id, self.forgotten_at,
             self.scope, self.assertion_type, self.time_precision, self.event_time, self.condition,
-            self.corrected_by, self.retrieval_count, self.use_count,
+            self.corrected_by, self.retrieval_count, self.use_count, self.atom_kind,
         )
 
     @classmethod
@@ -300,6 +302,7 @@ class MemoryCard:
             corrected_by=(r[25] or "") if len(r) > 25 else "",
             retrieval_count=(r[26] or 0) if len(r) > 26 else 0,
             use_count=(r[27] or 0) if len(r) > 27 else 0,
+            atom_kind=(r[28] or "") if len(r) > 28 else "",
         )
 
     def brief(self, cite: int | None = None) -> dict:

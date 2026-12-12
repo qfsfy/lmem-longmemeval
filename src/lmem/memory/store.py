@@ -30,6 +30,7 @@ from . import bitemporal
 from .schema import (CARD_COLUMNS, PREDICATE_ALIASES, MemoryCard, canonical_predicate, current_interval_status,
                      normalize_card_dates, legacy_tombstone_match, card_fact_key)
 from .strength import DecayConfig, rerank_in_place, utility_ema
+from .source_archive import SourceRetentionConflict, archive_path, is_attached, reopen_archive
 from .timebase import normalize_day, query_dates, today_iso
 from ..textutils import tokenize
 
@@ -39,7 +40,8 @@ CREATE TABLE IF NOT EXISTS cards(
   valid_from TEXT, valid_to TEXT, observed_at TEXT, session_id TEXT,
   turn_start INTEGER, turn_end INTEGER, confidence REAL, version INTEGER, superseded_by TEXT,
   last_accessed TEXT DEFAULT '', access_count INTEGER DEFAULT 0, utility REAL,
-  forget_request_id TEXT, forgotten_at TEXT, corrected_by TEXT NOT NULL DEFAULT ''
+  forget_request_id TEXT, forgotten_at TEXT, corrected_by TEXT NOT NULL DEFAULT '',
+  atom_kind TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS sessions(
   session_id TEXT PRIMARY KEY, date TEXT, n_turns INTEGER
@@ -47,6 +49,9 @@ CREATE TABLE IF NOT EXISTS sessions(
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS source_storage_mode(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1), derived_only INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS source_archive_binding(
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1), archive_id TEXT NOT NULL, ready INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS forget_requests(
   request_id TEXT PRIMARY KEY, request_sha256 TEXT, request_len INTEGER,
@@ -119,6 +124,7 @@ _ADDED_COLUMNS = {
     "event_time": "TEXT DEFAULT ''",
     "condition": "TEXT DEFAULT ''",
     "corrected_by": "TEXT NOT NULL DEFAULT ''",
+    "atom_kind": "TEXT NOT NULL DEFAULT ''",
 }
 
 _SELECT_COLS = ", ".join(CARD_COLUMNS)
@@ -219,7 +225,10 @@ class MemoryStore:
         self.space = validate_space(space)
         self.base_path = str(path) if str(path) == ":memory:" else str(Path(path).expanduser().resolve())
         self.path = path = resolve_space_store(self.base_path, self.space)
+        self.archive_path = archive_path(path)
         if path != ":memory:":
+            if not Path(path).exists() and Path(self.archive_path).exists():
+                raise SourceRetentionConflict("缺少原文归档对应的记忆主库，请恢复同一份备份")
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         # check_same_thread=False：并行评测时建库在主线程、答题在工作线程。
         # Bug1③ 修复：sqlite3 连接不允许语句级并发（隐式事务与手工
@@ -236,11 +245,18 @@ class MemoryStore:
             # Bug1② 修复：首启/迁移窗口的建表要写锁，外部进程（监听写入风暴）
             # 持锁时不再裸抛 OperationalError 杀死 MCP main()，有界重试至锁释放。
             def _init_schema() -> None:
+                if self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='archive_identity'").fetchone():
+                    raise SourceRetentionConflict("当前路径是原文归档，请选择对应的记忆主库")
                 self.conn.execute("PRAGMA journal_mode=WAL")
                 self.conn.executescript(_DDL)
                 self._migrate()
                 self.conn.executescript(_INDEX_DDL)
-            _retry_on_locked(_init_schema)
+                reopen_archive(self)
+            try:
+                _retry_on_locked(_init_schema)
+            except BaseException:
+                self.conn.close()
+                raise
         else:
             self.conn.executescript(_DDL)
             self._migrate()
@@ -435,6 +451,10 @@ class MemoryStore:
                 yield
             else:
                 with self.conn:
+                    # Reserve main and the attached archive in the same order,
+                    # including for writes that only affect pending_inputs.
+                    if not self.conn.in_transaction:
+                        self.conn.execute("BEGIN IMMEDIATE")
                     yield
 
     def write_txn(self, fn):
@@ -588,18 +608,25 @@ class MemoryStore:
     def reset(self) -> None:
         """全清（design §2.4）：按 sqlite_master 实际存在的表清空
         （atom_meta 由原子层建可能缺失），单事务、失败向上抛。"""
-        with self._lock:
+        def clear():
+            if self.conn.execute("SELECT 1 FROM source_archive_binding WHERE ready=0").fetchone():
+                raise SourceRetentionConflict("原文归档升级尚未完成，请先启动记忆系统")
+            if not is_attached(self.conn):
+                reopen_archive(self)
+            if is_attached(self.conn):
+                for t in ("source_messages", "pending_inputs", "legacy_cards"):
+                    self.conn.execute(f"DELETE FROM archive.{t}")
             tables = {r[0] for r in self.conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            with self.conn:
-                for t in ("cards", "sessions", "meta", "atom_meta",
-                          "forget_requests", "forget_items", "forget_plans",
-                          "forget_tombstones", "source_messages", "source_spans",
-                          "source_episodes", "memory_evidence", "pending_inputs",
-                          "source_revisions", "source_heads", "source_episode_attempts",
-                          "source_forget_barriers", "source_retries"):
-                    if t in tables:
-                        self.conn.execute(f"DELETE FROM {t}")
+            for t in ("cards", "sessions", "meta", "atom_meta",
+                      "forget_requests", "forget_items", "forget_plans",
+                      "forget_tombstones", "source_messages", "source_spans",
+                      "source_episodes", "memory_evidence", "pending_inputs",
+                      "source_revisions", "source_heads", "source_episode_attempts",
+                      "source_forget_barriers", "source_retries"):
+                if t in tables:
+                    self.conn.execute(f"DELETE FROM {t}")
+        self.write_txn(clear)
 
     def temporal_cards(self, valid_at, known_at=None, *, legacy_as_of=False):
         """Return a fact-date snapshot from currently retained cards."""
@@ -733,7 +760,9 @@ class MemoryStore:
         revision = self.index_signature()
         if revision == self._lexical_revision:
             return
-        self._index.rebuild(self.conn.execute("SELECT id, content FROM cards").fetchall())
+        from .facts import index_text
+        self._index.rebuild([(cid, index_text(text, predicate)) for cid, text, predicate
+                             in self.conn.execute("SELECT id,content,predicate FROM cards")])
         self._lexical_revision = revision
 
     def rank_lexical(self, query, k, by_id):
@@ -869,7 +898,6 @@ class MemoryStore:
 
         def _op(cur) -> None:
             applied: list[str] = []
-            strict = self._derived_only()
             for cid in card_ids:
                 row = cur.execute(
                     "SELECT forget_request_id FROM cards WHERE id=?", (cid,)).fetchone()
@@ -883,7 +911,7 @@ class MemoryStore:
                 if cid in applied:
                     cur.execute(
                         "INSERT OR REPLACE INTO forget_items VALUES(?,?,?)",
-                        (request_id, cid, hashlib.sha256(span.encode()).hexdigest() if strict else span))
+                        (request_id, cid, hashlib.sha256(span.encode()).hexdigest()))
             for cid in applied:
                 card = self.get(cid)
                 if card is None:

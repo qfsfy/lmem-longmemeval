@@ -45,6 +45,8 @@
     "verify": null,
     "verification_strategy": "legacy",
     "evidence_tokens": 6000,
+    "answer_max_tokens": 8192,
+    "answer_timeout_s": null,
     "derived_only": false,
     "source_excerpts": false,
     "excerpt_ranking": "passage",

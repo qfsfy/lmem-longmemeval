@@ -48,7 +48,8 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
                     stratify_sessions: bool = False,
                     session_quota: int = 3,
                     as_of_filter: bool = True, *, valid_at=None, known_at=None,
-                    include_visible_ids: bool = False, include_profile_padding: bool = True) -> Evidence:
+                    include_visible_ids: bool = False, include_profile_padding: bool = True,
+                    exclude_forgotten: bool = False) -> Evidence:
     """混合检索入口。
 
     流程：查询分析 → as-of 过滤决策 → 召回预算 → BM25（必有）∥ 稠密（index 非空时）
@@ -81,6 +82,10 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
         pool = store.temporal_cards(as_of, as_of, legacy_as_of=True)
     else:
         pool = store.candidate_cards(visibility, as_of=view_as_of)
+    if exclude_forgotten:
+        # Archive-enabled reads always honor the current source barriers, even
+        # when the legacy as_of timeline predates the forget request.
+        pool = [c for c in pool if not c.forgotten]
     if as_of is not None and as_of_filter and visibility != "AS_OF":
         # Observation time limits what was known; future occurrence dates remain
         # visible for plans that had already been observed. HISTORY still excludes

@@ -42,6 +42,14 @@ class ProtocolStatusError(RuntimeError):
         super().__init__(f"HTTP {status_code}: {redact_detail(detail, api_key)}")
 
 
+class GenerationFailed(RuntimeError):
+    """A provider can report billable usage even when generation failed."""
+
+    def __init__(self, detail, api_key, usage):
+        super().__init__(redact_detail(detail, api_key))
+        self.usage = {name: n for name, n in usage.items() if type(n) is int and n > 0}
+
+
 def _deadline(total_budget_s: float) -> float | None:
     local = time.monotonic() + total_budget_s if total_budget_s > 0 else None
     shared = operation_deadline.get()
@@ -60,6 +68,16 @@ def remaining_request_budget(timeout_s: float) -> float:
     return min(timeout_s, remaining)
 
 
+def _visible_reply(task: str, text: str) -> tuple[str, bool]:
+    """Strip only leading gateway reasoning blocks before parsing generated JSON."""
+    if task != "generate" or not text.lstrip().startswith("<think>"):
+        return text, False
+    # partition also returns an empty suffix when the block was cut off.
+    while text.lstrip().startswith("<think>"):
+        text = text.partition("</think>")[2].lstrip()
+    return text, not text
+
+
 @dataclass
 class Completion:
     text: str = ""
@@ -71,10 +89,17 @@ class Completion:
     # max_tokens→length / end_turn→stop 映射；Mock 恒空串。
     # 旧测试 FakeComp 无此字段——消费方一律 getattr(comp, "finish_reason", "")。
     finish_reason: str = ""
+    # Keep the diagnostic only, never the provider's private reasoning.
+    reasoning_only: bool = False
 
 
 class BaseBackend:
     fast_fail_timeout_s: float = 15.0
+
+    def _timeout(self, task, extra):
+        if task == "generate" and extra and "answer_timeout_s" in extra:
+            return extra["answer_timeout_s"]
+        return self.fast_fail_timeout_s
 
     def complete(
         self,
@@ -241,6 +266,17 @@ class OpenAICompatBackend(BaseBackend):
             body.setdefault("thinking", {"type": "enabled" if model_cfg.thinking else "disabled"})
         return body
 
+    @staticmethod
+    def _reply(resp, task):
+        choices = getattr(resp, "choices", None)
+        choice = choices[0] if choices else None
+        message = getattr(choice, "message", None)
+        text, only_thoughts = _visible_reply(task, getattr(message, "content", None) or "")
+        details = getattr(getattr(resp, "usage", None), "completion_tokens_details", None)
+        reasoned = bool(getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None)
+                        or getattr(details, "reasoning_tokens", 0))
+        return text, getattr(choice, "finish_reason", "") or "", only_thoughts or (reasoned and not text.strip())
+
     def complete(self, *, task, model_cfg, system="", user="", schema=None,
                  extra=None, temperature=None, max_tokens=None,
                  fast_fail: bool = False) -> Completion:
@@ -255,13 +291,19 @@ class OpenAICompatBackend(BaseBackend):
             max_tokens=model_cfg.max_tokens if max_tokens is None else max_tokens,
         )
         eb = self._extra_body(model_cfg)
+        if "max_completion_tokens" in eb:
+            # Never send both aliases, including on SDKs predating this field.
+            limit = kwargs.pop("max_tokens")
+            if type(eb["max_completion_tokens"]) is int:
+                eb["max_completion_tokens"] = min(limit, eb["max_completion_tokens"])
+            eb.pop("max_tokens", None)
         if eb:
             kwargs["extra_body"] = eb
         if schema is not None:
             kwargs["response_format"] = {"type": "json_object"}
 
         t0 = time.time()
-        budget = remaining_request_budget(self.fast_fail_timeout_s) if fast_fail else 0.0
+        budget = remaining_request_budget(self._timeout(task, extra)) if fast_fail else 0.0
         deadline = _deadline(budget)
 
         def request():
@@ -283,12 +325,12 @@ class OpenAICompatBackend(BaseBackend):
                         raise OperationBudgetExceeded("LLM operation budget exhausted")
 
         resp = request()
-        text = resp.choices[0].message.content or ""
+        text, finish, reasoning_only = self._reply(resp, task)
         usage = {}
         if getattr(resp, "usage", None):
             usage = {
-                "prompt_tokens": resp.usage.prompt_tokens,
-                "completion_tokens": resp.usage.completion_tokens,
+                "prompt_tokens": getattr(resp.usage, "prompt_tokens", 0),
+                "completion_tokens": getattr(resp.usage, "completion_tokens", 0),
             }
 
         data = None
@@ -300,7 +342,7 @@ class OpenAICompatBackend(BaseBackend):
                 )
                 kwargs["messages"] = messages + [{"role": "user", "content": retry_user}]
                 resp = request()
-                text = resp.choices[0].message.content or ""
+                text, finish, reasoning_only = self._reply(resp, task)
                 data = _try_parse(schema, text)
         return Completion(
             text=text,
@@ -308,8 +350,8 @@ class OpenAICompatBackend(BaseBackend):
             usage=usage,
             model=model_cfg.name,
             latency_ms=int((time.time() - t0) * 1000),
-            finish_reason=(getattr(resp.choices[0], "finish_reason", "")
-                           or "" if resp.choices else ""),
+            finish_reason=finish,
+            reasoning_only=reasoning_only,
         )
 
 
@@ -414,15 +456,27 @@ class AnthropicMessagesBackend(BaseBackend):
             "messages": [{"role": "user", "content": user}],
         }
         payload.update(model_cfg.extra_body)
+        thinking = payload.get("thinking")
+        if isinstance(thinking, dict) and thinking.get("type") in ("enabled", "adaptive"):
+            # Manual thinking requires a budget below max_tokens, at least 1024.
+            # Small helper tasks cannot use that mode within their own cap.
+            if thinking["type"] == "enabled" and payload["max_tokens"] <= 1024:
+                payload.pop("thinking")
+            else:
+                payload.pop("temperature", None)
+                if thinking["type"] == "enabled" and type(thinking.get("budget_tokens")) is int:
+                    reserved = max(1024, payload["max_tokens"] - 512)
+                    payload["thinking"] = {**thinking, "budget_tokens": min(thinking["budget_tokens"], reserved)}
         retry_kw = dict(max_attempts=1, total_budget_s=remaining_request_budget(
-            self.fast_fail_timeout_s)) if fast_fail else {}
+            self._timeout(task, extra))) if fast_fail else {}
         if self.base_url is None:
             retry_kw["base_url"] = base
         if self.api_key is None:
             retry_kw["api_key"] = model_cfg.api_key() or ""
         data = self._post(payload, **retry_kw)
-        blocks = data.get("content", [])
-        text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        blocks = data.get("content") or []
+        text, only_thoughts = _visible_reply(task, "".join(
+            b.get("text") or "" for b in blocks if b.get("type") == "text"))
         usage_raw = data.get("usage", {}) or {}
         usage = {"prompt_tokens": usage_raw.get("input_tokens", 0),
                  "completion_tokens": usage_raw.get("output_tokens", 0)}
@@ -436,13 +490,15 @@ class AnthropicMessagesBackend(BaseBackend):
                 payload["messages"] = payload["messages"] + [
                     {"role": "user", "content": retry_user}]
                 data = self._post(payload, **retry_kw)
-                blocks = data.get("content", [])
-                text = "".join(b.get("text", "") for b in blocks
-                               if b.get("type") == "text")
+                blocks = data.get("content") or []
+                text, only_thoughts = _visible_reply(task, "".join(
+                    b.get("text") or "" for b in blocks if b.get("type") == "text"))
                 parsed = _try_parse(schema, text)
         return Completion(text=text, data=parsed, usage=usage,
                           model=data.get("model", model),
                           latency_ms=int((time.time() - t0) * 1000),
+                          reasoning_only=only_thoughts or not text.strip() and any(
+                              b.get("type") in ("thinking", "redacted_thinking") for b in blocks),
                           finish_reason=_normalize_stop_reason(
                               data.get("stop_reason", "")))
 
@@ -474,15 +530,28 @@ class NativeAPIBackend(BaseBackend):
             payload["format"] = "json"
         return base + "/chat", payload
 
-    def _completion(self, data: dict, cfg: ModelConfig, key: str) -> Completion:
-        if data.get("error") or data.get("status") == "failed":
-            raise RuntimeError(redact_detail(data.get("error") or "模型请求失败", key))
+    def _usage(self, data: dict) -> dict:
         if self.protocol == "openai_responses":
-            text = data.get("output_text") or "".join(
-                part.get("text", "") for item in data.get("output", [])
-                if item.get("type") == "message"
-                for part in item.get("content", []) if part.get("type") == "output_text")
             usage = data.get("usage") or {}
+            counts = (usage.get("input_tokens", 0), usage.get("output_tokens", 0))
+        elif self.protocol == "gemini":
+            usage = data.get("usageMetadata") or {}
+            counts = (usage.get("promptTokenCount", 0),
+                      (usage.get("candidatesTokenCount") or 0) + (usage.get("thoughtsTokenCount") or 0))
+        else:
+            counts = (data.get("prompt_eval_count", 0), data.get("eval_count", 0))
+        return {"prompt_tokens": counts[0], "completion_tokens": counts[1]}
+
+    def _completion(self, data: dict, cfg: ModelConfig, key: str) -> Completion:
+        usage = self._usage(data)
+        if data.get("error") or data.get("status") == "failed":
+            raise GenerationFailed(data.get("error") or "模型请求失败", key, usage)
+        if self.protocol == "openai_responses":
+            output = data.get("output") or []
+            text = data.get("output_text") or "".join(
+                part.get("text") or "" for item in output
+                if item.get("type") == "message"
+                for part in (item.get("content") or []) if part.get("type") == "output_text")
             finish = data.get("status", "")
             if finish == "completed":
                 finish = "stop"
@@ -490,24 +559,23 @@ class NativeAPIBackend(BaseBackend):
                 finish = (data.get("incomplete_details") or {}).get("reason") or finish
                 if finish == "max_output_tokens":
                     finish = "length"
-            counts = (usage.get("input_tokens", 0), usage.get("output_tokens", 0))
+            details = (data.get("usage") or {}).get("output_tokens_details") or {}
+            reasoned = bool(details.get("reasoning_tokens")) or any(item.get("type") == "reasoning" for item in output)
         elif self.protocol == "gemini":
             candidates = data.get("candidates") or []
             first = candidates[0] if candidates else {}
-            text = "".join(part.get("text", "") for part in first.get("content", {}).get("parts", [])
-                           if not part.get("thought"))
+            parts = (first.get("content") or {}).get("parts") or []
+            text = "".join(part.get("text") or "" for part in parts if not part.get("thought"))
             reason = first.get("finishReason") or (data.get("promptFeedback") or {}).get("blockReason", "")
             finish = {"MAX_TOKENS": "length", "STOP": "stop"}.get(reason, reason)
-            usage = data.get("usageMetadata") or {}
-            counts = (usage.get("promptTokenCount", 0),
-                      usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0))
+            thoughts = (data.get("usageMetadata") or {}).get("thoughtsTokenCount")
+            reasoned = bool(thoughts) or any(part.get("thought") for part in parts)
         else:
             text = (data.get("message") or {}).get("content") or ""
             finish = data.get("done_reason") or ("stop" if data.get("done") else "")
-            counts = (data.get("prompt_eval_count", 0), data.get("eval_count", 0))
+            reasoned = bool((data.get("message") or {}).get("thinking"))
         return Completion(text=text, model=data.get("model") or data.get("modelVersion") or cfg.name,
-                          finish_reason=finish,
-                          usage={"prompt_tokens": counts[0], "completion_tokens": counts[1]})
+                          finish_reason=finish, reasoning_only=reasoned and not text.strip(), usage=usage)
 
     def complete(self, *, task, model_cfg, system="", user="", schema=None, extra=None,
                  temperature=None, max_tokens=None, fast_fail=False) -> Completion:
@@ -520,9 +588,17 @@ class NativeAPIBackend(BaseBackend):
         temp = model_cfg.temperature if temperature is None else temperature
         tokens = model_cfg.max_tokens if max_tokens is None else max_tokens
         url, payload = self._request(model_cfg, system, user, temp, tokens, schema is not None)
-        payload.update(model_cfg.extra_body)
+        # Merge nested thinking/sampling options into the generated request.
+        # A shallow update would erase the token limit and JSON output mode.
+        for name, value in model_cfg.extra_body.items():
+            if name in ("generationConfig", "options") and name in payload:
+                if not isinstance(value, dict):
+                    raise ValueError(f"extra_body.{name} 需要 JSON 对象")
+                payload[name].update(value)
+            else:
+                payload[name] = value
         started = time.monotonic()
-        deadline = _deadline(self.fast_fail_timeout_s if fast_fail else 0)
+        deadline = _deadline(self._timeout(task, extra) if fast_fail else 0)
         while True:
             remaining = (deadline - time.monotonic()) if deadline is not None else 0
             if deadline is not None and remaining <= 0:
@@ -544,6 +620,8 @@ class NativeAPIBackend(BaseBackend):
                 # Keep the schema in the system prompt for older compatible gateways.
                 del generation["responseMimeType"]
         result = self._completion(data, model_cfg, key)
+        result.text, only_thoughts = _visible_reply(task, result.text)
+        result.reasoning_only = result.reasoning_only or only_thoughts
         result.latency_ms = int((time.monotonic() - started) * 1000)
         if schema is not None:
             result.data = _try_parse(schema, result.text)
@@ -665,7 +743,7 @@ def _mock_extract_rules(extra: dict) -> list[dict]:
     """规则化抽取（返回原子 dict 列表）：schema 版与非 schema 版共用。
 
     P2 契约（design §3.3）：只扫描 role=="user"——Mock 不把助手建议伪装成
-    用户事实；助手侧只经 _assistant_notes 成为笔记卡。每条 fact 附 quote
+    用户事实；助手侧由规则提炼可识别的建议。每条 fact 附 quote
     （用户原文匹配片段，非生成的陈述句）。
     """
     from ..memory.updates import residence_in
@@ -674,7 +752,7 @@ def _mock_extract_rules(extra: dict) -> list[dict]:
     date = extra.get("date", "")
     facts: list[dict] = []
     pats = [
-        (r"(?:我叫|我的名字是|我叫作)\s*([\u4e00-\u9fa5A-Za-z]{1,12})", "name", "名字"),
+        (r"(?:我叫作|我叫|我的名字是)\s*([\u4e00-\u9fa5A-Za-z]{1,12})(?=[，。；,.!！;\s]|$)", "name", "名字"),
         (r"(?:我(?:现在|以前|一直|最近)?(?:特别|更|最)?(?:喜欢|爱)|我喜欢上了)\s*"
          r"(?:穿|吃|用|听|玩|看)?\s*"
          r"([\u4e00-\u9fa5A-Za-z0-9 ]{1,20}?)(?:[，。,.!！]|$)", "likes", "喜好"),

@@ -16,6 +16,7 @@ data/longmemeval/*.jsonl
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm
+*.sqlite3-journal
 
 # 密钥
 .env
@@ -50,7 +51,10 @@ deliverables/lmem-clean-*/
 !/tests/test_product_oracle_eval.py
 !/tests/test_extraction_cooldown.py
 !/tests/test_source_excerpt_channel.py
+!/tests/test_source_archive.py
+!/tests/test_fact_projection.py
 !/tests/test_reader_grounding.py
+!/tests/test_answer_budget.py
 !/tests/test_verification_strategy.py
 !/tests/test_bounded_evidence.py
 !/tests/test_dialogue_retrieval.py

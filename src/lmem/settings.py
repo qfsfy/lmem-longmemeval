@@ -153,6 +153,8 @@ class MemoryDocument(_StrictModel):
     verify: bool | None = None
     verification_strategy: VerificationStrategy = DEFAULT_VERIFICATION_STRATEGY
     evidence_tokens: Annotated[int, Field(ge=64, le=1000000)] = 6000
+    answer_max_tokens: Annotated[int, Field(ge=64, le=65536)] = 8192
+    answer_timeout_s: Annotated[float, Field(gt=0, le=600)] | None = None
     derived_only: bool = False
     source_excerpts: bool = False
     excerpt_ranking: Literal["passage", "dialogue", "dialogue_fused"] = "passage"

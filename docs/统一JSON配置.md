@@ -62,11 +62,13 @@ lmem-mcp --config ./my-settings/lmem.json
 
 ### 记忆策略
 
-归档空间可设置 `memory.source_excerpts=true`，将按问题检索的短原文与事实卡一起纳入证据预算。默认值为 `false`。仅保存派生事实的空间使用 `memory.derived_only=true`，须关闭原文摘录。详见[存储与评测接口](接口文档.md#评测契约)。
+默认归档空间将完整消息和待确认引文保存在主库旁边的 `<主库文件名>.archive.sqlite3`。配置只需指向主库。升级旧空间前应退出旧版并备份，升级后两库须成对恢复。新建纯派生空间可设置 `memory.derived_only=true`，此时不创建原文库，须关闭原文摘录。
+
+桌面和网页版仅展示精炼事实。归档空间的程序接口可另行设置 `memory.source_excerpts=true`，将按问题检索的短原文与事实卡一起纳入证据预算。默认值为 `false`。详见[存储与评测接口](接口文档.md#评测契约)。
 
 `memory.excerpt_ranking` 默认为 `passage`。可设置为 `dialogue`，让排序兼顾说话人、同一会话相邻轮次及多个相关会话。这两种策略的 `memory.excerpt_limit` 默认为 6，可设为 1 到 14。超过 6 时，搜索与问答均启用完整会话保护。每个摘录最多 480 字符，最终提示仍受 `memory.evidence_tokens` 约束。
 
-`memory.typed_memory` 默认关闭。开启后，内核按查询对事实卡与情节证据重排。同一对话的读接口可传入写入时的 `conversation_id`，配合 `memory.source_excerpts` 召回近距离追问所需的近期发言。详见[记忆类型与检索实验](记忆类型实验.md)。
+记忆库默认显示分型标签。`memory.typed_memory` 控制问答和搜索的分型重排，默认关闭。也可在桌面「系统配置 → 记忆检索与问答预算」中开启。内核按主题、发言者和问题意图调整前八条候选。要让“刚才”等追问优先匹配同一对话的近期事实，请在读写时传入一致的 `conversation_id`。单项追问命中工作记忆时，作答只用这些证据。搜索以及比较、汇总问题保留更广的候选。此功能无需开启原文摘录。详见[记忆类型与检索实验](记忆类型实验.md)。
 
 `dialogue_fused` 先选择最多 12 个不同来源轮，再从这些轮次中选择最多 4 个补充摘录，适合包含长列表或数量的回答。每轮最多 3 段，各段之间保留至少一个完整词或非拉丁文字字符。补充摘录不会把该会话的引用字符比例推过 90%。每个摘录单独保留角色、日期与原文偏移，事实卡及摘录共用总证据预算。
 
@@ -93,6 +95,25 @@ with RuntimeConfig.from_document(settings, config_path=path).create_memory() as 
 若只运行来源检索对照，可通过 `memory.capture_source_session(session)` 导入经授权的会话原文。一般写入入口 `memory.ingest_session(session)` 还会派生事实卡。`meta.source_excerpt_retrieval.mode` 返回实际走到的路径，`hybrid` 表示向量与词法检索均成功，`bm25_fallback` 表示本次采用词法回退。
 
 `memory.verify=null` 使用内核默认值：真实模型开启证据核验，离线规则关闭。`evidence_tokens=6000` 是启发式证据预算；`capacity=400` 是记忆卡容量，设为 `null` 可关闭容量淘汰。`supersede_on_conflict=true` 允许冲突信息按既有规则替换；`touch_on_answer=true` 记录回答中的使用触达。
+
+#### 思考模式与单轮回答
+
+检索输入和回答输出分别计量。默认的 `memory.evidence_tokens=6000` 只控制送进提示词的记忆证据。提高它会增加输入量，无法为思考留出更多输出空间。[OpenAI 推理指南](https://developers.openai.com/api/docs/guides/reasoning)和 [Anthropic 扩展思考指南](https://platform.claude.com/docs/en/build-with-claude/extended-thinking)说明了思考如何占用输出额度。模型可能在写出第一句正文之前就耗尽额度。
+
+| 字段 | 默认值 | 用途 |
+|---|---|---|
+| `memory.answer_max_tokens` | `8192` | 单轮生成额度，允许 64 至 65536 的整数。主模型、备用模型、截断补试、拒答复查和修订共用，包含模型计入输出的思考 token。 |
+| `memory.answer_timeout_s` | `null` | 单轮问答的时间上限。可填大于 0 且不超过 600 的秒数，单独覆盖生成请求和整轮操作的超时，不影响写入。外部调用方设置的更早截止时间仍然有效。 |
+
+普通回答默认先申请 1024 个输出 token。连接已通过 `extra_body` 明确开启思考时，首答可以直接使用剩余额度。若单次可用额度不超过 2048，也直接使用该额度。连接中更低的单次输出上限仍然有效。对 Anthropic 的手动思考模式，系统会在额度内给正文预留空间。当单次上限不超过 1024 时，无法同时满足最小思考额度和正文空间，系统会省略手动思考参数。
+
+如果模型报告长度截断，或只返回思考且没有正文，系统在剩余额度能提高单次上限、时间也充足时最多补试一次。默认首轮用完 1024 后，补试最多可用 7168。仍未完成时显示检索证据，不采用残缺的 JSON，也不会因此让后续请求进入服务冷却。
+
+默认沿用 `resilience` 的 15 秒单请求和 30 秒整轮时限。明确开启思考或截断补试时，默认单请求可使用整轮剩余时间。手动缩短的超时仍然有效。若经常超时，可单独执行 `lmem config set memory.answer_timeout_s 90`。若经常达到输出上限，可先降低供应商支持的思考强度，或按需执行 `lmem config set memory.answer_max_tokens 12288`。配置变更后重新启动记忆系统。
+
+回答结果的 `meta.answer_attempts` 和 `meta.answer_retried` 分别记录生成尝试数、是否因输出不足补试。`meta.usage` 累加生成请求返回的输入和输出用量。服务未提供可用的输出计数时，系统按该次申请上限扣减剩余额度，并标记 `meta.answer_usage_incomplete`。补试会再次发送提示词，输入、独立核验和抽取均可能另外计费。网络中断时无法确认服务端实际用量，账单以供应商为准。
+
+#### 证据核验
 
 `memory.verification_strategy` 选择核验方式。两种设置共用首答提示和证据预算。`memory.verify=false` 会跳过模型核验。
 

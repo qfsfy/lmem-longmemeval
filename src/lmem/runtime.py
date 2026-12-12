@@ -113,6 +113,8 @@ class MemoryConfig:
     excerpt_ranking: str = "passage"
     excerpt_limit: int = 6
     typed_memory: bool = False
+    answer_max_tokens: int = 8192
+    answer_timeout_s: float | None = None
 
     @classmethod
     def from_document(cls, document):
@@ -260,6 +262,8 @@ class RuntimeConfig:
             excerpt_ranking=self.memory.excerpt_ranking, excerpt_limit=self.memory.excerpt_limit,
             typed_memory=self.memory.typed_memory,
             evidence_tokens=self.memory.evidence_tokens,
+            answer_max_tokens=self.memory.answer_max_tokens,
+            answer_timeout_s=self.memory.answer_timeout_s,
             capacity=self.memory.capacity,
             supersede_on_conflict=self.memory.supersede_on_conflict,
             touch_on_answer=self.memory.touch_on_answer,

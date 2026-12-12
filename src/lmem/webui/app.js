@@ -1,10 +1,9 @@
 // LMem 桌面版前端逻辑：与本地 desktop.py JSON API 对接。
-// 视觉规则（颜色/切角/字距/动效）全部由 endfield.css 承担，这里只做数据与交互。
 //
 // 监听页 v2：总开关/来源开关/每 N 轮来自 /api/listen；渠道行只表达可证实的
 // 事实（§5.5 状态映射）；agents/sessions/history 均有稳定数据键，未变化不重建。
 
-import { wireReadouts, wireTheme, wireDialogs, closeDialog, flashDone, scramble } from './fx.js';
+import { wireTheme, wireDialogs, closeDialog, flashDone, scramble } from './fx.js';
 import { drawDial } from './dial.js';
 
 const $ = (s) => document.querySelector(s);
@@ -46,6 +45,7 @@ const modelRequests = { pf: null, em: null };
 let configView = null;
 let configDirty = false;
 let fallbackDirty = false;
+let budgetDirty = false;
 let resilienceDirty = false;
 let configBusy = false;
 let spacesView = null;
@@ -63,7 +63,7 @@ function clearSpaceViews() {
   listenData = null;
   lastListenAgentsKey = lastListenSessionsKey = lastListenHistoryKey = '';
   lastSeenBatchId = null;
-  for (const selector of ['#records', '#record-detail', '#forget-preview', '#forget-audit',
+  for (const selector of ['#records', '#record-detail', '#note-notice', '#forget-preview', '#forget-audit',
                           '#listen-sessions', '#listen-history', '#ingest-toast-body']) {
     const node = $(selector);
     if (node) node.replaceChildren();
@@ -182,15 +182,16 @@ function route() {
   document.title = `${PAGE_LABELS[page]} · LMem`;
   if (changed) {
     statusUntil = 0;
+    notice('#offline-trial-result', '');
     window.scrollTo(0, 0);
   }
   renderPageStatus();
   if (page === 'overview' && state) renderOverview(state);
   if (page === 'agents') { refreshAgents(); refreshAssistant(); }
-  if (page === 'records') loadRecords();
+  if (page === 'records') loadRecords($('#search-q').value.trim());
   if (page === 'listen') refreshListen();
   if (page === 'config' && !configBusy) {
-    if (!configView) readConfig();
+    if (!configHasDraft()) readConfig();
     else readSpaces();
   }
 }
@@ -209,7 +210,7 @@ const RESILIENCE_INPUTS = {
   index_retry_max_s: '#rs-index-retry-max',
 };
 
-function configHasDraft() { return configDirty || fallbackDirty || resilienceDirty; }
+function configHasDraft() { return configDirty || fallbackDirty || budgetDirty || resilienceDirty; }
 
 function renderConfigForms(out) {
   const doc = out.document || {};
@@ -221,6 +222,12 @@ function renderConfigForms(out) {
     $('#fb-model').value = fallback.model || '';
     $('#fb-key').value = '';
     $('#fb-clear-key').checked = false;
+  }
+  if (!budgetDirty) {
+    $('#typed-memory').checked = doc.memory?.typed_memory === true;
+    $('#answer-max-tokens').value = doc.memory?.answer_max_tokens ?? '';
+    $('#evidence-tokens').value = doc.memory?.evidence_tokens ?? '';
+    $('#answer-timeout').value = doc.memory?.answer_timeout_s ?? '';
   }
   if (!resilienceDirty) {
     const resilience = doc.resilience || {};
@@ -259,7 +266,7 @@ async function configAction(action, target = '#config-notice') {
 
 async function readConfig() {
   if (configHasDraft() && !(await uiConfirm('重新读取会放弃表单和 JSON 编辑器中尚未保存的修改，继续？'))) return;
-  fallbackDirty = resilienceDirty = false;
+  fallbackDirty = budgetDirty = resilienceDirty = false;
   await configAction(async () => {
     showConfig(await api('/api/config'));
     await readSpaces();
@@ -276,10 +283,11 @@ function structuredDocument(update) {
 }
 
 async function saveStructuredConfig(kind, document, successText) {
-  const target = kind === 'fallback' ? '#fallback-notice' : '#resilience-notice';
+  const target = `#${kind}-notice`;
   await configAction(async () => {
     const out = await api('/api/config', { document, revision: configView.revision });
     if (kind === 'fallback') fallbackDirty = false;
+    else if (kind === 'budget') budgetDirty = false;
     else resilienceDirty = false;
     showConfig(out);
     await readSpaces({ preserveNotice: true });
@@ -454,6 +462,27 @@ function bindConfig() {
       '备用模型配置已保存。重新启动系统后生效；此处的“已配置”不代表备用端点已通过网络探测。');
   };
 
+  $('#form-budget').oninput = () => { budgetDirty = true; notice('#budget-notice', ''); };
+  $('#form-budget').onsubmit = async (event) => {
+    event.preventDefault();
+    const timeout = $('#answer-timeout');
+    if (timeout.value && timeout.valueAsNumber <= 0) {
+      notice('#budget-notice', '回答超时必须大于 0 秒，或留空。');
+      timeout.focus();
+      return;
+    }
+    let document;
+    try {
+      document = structuredDocument(draft => {
+        draft.memory.typed_memory = $('#typed-memory').checked;
+        draft.memory.answer_max_tokens = $('#answer-max-tokens').valueAsNumber;
+        draft.memory.evidence_tokens = $('#evidence-tokens').valueAsNumber;
+        draft.memory.answer_timeout_s = timeout.value ? timeout.valueAsNumber : null;
+      });
+    } catch (error) { notice('#budget-notice', error.message); return; }
+    await saveStructuredConfig('budget', document, '检索与预算已保存。重新启动系统后生效。');
+  };
+
   for (const selector of Object.values(RESILIENCE_INPUTS)) {
     $(selector).addEventListener('input', () => { resilienceDirty = true; notice('#resilience-notice', ''); });
   }
@@ -613,8 +642,14 @@ function renderOverview(st) {
   fig('#fig-sessions', st.sessions);
   fig('#fig-qa', st.qa);
   fig('#fig-ingest', st.ingest);
-  $('#fig-llm').textContent = st.running ? st.llm : '未启动';
-  $('#fig-embed').textContent = st.running ? st.embed : '未启动';
+  const profile = st.profiles.find(p => p.active);
+  const protocol = st.running ? st.llm : profile?.protocol;
+  const tier = st.running ? st.embed : st.embed_tier;
+  $('#fig-llm').textContent = ({
+    mock: 'Mock 本地规则', openai: 'OpenAI Chat', openai_responses: 'OpenAI Responses',
+    anthropic: 'Anthropic', gemini: 'Gemini', ollama: 'Ollama',
+  })[protocol] || protocol || '—';
+  $('#fig-embed').textContent = tier?.startsWith('none') ? 'BM25 词法检索' : tier || '—';
   $('#fig-profile').textContent = st.active_profile;
   $('#fig-space').textContent = currentSpace();
   const srv = document.getElementById('li-embedsrv');
@@ -625,8 +660,7 @@ function renderOverview(st) {
     $('#fig-embedsrv').textContent = st.embed_server
       ? '在线' : '离线（启动时自动拉起）';
   }
-  $('#fig-start-hint').textContent = `连接 ${st.active_profile} │ 档位 ${st.embed_tier}`;
-  notice('#overview-notice', st.notice_overview || '');
+  notice('#overview-notice', st.notice_overview || '系统运行中，可在当前空间记录、检索和管理记忆。');
   drawDialIfNeeded(st);
 }
 
@@ -636,7 +670,8 @@ function renderState(st) {
   state = st;
   if (activePage === 'overview') renderOverview(st);
   const pendingSpace = st.running && st.configured_space !== currentSpace();
-  $('#cmdbar-space').textContent = `空间 ${currentSpace()}`;
+  $('#cmdbar-space').textContent = currentSpace();
+  document.body.dataset.running = String(st.running);
   $('#cmdbar-space').title = pendingSpace
     ? `当前运行 ${currentSpace()}；已保存 ${st.configured_space}，重启后切换`
     : `当前空间：${currentSpace()}。点击管理空间。`;
@@ -647,10 +682,23 @@ function renderState(st) {
     ? '启动当前空间后可导入会话并检索派生事实。'
     : '保存笔记会启动当前空间，也可直接启动查看已有记忆。';
   $('#panel-note').hidden = st.derived_only;
+  $('#records-policy').textContent = st.derived_only
+    ? '这里仅展示提炼后的事实。当前空间不归档原文。'
+    : '这里仅展示提炼后的事实。对话和笔记原文保存在独立的归档库中。';
+  $('#listen-archive-policy').textContent = st.derived_only
+    ? '当前空间不归档对话原文。清理监听暂存不会删除已生成的记忆卡。'
+    : '记忆卡仅保留事实，原文单独归档。清理监听暂存不会删除记忆卡或已归档的原文。';
   $('#active-profile').textContent = `已保存连接 │ ${st.active_profile || '未选择'}`;
   renderConnectionOptions(st);
   renderFallbackChain(st);
-  $('#btn-start').textContent = st.running ? '重启系统' : '启动系统';
+  document.querySelectorAll('[data-act="add-record"] span').forEach(label => {
+    label.textContent = st.derived_only ? '导入会话' : '记录一条记忆';
+  });
+  $('#btn-start').classList.toggle('go', !st.running);
+  $('#btn-start').classList.toggle('record-button', st.running);
+  $('#btn-first-record').classList.toggle('record-button', !st.running);
+  $('#btn-first-record').classList.toggle('go', st.running);
+  $('#btn-start span').textContent = st.running ? '重启系统' : '启动系统';
   $('#btn-start-link').textContent = st.running ? '重启系统' : '启动系统';
   $('#btn-start-config').textContent = st.running ? '重启并应用' : '启动系统';
   const dataKey = JSON.stringify([st.space, st.running, st.cards, st.active, st.sessions]);
@@ -666,33 +714,34 @@ function renderState(st) {
 }
 
 function drawDialIfNeeded(st) {
-  const byKind = st.by_kind || {};
-  const entries = Object.entries(byKind).filter(([, v]) => v > 0);
-  const total = entries.reduce((s, [, v]) => s + v, 0);
-  const key = JSON.stringify([st.running, total, st.active, entries]);
+  const counts = { profile: 0, atom: 0, fact: 0, note: 0, ...st.by_kind };
+  const key = JSON.stringify([st.running, st.cards, st.active, counts]);
   if (key === lastDialKey) return;
   lastDialKey = key;
-  const sections = entries.map(([k, v]) => ({
-    zh: KIND_CN[k] || k, en: k === 'profile' ? 'Profile' : k === 'atom' ? 'Atoms'
-      : k === 'fact' ? 'Facts' : 'Notes',
-    href: '#/records', big: v, unit: '张',
-    sub: total && v / total > 0.85 ? '占比过高' : '',
-    alert: !!(total && v / total > 0.85),
+  const entries = Object.entries(counts).map(([kind, count], i) => ({
+    kind, count, color: 'var(--kind-' + (i % 4) + ')',
   }));
-  drawDial($('#dial'), {
-    idle: {
-      label: st.running ? (total ? '记忆构成' : '暂无记忆') : '记忆构成',
-      big: st.running ? total : '—',
-      unit: st.running && total ? '张' : '',
-      sub: st.running ? `活跃 ${st.active}` : '启动系统后这里显示构成',
-    },
-    gauges: st.running && total
-      ? [{ label: '活跃', share: Math.min(1, st.active / total) }] : [],
-    sections: sections.length ? sections : [{
-      zh: '总览', en: 'Overview', href: '#/overview',
-      big: st.running ? total : '—', unit: '张', here: true,
-    }],
-  });
+  drawDial($('#segments'), entries, st.cards);
+  const list = $('#breakdown');
+  list.replaceChildren();
+  $('#active-share').textContent = st.cards ? Math.round(100 * st.active / st.cards) + '%' : '—';
+  for (const { kind, count, color } of entries) {
+    const percent = st.cards ? 100 * count / st.cards : 0;
+    const li = el('li');
+    const button = el('button');
+    button.type = 'button';
+    button.style.setProperty('--swatch', color);
+    button.append(el('span', '', KIND_CN[kind] || kind), el('b', '', count + ' 张'),
+      el('span', 'kind-share', st.cards ? parseFloat(percent.toFixed(1)) + '%' : '—'));
+    button.disabled = !count || !Object.hasOwn(KIND_CN, kind);
+    button.addEventListener('click', () => {
+      $('#sel-kind').value = kind;
+      $('#search-q').value = '';
+      location.hash = '#/records';
+    });
+    li.append(button);
+    list.append(li);
+  }
 }
 
 function renderProfiles(st) {
@@ -743,7 +792,15 @@ function openEditor(p, originalName) {
   $('#pf-clear-key').checked = false;
   updateProfileProtocol();
   const cm = $('#pf-check-msg'); cm.hidden = true; cm.textContent = '';
-  $('#panel-editor').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  $('#panel-editor').scrollIntoView({ block: 'nearest' });
+  $('#pf-name').focus({ preventScroll: true });
+}
+
+function closeEditor() {
+  resetModelQuery('pf');
+  editingProfile = null;
+  $('#pf-key').value = '';
+  $('#panel-editor').hidden = true;
 }
 
 const apiEmbeddingProtocols = ['openai', 'gemini', 'ollama'];
@@ -809,6 +866,14 @@ function resetModelQuery(kind) {
     : '查询无需模型名。服务可能同时返回聊天模型，请选择支持嵌入的模型。';
 }
 
+// The text field is the value used by Save and Test, including datalist picks.
+// A stale selection would prevent re-selecting the same model after a manual edit.
+function syncModelChoice(kind) {
+  const select = $(`#${kind}-model-choice`);
+  select.value = $(`#${kind}-model`).value.trim();
+  if (select.selectedIndex < 0) select.selectedIndex = 0;
+}
+
 // Examples appear only as hints after selecting a protocol. The user supplies the endpoint.
 function endpointHint(protocol) {
   if (protocol === 'gemini') return 'https://generativelanguage.googleapis.com/v1beta';
@@ -825,6 +890,7 @@ function updateProfileProtocol() {
 }
 
 async function queryModels(kind) {
+  if (modelRequests[kind]) return;
   resetModelQuery(kind);
   const draft = modelDraft(kind);
   if (draft.protocol === 'mock') { updateProfileProtocol(); return; }
@@ -832,6 +898,7 @@ async function queryModels(kind) {
   modelRequests[kind] = controller;
   const button = $(kind === 'pf' ? '#btn-list-models' : '#btn-list-embed-models');
   const msg = $(`#${kind}-models-msg`);
+  const trigger = document.activeElement;
   button.disabled = true; button.setAttribute('aria-busy', 'true');
   msg.textContent = '正在查询服务提供的模型列表…';
   try {
@@ -842,16 +909,20 @@ async function queryModels(kind) {
     if (out.ok && out.models?.length) {
       const list = $(kind === 'pf' ? '#dl-models' : '#em-models');
       const select = $(`#${kind}-model-choice`);
-      const prompt = el('option', '', '请选择一个模型'); prompt.value = '';
+      const prompt = el('option', '', '请选择一个模型');
+      prompt.value = ''; prompt.disabled = true;
       select.append(prompt);
       for (const name of out.models) {
         const option = el('option', '', name); option.value = name;
         select.append(option);
         list.append(option.cloneNode(true));
       }
-      select.value = out.models.includes($(`#${kind}-model`).value) ? $(`#${kind}-model`).value : '';
+      syncModelChoice(kind);
       $(`#${kind}-model-choice-field`).hidden = false;
       if (kind === 'em') msg.textContent += ' 请确认所选模型支持嵌入；列表也可能包含聊天模型。';
+      // Disabling a clicked button can return focus to the document. Don't
+      // steal focus if the user moved to another field while awaiting the list.
+      if (document.activeElement === trigger || document.activeElement === document.body) select.focus();
     }
   } catch (error) {
     if (error.name !== 'AbortError' && modelRequests[kind] === controller)
@@ -925,9 +996,15 @@ function openRecordForm() {
     location.hash = '#/records';
     return;
   }
+  clearNoteNotice();
   const derived = state?.derived_only;
   $(derived ? '#panel-import' : '#panel-note').open = true;
   $(derived ? '#ingest-text' : '#note-text').focus();
+}
+
+function clearNoteNotice() {
+  $('#note-notice').replaceChildren();
+  notice('#note-notice', '');
 }
 
 async function saveNote(event) {
@@ -946,22 +1023,34 @@ async function saveNote(event) {
   if (button.disabled) return;
   button.disabled = input.disabled = true;
   button.setAttribute('aria-busy', 'true');
+  notice('#records-notice', '');
   notice('#note-notice', '正在保存笔记…');
   try {
     const out = await api('/api/note', { text });
     await refresh();
-    if (out.space !== currentSpace()) return;
+    if (out.space !== currentSpace() || out.memory_revision !== state?.memory_revision) return;
     if (out.status === 'skipped_tombstone') {
       notice('#note-notice', '这条笔记已遗忘。可在记忆库查看并恢复已有笔记。');
       input.value = text;
       return;
     }
     input.value = '';
+    const storage = out.persistent ? '' : '当前空间为临时内存，退出后数据会丢失。';
+    if (out.status === 'archived_only') {
+      notice('#note-notice', '原文已单独归档，未提炼出可靠事实，未生成记忆卡。可改写为简短事实，或配置模型后使用「导入」。' + storage);
+      if (out.session_id) {
+        const purge = el('button', 'ef-btn small danger', '清除此笔记归档…');
+        purge.type = 'button';
+        purge.dataset.act = 'session-purge';
+        purge.dataset.sessionId = out.session_id;
+        purge.dataset.view = out.memory_revision;
+        $('#note-notice').append(' ', purge);
+      }
+      return;
+    }
     notice('#note-notice', '');
-    const status = out.status === 'already_saved' ? '已有相同笔记。' : '笔记已保存。';
-    const storage = out.persistent ? '' : '当前空间为临时内存，退出后笔记会丢失。';
+    const status = out.status === 'already_saved' ? '这条笔记已保存过。' : '已保存提炼后的记忆，原文已单独归档。';
     notice('#records-notice', `${status}${storage}可在上方按关键词搜索。`);
-    if (out.memory_revision !== state?.memory_revision) return;
     $('#search-q').value = '';
     $('#sel-kind').value = '';
     await loadRecords('', true);
@@ -983,14 +1072,15 @@ async function loadRecords(query, force) {
     if (kind) params.set('kind', kind);
     const out = await api(`/api/records${params.toString() ? '?' + params : ''}`);
     if (out.space && out.space !== currentSpace()) return;
-    const rk = JSON.stringify([query, out.total, out.rows.length,
-      out.rows[0] && out.rows[0].id,
-      out.rows[out.rows.length - 1] && out.rows[out.rows.length - 1].id]);
+    const rk = JSON.stringify([query, kind, state?.running, out.total, out.rows]);
     if (!force && rk === lastRecordsRender) return;
     lastRecordsRender = rk;
     lastRecordsCache.rows = out.rows;
+    $('#record-detail').hidden = true;
+    $('#record-detail').replaceChildren();
     $('#records-count').textContent = `显示 ${out.rows.length} │ 共 ${out.total} 张`;
-    $('#records-empty').hidden = out.rows.length > 0;
+    $('#records-empty').hidden = !state?.running || out.rows.length > 0;
+    $('#records-empty').textContent = query || kind ? '没有匹配的记忆。请更换关键词或选择其他类型。' : '保存笔记或导入会话后，可在这里查看记忆。';
     const ul = $('#records');
     ul.replaceChildren();
     out.rows.forEach((r, i) => {
@@ -1005,7 +1095,8 @@ async function loadRecords(query, force) {
       if (st !== 'active') title.append(el('span', 'ef-tag', STATUS_CN[st] || st));
       btn.append(title);
       const meta = el('div', 'meta');
-      meta.append(el('span', 'ef-field', (r.date || '无日期').replaceAll('-', '.')));
+      meta.append(el('span', 'ef-field',
+        [r.memory_type_label, (r.date || '无日期').replaceAll('-', '.')].filter(Boolean).join(' · ')));
       btn.append(meta);
       btn.append(el('div', '', String(r.content).slice(0, 120)));
       btn.dataset.act = 'record-open';
@@ -1023,7 +1114,7 @@ function showRecordDetail(r) {
   d.hidden = false;
   const status = r.status || (r.expired ? 'superseded' : 'active');
   const f = el('span', 'ef-field',
-    `编号 ${r.id} │ 类型 ${KIND_CN[r.kind] || r.kind} │ 日期 ${(r.date || '').replaceAll('-', '.') || '—'} │ 状态 ${STATUS_CN[status] || status}` +
+    `编号 ${r.id} │ ${r.memory_type_label} · ${KIND_CN[r.kind] || r.kind} │ 日期 ${(r.date || '').replaceAll('-', '.') || '—'} │ 状态 ${STATUS_CN[status] || status}` +
     (typeof r.access_count === 'number' ? ` │ 引用 ${r.access_count} 次` : ''));
   const body = el('div', '', r.content);
   const acts = el('p', 'ef-actions');
@@ -1092,7 +1183,7 @@ function renderForgetPreview(out) {
       cb.type = 'checkbox'; cb.checked = true; cb.dataset.fid = s.id;
       row.append(cb, el('span', 'ef-tag', s.id),
         el('span', 'ef-state', STATUS_CN[s.status] || s.status),
-        el('span', '', ` 证据「${(s.evidence_span || '').slice(0, 40)}」`));
+        el('span', '', s.content || '该记忆已不可用'));
       list.append(row);
     });
     const acts = el('p', 'ef-actions');
@@ -1163,10 +1254,7 @@ async function deleteProfile(p) {
   if (!(await uiConfirm(`删除连接「${p.name}」？`, { danger: true }))) return;
   try {
     await api('/api/profiles/delete', { name: p.name });
-    if (editingProfile === p.name) {
-      editingProfile = null;
-      $('#panel-editor').hidden = true;
-    }
+    if (editingProfile === p.name) closeEditor();
     notice('#link-notice', `已删除「${p.name}」。`);
     refresh();
   } catch (e) { notice('#link-notice', e.message); }
@@ -1189,7 +1277,7 @@ function assistantSelection() {
 
 function renderAssistantControls() {
   const auto = $('#assistant-mode').querySelector('[value="automatic"]');
-  auto.disabled = !!state?.derived_only;
+  auto.disabled = !!(state?.configured_derived_only ?? state?.derived_only);
   if (auto.disabled) $('#assistant-mode').value = 'on-demand';
   const { agent, mode, space } = assistantSelection();
   const local = agent !== 'chatgpt';
@@ -1198,8 +1286,10 @@ function renderAssistantControls() {
   $('#assistant-chatgpt').hidden = local;
   $('#assistant-permission').hidden = !local;
   $('#assistant-permission').textContent = mode === 'automatic'
-    ? '应用后允许记录这个助手的对话，并在后续会话中提供相关记忆。当前空间可在本机保留对话原文，抽取使用空间配置的本地或远程模型。助手启动本地记忆服务后可关闭桌面版。'
-    : (state?.derived_only ? '此空间仅保存派生记忆，可按需保存或查找。'
+    ? '应用后允许记录这个助手的对话，并在后续会话中提供相关记忆。' +
+      archiveNotice() +
+      '抽取使用空间配置的本地或远程模型。助手启动本地记忆服务后可关闭桌面版。'
+    : (auto.disabled ? '此空间仅保存派生记忆，可按需保存或查找。'
       : '助手可按请求保存或查找记忆。切换到此方式会关闭这个助手的自动记录和回忆。');
   $('#assistant-apply').textContent = mode === 'automatic' ? '开启自动记忆' : '启用按需记忆';
   $('#assistant-name').disabled = $('#assistant-mode').disabled = assistantBusy;
@@ -1398,9 +1488,16 @@ function renderListenAttention(items) {
   }));
 }
 
-const PRIVACY_CONFIRM = [
+const PRIVACY_CONFIRM = {
+  derived: '当前空间不归档原文。',
+  archive: '记忆卡仅保存提炼后的事实，对话原文另存到本机归档库。',
+};
+const archiveNotice = () => state?.derived_only ? PRIVACY_CONFIRM.derived : PRIVACY_CONFIRM.archive;
+
+const privacyConfirm = () => [
   '开启后，被允许来源的 Agent 对话原文会暂存到当前空间的本机监听目录；',
   '达到入库条件时，对话内容会发送给当前连接的模型服务用于抽取记忆。',
+  archiveNotice(),
   '默认所有来源关闭；关闭总开关立即停止新增原文（已有缓冲保留）。',
   '来源开关只是记录偏好，不是调用方认证。确定开启？',
 ].join('\n');
@@ -1698,7 +1795,7 @@ async function toggleListenEnabled(next) {
   if (next) {
     const okBtn = $('#listen-enabled');
     okBtn.setAttribute('aria-busy', 'true');
-    const ok = await uiConfirm(PRIVACY_CONFIRM, { title: '开启主动监听' });
+    const ok = await uiConfirm(privacyConfirm(), { title: '开启主动监听' });
     if (!ok) {
       okBtn.checked = false;           // 取消：不改后端，视觉回滚
       okBtn.removeAttribute('aria-busy');
@@ -1805,6 +1902,7 @@ function bind() {
                             { danger: true, title: '清空记忆库' }))) return;
       try {
         await api('/api/reset', {}, undefined, view);
+        clearNoteNotice();
         notice('#records-notice', '记忆库已清空。');
         loadRecords(); refresh();
       } catch (e) { notice('#records-notice', e.message); }
@@ -1841,7 +1939,7 @@ function bind() {
       finally { btn.removeAttribute('aria-busy'); }
     },
     'new-profile': () => openEditor(null),
-    'cancel-edit': () => { resetModelQuery('pf'); $('#panel-editor').hidden = true; },
+    'cancel-edit': closeEditor,
     'list-models': () => queryModels('pf'),
     'list-embed-models': () => queryModels('em'),
     'profile-use': (btn) => activateProfile(btn.dataset.name),
@@ -1899,30 +1997,39 @@ function bind() {
     },
     async 'session-purge'(btn) {
       const session_id = btn.dataset.sessionId;
-      const view = state?.memory_revision;
+      const view = btn.dataset.view || state?.memory_revision;
+      const note = !!btn.closest('#note-notice');
+      const current = () => btn.isConnected && view === state?.memory_revision;
+      if (!current() || btn.hasAttribute('aria-busy')) return;
+      btn.setAttribute('aria-busy', 'true');
       try {
         const preview = await api('/api/session/purge', { session_id }, undefined, view);
+        if (!current()) return;
         const counts = preview.counts || {};
+        const target = note ? '本次笔记的归档原文' : `会话 ${session_id}`;
         const confirmed = await uiConfirm(
-          `在空间 ${currentSpace()} 清除会话 ${session_id}？将移除 ${counts.source_messages || 0} 条原始消息、` +
+          `在空间 ${currentSpace()} 清除${target}？将移除 ${counts.source_messages || 0} 条原始消息、` +
           `${counts.source_spans || 0} 个来源片段、${counts.cards || 0} 张依赖记忆卡` +
           `（包含引用该来源的跨会话卡）。此操作不可恢复；现有备份不会同步删除。`,
           { danger: true });
-        if (!confirmed) return;
+        if (!confirmed || !current()) return;
         const result = await api('/api/session/purge', { session_id, execute: true }, undefined, view);
-        notice('#records-notice', `已清除来源会话 ${session_id}，移除 ${result.count || 0} 张依赖卡。`);
+        if (note && current()) notice('#note-notice', '已清除本次笔记的归档原文。');
+        if (!note) notice('#records-notice', `已清除来源会话 ${session_id}，移除 ${result.count || 0} 张依赖卡。`);
         loadRecords($('#search-q').value.trim(), true); refresh();
         $('#record-detail').hidden = true;
       } catch (e) { notice('#records-notice', e.message); }
+      finally { btn.removeAttribute('aria-busy'); }
     },
     async 'record-delete'(btn) {
       const id = btn.dataset.id;
       const view = state?.memory_revision;
-      if (!(await uiConfirm(`删除空间 ${currentSpace()} 的记忆卡 ${id}？这会删除派生卡及其证据链接，原始会话仍保留。`, { danger: true }))) return;
+      const retained = state?.derived_only ? '' : '归档库中的原文仍会保留。';
+      if (!(await uiConfirm(`删除空间 ${currentSpace()} 的记忆卡 ${id} 及其证据链接？${retained}`, { danger: true }))) return;
       try {
         const out = await api('/api/records/delete', { id }, undefined, view);
         if (out.ok) {
-          notice('#records-notice', `已删除 ${id}；原始会话仍保留`);
+          notice('#records-notice', `已删除 ${id}。${out.source_retained ? '归档原文仍保留。' : ''}`);
           loadRecords($('#search-q').value.trim(), true); refresh();
           $('#record-detail').hidden = true;
         } else notice('#records-notice', '删除失败：未找到该卡');
@@ -1977,6 +2084,7 @@ function bind() {
     loadRecords($('#search-q').value.trim());
   };
   $('#form-note').onsubmit = saveNote;
+  $('#note-text').addEventListener('input', clearNoteNotice);
   $('#sel-kind').addEventListener('change', () =>
     loadRecords($('#search-q').value.trim(), true));
   document.addEventListener('keydown', (e) => {
@@ -1995,9 +2103,11 @@ function bind() {
     btn.setAttribute('aria-busy', 'true');
     try {
       const out = await api('/api/ingest', { text });
-      $('#ingest-text').value = '';
+      if (!out.requires_resubmission && $('#ingest-text').value.trim() === text) {
+        $('#ingest-text').value = '';
+      }
       // P2-9：导入结果同时展示 info/warning（不再只显示会话数）
-      let msg = `已导入 ${out.sessions} 个会话，落库 ${out.atoms_added ?? out.atoms ?? 0} 条原子，现有 ${out.cards} 张记忆卡`;
+      let msg = `已导入 ${out.sessions} 个会话，新增 ${out.cards_added ?? 0} 张记忆卡，现有 ${out.cards} 张`;
       if (out.info) msg += `；${out.info}`;
       notice('#records-notice', msg);
       if (out.warning) notice('#records-notice', `${msg}\n${warnText(out.warning)}`);
@@ -2023,15 +2133,24 @@ function bind() {
         if (kind === 'em') embedDirty = true;
       });
     }
-    $(`#${kind}-url`).addEventListener('keydown', event => {
-      if (event.key === 'Enter') { event.preventDefault(); queryModels(kind); }
+    const model = $(`#${kind}-model`);
+    for (const suffix of ['url', 'key']) {
+      $(`#${kind}-${suffix}`).addEventListener('keydown', event => {
+        if (event.key !== 'Enter' || event.isComposing) return;
+        if (suffix === 'key' && model.value.trim()) return;
+        event.preventDefault();
+        queryModels(kind);
+      });
+    }
+    model.addEventListener('input', () => {
+      syncModelChoice(kind);
+      if (kind === 'em') embedDirty = true;
     });
     $(`#${kind}-model-choice`).addEventListener('change', event => {
-      if (event.target.value) $(`#${kind}-model`).value = event.target.value;
+      if (event.target.value) model.value = event.target.value;
       if (kind === 'em') embedDirty = true;
     });
   }
-  $('#em-model').addEventListener('input', () => { embedDirty = true; });
   $('#pf-protocol').addEventListener('change', () => {
     resetModelQuery('pf'); updateProfileProtocol();
   });
@@ -2051,10 +2170,10 @@ function bind() {
           clear_api_key: $('#pf-clear-key').checked,
         },
       });
-      $('#panel-editor').hidden = true;
+      closeEditor();
       notice('#link-notice', '连接已保存。「启动系统」后生效。');
       refresh();
-    } catch (err) { notice('#link-notice', err.message); }
+    } catch (err) { notice('#pf-check-msg', err.message); }
   };
 
   $('#embed-tier').onchange = () => {
@@ -2067,6 +2186,7 @@ function bind() {
   $('#form-embed').onsubmit = async (event) => {
     event.preventDefault();
     const form = event.currentTarget;
+    resetModelQuery('em');
     const controls = [...form.querySelectorAll('input, select, button'),
       ...$('#embed-presets').querySelectorAll('button')];
     const previouslyDisabled = controls.map(control => control.disabled);
@@ -2077,7 +2197,6 @@ function bind() {
         api_key: $('#em-key').value.trim(), clear_api_key: $('#em-clear-key').checked,
       },
     };
-    resetModelQuery('em');
     controls.forEach(control => { control.disabled = true; });
     form.setAttribute('aria-busy', 'true');
     try {
@@ -2132,11 +2251,10 @@ let lastRecordsCache = { rows: [] };
 async function boot() {
   wireTheme();
   wireDialogs();
-  wireReadouts();
   const toastClose = $('#ingest-toast-close');
   if (toastClose) toastClose.addEventListener('click', hideIngestToast);
   bind();
-  $('#status-date').textContent = `${todayField()} │ LMEM v5`;
+  $('#status-date').textContent = todayField();
   route();
   await refresh();
   setInterval(async () => {

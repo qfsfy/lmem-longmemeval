@@ -8,7 +8,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date
@@ -17,6 +16,8 @@ from uuid import uuid4
 from .schema import Session, Turn, fact_tokens, card_fact_key
 from .timebase import parse_day, today_iso
 from .input_pipeline import SourceSpan, source_span, slice_span
+from .source_archive import (PAYLOAD_DDL, SourceRetentionConflict, initialize_sources,
+                             is_attached)
 
 SOURCE_TABLES = ("source_messages", "source_spans", "source_episodes",
                  "memory_evidence", "pending_inputs", "source_revisions", "source_heads",
@@ -28,17 +29,11 @@ FORGET_BARRIER_DDL = """CREATE TABLE IF NOT EXISTS source_forget_barriers(
  request_id TEXT NOT NULL, card_id TEXT NOT NULL, fact_key TEXT NOT NULL,
  message_id TEXT NOT NULL, PRIMARY KEY(request_id,card_id,message_id)
 )"""
-SOURCE_DDL = f"""
+_METADATA_DDL = f"""
 {FORGET_BARRIER_DDL};
 CREATE INDEX IF NOT EXISTS idx_source_barrier_message ON source_forget_barriers(message_id);
 CREATE INDEX IF NOT EXISTS idx_source_barrier_card ON source_forget_barriers(card_id);
 CREATE INDEX IF NOT EXISTS idx_source_barrier_fact ON source_forget_barriers(fact_key);
-CREATE TABLE IF NOT EXISTS source_messages(
- message_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, conversation_id TEXT,
- date TEXT NOT NULL, turn_index INTEGER NOT NULL, role TEXT NOT NULL,
- content TEXT NOT NULL, captured_at TEXT DEFAULT CURRENT_TIMESTAMP
-);
-CREATE INDEX IF NOT EXISTS idx_source_conversation ON source_messages(conversation_id, date);
 CREATE TABLE IF NOT EXISTS source_revisions(
  revision_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, conversation_id TEXT,
  date TEXT NOT NULL, message_ids TEXT NOT NULL,
@@ -47,9 +42,11 @@ CREATE TABLE IF NOT EXISTS source_revisions(
 CREATE TABLE IF NOT EXISTS source_heads(
  session_id TEXT PRIMARY KEY, revision_id TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_source_revision_conversation ON source_revisions(conversation_id,date);
 CREATE TABLE IF NOT EXISTS source_spans(
  source_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, start INTEGER, end INTEGER
 );
+CREATE INDEX IF NOT EXISTS idx_source_span_message ON source_spans(message_id);
 CREATE TABLE IF NOT EXISTS source_episodes(
  episode_id TEXT PRIMARY KEY, session_id TEXT, boundary_reason TEXT,
  span_ids TEXT, context_ids TEXT, status TEXT DEFAULT 'captured',
@@ -64,22 +61,18 @@ CREATE TABLE IF NOT EXISTS memory_evidence(
  card_id TEXT, source_id TEXT, quote_start INTEGER, quote_end INTEGER,
  PRIMARY KEY(card_id, source_id, quote_start, quote_end)
 );
-CREATE TABLE IF NOT EXISTS pending_inputs(
- pending_id TEXT PRIMARY KEY, session_id TEXT, conversation_id TEXT,
- quote TEXT, reason TEXT, status TEXT DEFAULT 'pending', update_key TEXT NOT NULL DEFAULT ''
-);
+CREATE INDEX IF NOT EXISTS idx_evidence_source ON memory_evidence(source_id);
 CREATE TABLE IF NOT EXISTS source_retries(
  session_id TEXT PRIMARY KEY, revision_id TEXT NOT NULL, ready_at REAL NOT NULL,
  claim TEXT NOT NULL DEFAULT '', episode_offset INTEGER NOT NULL DEFAULT 0
 );
 """
+# Single-file DDL for legacy imports and migration fixtures.
+SOURCE_DDL = _METADATA_DDL + PAYLOAD_DDL.format(schema="main")
+
 
 class SourceRevisionChanged(RuntimeError):
     """The session was replaced or removed while work was in flight."""
-
-
-class SourceRetentionConflict(ValueError):
-    """The requested source retention differs from the memory space policy."""
 
 
 def capture_forget_barrier(conn, card, request_id: str, fact_key: str) -> None:
@@ -92,7 +85,7 @@ def capture_forget_barrier(conn, card, request_id: str, fact_key: str) -> None:
     """
     conn.execute(FORGET_BARRIER_DDL)
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    if "source_messages" not in tables:
+    if "source_messages" not in tables and not is_attached(conn):
         return
     mids = set()
     if {"memory_evidence", "source_spans"} <= tables:
@@ -204,8 +197,7 @@ class SourceRepository:
     def __init__(self, store, *, derived_only: bool = False):
         self.store = store
         self.derived_only = derived_only
-        self._initialize()
-        store.write_txn(self._bind_storage_mode)
+        store.run_write(self._initialize)
 
     def _bind_storage_mode(self):
         # Keep the mode across reset and guard concurrent opens of an empty space.
@@ -214,29 +206,24 @@ class SourceRepository:
         if mode is None:
             legacy_tables = (*SOURCE_TABLES, "cards", "sessions", "source_retries", "forget_requests",
                              "forget_items", "forget_plans", "forget_tombstones", "card_transitions")
+            existing = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if self.derived_only and any(conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
-                                         for table in legacy_tables):
+                                         for table in legacy_tables if table in existing):
                 raise SourceRetentionConflict("已有记忆库含旧版记录，请为只存派生事实选择独立的新空间")
             conn.execute("INSERT INTO source_storage_mode VALUES(1,?)", (int(self.derived_only),))
         elif bool(mode[0]) != self.derived_only:
             raise SourceRetentionConflict("此记忆空间的原文保留策略不同，请选择独立的记忆空间")
 
-    @_source_write
     def _initialize(self):
         store = self.store
         with store._lock:
-            store.conn.executescript(SOURCE_DDL)
+            store.conn.executescript(_METADATA_DDL)
+            store.write_txn(self._bind_storage_mode)
+            initialize_sources(store, derived_only=self.derived_only)
             columns = {r[1] for r in store.conn.execute("PRAGMA table_info(source_episodes)")}
             for column in ("revision_id", "current_attempt_id"):
                 if column not in columns:
                     store.conn.execute(f"ALTER TABLE source_episodes ADD COLUMN {column} TEXT")
-            pending_columns = {r[1] for r in store.conn.execute("PRAGMA table_info(pending_inputs)")}
-            if "update_key" not in pending_columns:
-                try:
-                    store.conn.execute("ALTER TABLE pending_inputs ADD COLUMN update_key TEXT NOT NULL DEFAULT ''")
-                except sqlite3.OperationalError as exc:
-                    if "duplicate column name" not in str(exc).lower():
-                        raise
             self._migrate_unambiguous_sources()
             with store.conn:
                 for card in store.all_cards():
@@ -848,6 +835,10 @@ class SourceRepository:
             counts = dict(cards=len(cards), source_messages=len(mids), source_spans=len(span_ids),
                 source_episodes=len(affected_episodes), source_episode_attempts=len(affected_attempts),
                 memory_evidence=sum(cid in cards or sid in span_ids for cid, sid, *_ in evidence))
+            if not self.derived_only:
+                counts["legacy_cards"] = sum(
+                    sid == session_id or cid in audit_card_ids
+                    for cid, sid in cur.execute("SELECT card_id,session_id FROM archive.legacy_cards"))
             for table in ("source_heads", "source_revisions", "pending_inputs", "sessions"):
                 counts[table] = cur.execute(
                     f"SELECT COUNT(*) FROM {table} WHERE session_id=?", (session_id,)).fetchone()[0]
@@ -888,6 +879,10 @@ class SourceRepository:
                             "scope=NULL,assertion_type=NULL,condition=NULL WHERE fact_key=?", (key,))
             for cid in audit_card_ids:
                 cur.execute("DELETE FROM forget_items WHERE card_id=?", (cid,))
+            if not self.derived_only:
+                cur.execute("DELETE FROM archive.legacy_cards WHERE session_id=?", (session_id,))
+                cur.executemany("DELETE FROM archive.legacy_cards WHERE card_id=?",
+                                ((cid,) for cid in audit_card_ids))
             for sid in span_ids:
                 cur.execute("DELETE FROM memory_evidence WHERE source_id=?", (sid,))
                 cur.execute("DELETE FROM source_spans WHERE source_id=?", (sid,))

@@ -123,7 +123,9 @@ def discover_models(protocol: str, base_url: str, api_key: str | None = None,
         endpoints = [base + "/tags"]
     else:
         endpoints = [base + "/models"]
-        if protocol == "openai" and parsed.path == "/v1":
+        # Chat Completions and Responses share the same catalog on compatible
+        # servers. Never strip a configured gateway prefix when trying alternatives.
+        if protocol in {"openai", "openai_responses"} and parsed.path == "/v1":
             origin = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "", "", ""))
             endpoints.extend([origin + "/models", origin + "/api/tags"])
     deadline = time.monotonic() + budget

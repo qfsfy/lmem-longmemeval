@@ -24,10 +24,13 @@ from lmem.verification import (DEFAULT_VERIFICATION_STRATEGY, VerificationStrate
 
 from lmem.llm.client import (BaseBackend, OperationBudgetExceeded, make_protocol_backend,
                              operation_deadline, remaining_request_budget)
+from lmem.llm.answer import AnswerBudget, AnswerIncomplete, bounded_reader_config
 from lmem.memory.forget import ForgetService
 from lmem.memory.excerpts import (MAX_CONFIGURED_EXCERPTS, MAX_EXCERPTS, MAX_FUSED_EXCERPTS,
                                  interleave_excerpts, retrieve_excerpts)
-from lmem.memory.memory_types import memory_type, rank_memory_types, refers_to_working_memory
+from lmem.memory.memory_types import (focus_working_answer, memory_type, prioritize_recent_facts,
+                                     rank_memory_types, refers_to_working_memory)
+from lmem.memory.facts import direct_fact_hit
 from lmem.memory.schema import MemoryCard, Session, Turn
 from lmem.memory.input_pipeline import SourceSpan, parse_text_sessions
 from lmem.memory.grounding import contextual_episodes
@@ -43,7 +46,7 @@ from systems.write import (AtomStore, _EXTRACT_REASON_CN, dedupe_atoms,
 from systems.update_review import load_prior_states
 from systems.retrieval import retrieve_atoms
 from systems.query import analyze_query_rules
-from systems.prompts import ABSTAIN_PHRASE, GEN_SYSTEM_V3, QTYPE_HINTS
+from systems.prompts import ABSTAIN_PHRASE, GEN_SYSTEM_V3
 from systems.prompts import evidence_lines, build_prompt, RETRY_ADDON
 from systems.evidence import budget_evidence, DEFAULT_EVIDENCE_TOKENS
 from systems.runner import ABSTAIN   # 官方拒答串唯一来源（版本文件各自冻结不改）
@@ -61,13 +64,19 @@ _INDEX_RETRY_MIN_S = 5.0
 _INDEX_RETRY_MAX_S = 60.0
 
 
-def _tracked_operation(method):
+def _tracked_operation(method=None, *, answer=False):
+    if method is None:
+        return lambda fn: _tracked_operation(fn, answer=answer)
+
     @wraps(method)
     def wrapped(self, *args, **kwargs):
         self._begin_operation()
         token = None
-        if operation_deadline.get() is None:
-            token = operation_deadline.set(time.monotonic() + self.resilience.operation_timeout_s)
+        deadline = operation_deadline.get()
+        if deadline is None or (answer and self.answer_timeout_s is not None):
+            timeout = (self.answer_timeout_s if answer else None) or self.resilience.operation_timeout_s
+            local_deadline = time.monotonic() + timeout
+            token = operation_deadline.set(min(local_deadline, deadline) if deadline is not None else local_deadline)
         try:
             return method(self, *args, **kwargs)
         finally:
@@ -177,7 +186,8 @@ class InteractiveMemory:
                  source_excerpts: bool = False, avoid_full_source_sessions: bool = False,
                  verification_strategy: VerificationStrategy | None = None,
                  excerpt_ranking: str = "passage", excerpt_limit: int = MAX_EXCERPTS,
-                 typed_memory: bool = False) -> None:
+                 typed_memory: bool = False, answer_max_tokens: int = 8192,
+                 answer_timeout_s: float | None = None) -> None:
         from lmem.spaces import validate_space
         if verification_strategy is None:
             verification_strategy = getattr(harness_config, "verification_strategy", DEFAULT_VERIFICATION_STRATEGY)
@@ -211,6 +221,13 @@ class InteractiveMemory:
         self._injected_model_config = model_config
         self.harness_config = harness_config
         self.evidence_tokens = evidence_tokens
+        if type(answer_max_tokens) is not int or not 64 <= answer_max_tokens <= 65536:
+            raise ValueError("answer_max_tokens must be an integer from 64 to 65536")
+        if answer_timeout_s is not None and (
+                type(answer_timeout_s) not in (int, float) or not 0 < answer_timeout_s <= 600):
+            raise ValueError("answer_timeout_s must be greater than 0 and at most 600")
+        self.answer_max_tokens = answer_max_tokens
+        self.answer_timeout_s = answer_timeout_s
         self._fallback_instance = None
         self._route_lock = threading.RLock()
         self._route_trace = threading.local()
@@ -329,14 +346,14 @@ class InteractiveMemory:
         return make_protocol_backend(c.protocol, cfg)
 
     def _model_cfg(self, purpose: str = "gen"):
-        """解析当前 LLM 配置（purpose ∈ gen/extract 决定 max_tokens 预算）。
+        """解析当前 LLM 配置（生成、核验与抽取的输出预算相互独立）。
 
         配置只来自当前连接，缺失模型保持空值；查询按钮负责模型发现。
         解析结果缓存到 _resolved_cache，供降级链与 api_health 复用。
         """
         if self._injected_model_config is not None:
             return self._injected_model_config
-        max_tokens = 800 if purpose == "extract" else 400   # 抽取 JSON 易截断，800 安全
+        max_tokens = {"extract": 800, "verify": 400, "gen": self.answer_max_tokens}[purpose]
         c = self.llm_choice
         key_error = self._llm_key_error
         if c.protocol != "mock" and key_error:
@@ -399,33 +416,44 @@ class InteractiveMemory:
             self._degrade_until = 0.0
             self._record_route("ok", None)
 
-    def _call_fb(self, *, task, model_cfg, system, user, extra=None, schema=None):
-        """备用端点调用（匹配协议的后端 + fast_fail 预算，design §3.5/§3.9）。"""
-        remaining_request_budget(self.resilience.llm_timeout_s)
-        backend = self._fallback_backend(model_cfg)
-        return backend.complete(task=task, model_cfg=model_cfg, system=system,
-                                user=user, extra=extra, schema=schema,
-                                fast_fail=True)
-
     def _complete(self, *, task: str, system: str, user: str, extra=None,
-                  purpose: str = "gen", schema=None):
+                  purpose: str = "gen", schema=None, budget=None, primary_failure=""):
         """Try the configured service, then an explicit fallback, then evidence.
 
         The circuit also applies when no backup is configured. Local evidence is
         reported as retrieval, never as a successful model-generated answer.
         """
-        status = "unavailable: primary cooling down"
-        if time.time() >= self._degrade_until:
+        if task == "generate" and budget is None:
+            budget = AnswerBudget(self.answer_max_tokens, self.answer_timeout_s, self.resilience, {})
+
+        def request(backend, cfg):
+            kwargs = dict(task=task, model_cfg=cfg, system=system, user=user, extra=extra,
+                          schema=schema, fast_fail=True)
+            if task == "generate":
+                return budget.complete(backend, **kwargs)
+            remaining_request_budget(self.resilience.llm_timeout_s)
+            if task == "verify":
+                kwargs["model_cfg"] = bounded_reader_config(cfg)
             try:
+                result = backend.complete(**kwargs)
+            except Exception:
+                # HTTP libraries can wrap an expired verification deadline as a
+                # connection failure. Don't cool down either provider for it.
                 remaining_request_budget(self.resilience.llm_timeout_s)
-                cfg = self._model_cfg(purpose)
-                out = self.backend.complete(task=task, model_cfg=cfg, system=system,
-                                            user=user, extra=extra, schema=schema,
-                                            fast_fail=True)
-                if task == "generate" and not (out.text or "").strip():
-                    raise ValueError("模型返回空内容")
+                raise
+            if task == "verify" and getattr(result, "finish_reason", "") == "length":
+                raise AnswerIncomplete("verification_token_limit")
+            return result
+
+        status = primary_failure or "unavailable: primary cooling down"
+        if not primary_failure and time.time() >= self._degrade_until:
+            try:
+                cfg = self._model_cfg("verify" if task == "verify" else purpose)
+                out = request(self.backend, cfg)
                 self._reset_degrade_state()
                 return out
+            except AnswerIncomplete as exc:
+                status = str(exc)
             except OperationBudgetExceeded:
                 status = "operation_budget_exhausted"
             except Exception as exc:
@@ -436,14 +464,16 @@ class InteractiveMemory:
                 with self._route_lock:
                     self._degrade_until = time.time() + self.resilience.llm_cooldown_s
         fb = self._fallback_cfg()
-        if fb is not None and time.time() >= getattr(self, "_fallback_retry_at", 0):
+        if (fb is not None and time.time() >= getattr(self, "_fallback_retry_at", 0)
+                and (budget is None or budget.remaining >= 16)):
             try:
-                out = self._call_fb(task=task, model_cfg=fb, system=system,
-                                    user=user, extra=extra, schema=schema)
-                if task == "generate" and not (out.text or "").strip():
-                    raise ValueError("备用模型返回空内容")
+                if task == "generate":
+                    fb = replace(fb, max_tokens=self.answer_max_tokens)
+                out = request(self._fallback_backend(fb), fb)
                 self._record_route(status, "fallback")
                 return out
+            except AnswerIncomplete as exc:
+                status = str(exc)
             except OperationBudgetExceeded:
                 status = "operation_budget_exhausted"
             except Exception as exc:
@@ -457,8 +487,10 @@ class InteractiveMemory:
         evidence = (extra or {}).get("evidence", [])
         lines = [f"[{item.get('cite', i)}] {item['content']}"
                  for i, item in enumerate(evidence, 1) if item.get("content")]
-        text = ("模型服务暂不可用，以下是检索到的记忆卡：\n" + "\n".join(lines)
-                if lines else ABSTAIN)
+        message = {"answer_token_limit": "回答达到输出预算，未能生成完整内容",
+                   "empty_completion": "模型没有返回可见回答",
+                   "operation_budget_exhausted": "本轮回答超时"}.get(status, "模型服务暂不可用")
+        text = (message + "，以下是检索到的记忆卡：\n" + "\n".join(lines) if lines else ABSTAIN)
         return Completion(text=text, model="evidence")
 
     def _extract_session(self, backend, config, session, capture_episode, episodes=None):
@@ -647,7 +679,8 @@ class InteractiveMemory:
 
     @_tracked_operation
     def save_note(self, text: str) -> dict:
-        """Keep an explicit user note verbatim without running extraction."""
+        """Archive the complete manual note and publish only locally recognized facts."""
+        from lmem.memory.facts import note_projection
         self._require_open()
         if not isinstance(text, str) or not text.strip():
             raise ValueError("请填写笔记内容")
@@ -657,7 +690,8 @@ class InteractiveMemory:
         digest = hashlib.sha256(f"manual-note\0{day}\0{text}".encode()).hexdigest()
         session = Session(f"note-{digest[:24]}", day, [Turn("user", text)])
         episodes = contextual_episodes(session)
-        card = MemoryCard(kind="note", content=text, id=digest[:12], subject="user",
+        summary, kind = note_projection(text)
+        card = MemoryCard(kind="note", content=summary, atom_kind=kind, id=digest[:12], subject="user",
                           assertion_type="user_statement", valid_from=day, observed_at=day,
                           session_id=session.session_id)
 
@@ -665,11 +699,13 @@ class InteractiveMemory:
             existing = self.store.get(card.id)
             if existing is not None:
                 return "skipped_tombstone" if existing.forgotten else "already_saved"
-            status = self.store.add_card(card)
+            status = self.store.add_card(card) if summary else "archived_only"
             if status == "skipped_tombstone":
                 return status
             self.sources.capture(session, episodes, record_attempts=False)
             self.store.add_session(session.session_id, day, 1)
+            if not summary:
+                return status
             refs = [dict(source_id=span.source_id, session_id=span.session_id,
                          start=span.start, end=span.end, quote=span.text)
                     for episode in episodes for span in episode.spans]
@@ -681,7 +717,9 @@ class InteractiveMemory:
         status = self.store.write_txn(write)
         if status == "inserted":
             self._refresh_index_if_built()
-        return {"status": status, "id": card.id if status != "skipped_tombstone" else "",
+        saved = status in ("inserted", "already_saved")
+        return {"status": status, "id": card.id if saved else "", "content": summary if saved else "",
+                "session_id": session.session_id if status != "skipped_tombstone" else "",
                 "space": self.space, "persistent": self.store.path != ":memory:"}
 
     @_tracked_operation
@@ -880,6 +918,10 @@ class InteractiveMemory:
                 warning += f"已降级到{destination}；原文已保存。"
             if trace["fallback_extract_status"] not in ("", *_HEALTHY_EXTRACTION_REASONS):
                 warning += f"备用抽取失败（{trace['fallback_extract_status']}）。"
+            level = "warning"
+        if not self.atoms.derived_only and stats.atoms_skipped_source_copy:
+            warning = "；".join(filter(None, [warning,
+                f"跳过 {stats.atoms_skipped_source_copy} 条含原文的候选，完整消息已单独归档"]))
             level = "warning"
         update_info = []
         if stats.updates_pending:
@@ -1226,6 +1268,8 @@ class InteractiveMemory:
                        "as_of_filter": retrieval_config.as_of_filter}
         if not include_profile_padding:
             options["include_profile_padding"] = False
+        if excerpts_enabled:
+            options["exclude_forgotten"] = True
         ev = hybrid_retrieve(self.store, self._ready_index(), question, as_of,
                              valid_at=valid_at, known_at=known_at,
                              include_visible_ids=excerpts_enabled, **options)
@@ -1258,7 +1302,8 @@ class InteractiveMemory:
         # 取 0.3：只滤纯虚词噪声，不误伤同义改述。
         ZERO_SIGNAL_BM25 = 0.3
         if not excerpts and (not cards or (bm25_top < ZERO_SIGNAL_BM25
-                             and (self.index is None or cos_top < 0.35))):
+                             and (self.index is None or cos_top < 0.35)
+                             and not (ev.lexical_hits and direct_fact_hit(question, cards)))):
             return ev, None, meta
 
         cards = dedupe_atoms(cards, info["qtype"] in ("temporal_reasoning",
@@ -1266,7 +1311,12 @@ class InteractiveMemory:
         if excerpts:
             cards = interleave_excerpts(cards, excerpts)
         if self.typed_memory:
+            if working_conversation and not excerpts_enabled:
+                cards = prioritize_recent_facts(self.store, cards, question, working_conversation,
+                                                known_at or as_of or valid_at or today_iso())
             cards = rank_memory_types(cards, question, info)
+            if working_conversation:
+                cards = focus_working_answer(cards, question)
         cards, budget_meta = budget_evidence(cards, question, max_tokens=self.evidence_tokens)
         meta.update(budget_meta)
         meta["n_evidence"] = len(cards)
@@ -1292,7 +1342,7 @@ class InteractiveMemory:
                                                    include_profile_padding=False)
         return [c.content[:400] for c in (cards or [])[:3]]
 
-    @_tracked_operation
+    @_tracked_operation(answer=True)
     def answer(self, question: str, as_of: Optional[str] = None, *,
                valid_at: Optional[str] = None, known_at: Optional[str] = None,
                use_source_excerpts: bool | None = None,
@@ -1307,20 +1357,22 @@ class InteractiveMemory:
         meta["verification_strategy"] = policy
         if cards is None:
             return self._no_evidence(meta)
+        budget = AnswerBudget(self.answer_max_tokens, self.answer_timeout_s, self.resilience, meta)
         as_of, bm25_top, info = ev.as_of, ev.bm25_top, ev.info
         if self.harness_config is not None:
             try:
                 if time.time() < self._degrade_until:
                     raise RuntimeError("模型连接冷却中")
-                return self._answer_configured(question, cards, as_of, meta, info, ev=ev)
+                return self._answer_configured(question, cards, as_of, meta, info, budget, ev=ev)
             except Exception as exc:
-                if not isinstance(exc, OperationBudgetExceeded):
+                if not isinstance(exc, (OperationBudgetExceeded, AnswerIncomplete)):
                     with self._route_lock:
                         if time.time() >= self._degrade_until:
                             self._degrade_until = time.time() + self.resilience.llm_cooldown_s
                 evidence = [c.brief(i) for i, c in enumerate(cards, 1)]
                 comp, answer_obj = self._generate_cited(
-                    question, build_prompt(cards, question, as_of, info["qtype"]), evidence)
+                    question, build_prompt(cards, question, as_of, info["qtype"], typed_memory=self.typed_memory), evidence,
+                    budget=budget, primary_failure=str(exc) if isinstance(exc, AnswerIncomplete) else "")
                 route_status, target = self._route_trace.result
                 generated = target != "evidence"
                 meta.update(degraded=True, confidence=0.0, abstained=False,
@@ -1329,28 +1381,21 @@ class InteractiveMemory:
                 return self._finish_reader(question, cards, as_of, meta, answer_obj, {
                     "generated": generated, "degraded_to": target, "llm_status": route_status})
         final_cards = cards              # final_evidence 追踪点（design §3.1）
-        hint = QTYPE_HINTS.get(info["qtype"], "")
-        lines = evidence_lines(final_cards)
-        user = (f"Question date: {as_of or 'unknown'}\nQuestion: {question}\n"
-                + (f"Hint: {hint}\n" if hint else "")
-                + "\nMemories:\n" + ("\n".join(lines) if lines else "(none)"))
+        user = build_prompt(final_cards, question, as_of, info["qtype"], typed_memory=self.typed_memory)
         briefs = [c.brief(i) for i, c in enumerate(final_cards, 1)]
-        comp, answer_obj = self._generate_cited(question, user, briefs)
+        _, answer_obj = self._generate_cited(question, user, briefs, budget=budget)
         ans = answer_obj.answer
-        meta["usage"] = dict(comp.usage or {})
 
         # 假拒答恢复（真实模型才值得重试）；final_evidence 切换为 focus
-        if (self.llm_choice.protocol != "mock"
+        if (self.llm_choice.protocol != "mock" and budget.remaining >= 64
                 and ans.lower().strip(". !") == ABSTAIN_PHRASE and bm25_top >= 3):
             focus = final_cards[:8]
             lines2 = evidence_lines(focus)
-            comp2, retry_answer = self._generate_cited(
+            _, retry_answer = self._generate_cited(
                 question, (f"Question date: {as_of or 'unknown'}\nQuestion: {question}\n"
                       "\nMemories:\n" + "\n".join(lines2)),
-                [c.brief(i) for i, c in enumerate(focus, 1)], retry=True)
+                [c.brief(i) for i, c in enumerate(focus, 1)], budget=budget, retry=True)
             ans2 = retry_answer.answer
-            for key, value in (comp2.usage or {}).items():
-                meta["usage"][key] = meta["usage"].get(key, 0) + value
             meta["retried"] = True
             if ans2.lower().strip(". !") != ABSTAIN_PHRASE:
                 ans = ans2
@@ -1368,10 +1413,8 @@ class InteractiveMemory:
                      "degraded_to": target or "",
                      "llm_status": route_status}
         def revise(verdict):
-            comp, revised = self._generate_cited(question, build_prompt(final_cards, question, as_of),
-                [c.brief(i) for i, c in enumerate(final_cards, 1)], reader_feedback=verdict)
-            for key, value in (comp.usage or {}).items():
-                meta["usage"][key] = meta["usage"].get(key, 0) + value
+            _, revised = self._generate_cited(question, build_prompt(final_cards, question, as_of),
+                [c.brief(i) for i, c in enumerate(final_cards, 1)], budget=budget, reader_feedback=verdict)
             status, destination = self._route_trace.result
             return revised, {"generated": destination != "evidence", "degraded_to": destination or "",
                              "llm_status": status}
@@ -1390,7 +1433,8 @@ class InteractiveMemory:
                 "citations": [], "citation_status": "abstain",
                 "generated": False, "degraded_to": "", "llm_status": "ok"}
 
-    def _generate_cited(self, question, prompt, evidence, *, retry=False, reader_feedback=None):
+    def _generate_cited(self, question, prompt, evidence, *, budget, retry=False,
+                        reader_feedback=None, primary_failure=""):
         from lmem.pipeline.generator import (AnswerObj, CLAIM_INSTRUCTIONS, REVISION_SYSTEM,
                                              REVISION_OUTPUT_RULES, with_reader_feedback)
         from systems.prompts import SOURCE_QUOTE_INSTRUCTIONS
@@ -1398,7 +1442,7 @@ class InteractiveMemory:
         if reader_feedback:
             prompt = with_reader_feedback(prompt, reader_feedback)
         stage = "revision" if reader_feedback else "abstention_retry" if retry else "initial"
-        comp = self._complete(task="generate", schema=AnswerObj,
+        comp = self._complete(task="generate", schema=AnswerObj, budget=budget, primary_failure=primary_failure,
                               system=(REVISION_SYSTEM if reader_feedback else GEN_SYSTEM_V3) + quote_rules
                                      + (RETRY_ADDON if retry else "")
                                      + (REVISION_OUTPUT_RULES if reader_feedback else CLAIM_INSTRUCTIONS),
@@ -1429,7 +1473,7 @@ class InteractiveMemory:
                   "partial" if claims else "unattributed")
         return {"citations": citations, "claim_citations": claims, "citation_status": status}
 
-    def _answer_configured(self, question, cards, as_of, meta, info, *, ev=None):
+    def _answer_configured(self, question, cards, as_of, meta, info, budget, *, ev=None):
         """Compatibility configuration executes inside the same retrieval/kernel path."""
         from lmem.pipeline.generator import generate_answer
         from lmem.pipeline.router import pick_model, should_upgrade
@@ -1439,12 +1483,15 @@ class InteractiveMemory:
         model = pick_model(cfg.router, qtype, cfg.flash, cfg.flagship)
         route = "flagship" if model is cfg.flagship else "flash"
         started = time.perf_counter()
-        answer = generate_answer(self.backend, model, question, cards, as_of, qtype,
-                                 evidence_budgeted=True, fast_fail=True)
+        def generate(feedback=None):
+            return generate_answer(self.backend, model, question, cards, as_of, qtype,
+                                   evidence_budgeted=True, fast_fail=True, reader_feedback=feedback,
+                                   answer_budget=budget, typed_memory=self.typed_memory)
+
+        answer = generate()
         if should_upgrade(cfg.router, answer, qtype):
             model = cfg.flagship
-            answer = generate_answer(self.backend, model, question, cards, as_of, qtype,
-                                     evidence_budgeted=True, fast_fail=True)
+            answer = generate()
             route = "flash->flagship"
         # Record the successful generation now. Verification can subsequently
         # fail and must retain its own, newer endpoint cooldown for the next call.
@@ -1458,8 +1505,7 @@ class InteractiveMemory:
                     timings_ms={"generate_ms": int((time.perf_counter()-started)*1000)})
         trace = {"generated": True, "degraded_to": "", "llm_status": "ok"}
         def revise(verdict):
-            revised = generate_answer(self.backend, model, question, cards, as_of, qtype,
-                                      evidence_budgeted=True, fast_fail=True, reader_feedback=verdict)
+            revised = generate(verdict)
             revised, _ = apply_gate(revised, coverage, cfg.gate)
             return revised, trace
         return self._finish_reader(question, cards, as_of, meta, answer, trace,
@@ -1592,7 +1638,14 @@ class InteractiveMemory:
                     f"[{i}] {item['content']}" for i, item in enumerate(evidence, 1))
         if trace["degraded_to"] == "evidence":
             meta["degraded"] = True
-            meta.setdefault("warning", "模型服务不可用，以下为检索记录")
+            if trace["llm_status"] == "answer_token_limit":
+                meta["warning"] = "回答达到输出预算。可调高单轮输出上限或降低模型思考强度。"
+            elif trace["llm_status"] == "empty_completion":
+                meta["warning"] = "模型没有返回可见回答，以下为检索记录"
+            elif trace["llm_status"] == "operation_budget_exhausted":
+                meta["warning"] = "本轮回答超时，以下为检索记录"
+            else:
+                meta.setdefault("warning", "模型服务不可用，以下为检索记录")
         meta["abstained"] = answer.abstained or text.lower().strip(". !") == ABSTAIN_PHRASE
         if "confidence" in meta:
             meta["confidence"] = answer.confidence if trace["generated"] else 0.0
@@ -1617,28 +1670,32 @@ class InteractiveMemory:
         self._ensure_index_fresh()
         as_of, valid_at, known_at = query_dates(as_of, valid_at, known_at)
         visibility = "MANAGE" if include_invalid else "CURRENT"
+        fact_followup = working_conversation and not excerpts_enabled and not include_invalid
+        candidate_k = max(k, 8) if fact_followup else k
         if as_of or valid_at or known_at:
             if include_invalid:
                 raise ValueError("Historical search cannot be combined with include_invalid")
             pool = self.store.temporal_cards(valid_at or as_of or known_at, known_at or as_of,
                                              legacy_as_of=bool(as_of))
-            cards = self.store.rank_lexical(query, k, {c.id: c for c in pool})
+            if excerpts_enabled:
+                pool = [c for c in pool if not c.forgotten]
+            cards = self.store.rank_lexical(query, candidate_k, {c.id: c for c in pool})
         else:
             pool = self.store.candidate_cards(visibility)
-            cards = self.store.search(query, k=k, visibility=visibility, apply_decay=False)
+            cards = self.store.search(query, k=candidate_k, visibility=visibility, apply_decay=False)
         allowed = {c.id for c in pool}
         by_id = {c.id: (c, s) for c, s in cards}
         scores: dict[str, float] = {c.id: 1.0 / (60 + r + 1)
                                     for r, (c, _) in enumerate(cards)}
         index = self._ready_index()
         if index is not None:
-            dense = index.search(query, allowed, k)
+            dense = index.search(query, allowed, candidate_k)
             for r, (cid, _) in enumerate(dense):
                 scores[cid] = scores.get(cid, 0.0) + 1.0 / (60 + r + 1)
                 if cid not in by_id:
                     hit = next(c for c in pool if c.id == cid)
                     by_id[cid] = (hit, 0.0)
-        ranked = sorted(scores.items(), key=lambda x: -x[1])[:k]
+        ranked = sorted(scores.items(), key=lambda x: -x[1])[:candidate_k]
         results = [{"id": by_id[cid][0].id, "kind": by_id[cid][0].kind,
                  "session_id": by_id[cid][0].session_id,
                  "content": by_id[cid][0].content, "date": by_id[cid][0].valid_from,
@@ -1661,11 +1718,14 @@ class InteractiveMemory:
             results = interleave_excerpts(results, items)
         if self.typed_memory:
             hits = interleave_excerpts([by_id[cid][0] for cid, _ in ranked], excerpts)
+            if fact_followup:
+                hits = prioritize_recent_facts(self.store, hits, query, working_conversation,
+                                               known_at or as_of or valid_at or today_iso())
             if not include_invalid:
                 hits = rank_memory_types(hits, query, analyze_query_rules(query))
             rows = {item["id"]: item for item in results}
             results = [{**rows[hit.id], "memory_type": memory_type(hit)} for hit in hits]
-        if excerpts_enabled and not include_invalid:
+        if (excerpts_enabled or fact_followup) and not include_invalid:
             results = results[:k]
         if self.touch_on_answer and results and not include_invalid:
             self.store.touch([], retrieved_ids=[row["id"] for row in results if row["kind"] != "source_excerpt"])

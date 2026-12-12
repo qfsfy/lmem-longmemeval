@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import sqlite3
 import sys
 import unicodedata
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
@@ -189,11 +193,85 @@ def measure_arm(typed_memory: bool, model: ModelConfig | None = None) -> dict:
     return arm
 
 
+def _legacy_reader():
+    """Frozen working-reference detector from 8d7f5c2 and the old global type weighting."""
+    from scripts.benchmark_memory_types import _legacy_rank
+    from systems import interactive
+    from systems.prompts import build_prompt
+
+    near = re.compile(
+        r"\b(?:just now|(?:i|we|you) just (?:discussed|said|mentioned|chose|picked|decided|agreed|set)|"
+        r"(?:that|those)\b[^.!?]{0,42}\bagain|(?:the|that) (?:one|option) (?:above|we just))\b"
+        r"|刚才|刚刚|方才|前面(?:那个|提到的|选的|说的)|上面(?:那个|提到的|选的|说的)|这轮(?:对话|讨论)",
+        re.I)
+    return patch.multiple(interactive, refers_to_working_memory=near.search, rank_memory_types=_legacy_rank,
+                          prioritize_recent_facts=lambda store, cards, *args: cards,
+                          focus_working_answer=lambda cards, question: cards,
+                          build_prompt=lambda *args, **kwargs: build_prompt(*args, typed_memory=False))
+
+
+def measure_legacy(model=None):
+    with _legacy_reader():
+        return measure_arm(True, model)
+
+
+FACT_PAIRS = (
+    ("我喜欢蓝色。", "我喜欢红色。", "刚才我喜欢什么颜色？", "蓝色", "红色"),
+    ("我的猫叫团团。", "我的猫叫圆圆。", "刚才说的小猫叫什么名字？", "团团", "圆圆"),
+    ("我计划周一爬山。", "我计划周二游泳。", "刚才我的计划是什么？", "周一爬山", "周二游泳"),
+    ("I bought a red kite.", "I bought a blue car.", "What did I just say I bought?", "a red kite", "a blue car"),
+    ("I play tennis.", "I play soccer.", "What did I just say I play?", "tennis", "soccer"),
+    ("I visited London.", "I visited Berlin.", "Which city did I just say I visited?", "London", "Berlin"),
+)
+
+
+def measure_facts(model=None, legacy=True):
+    """Write each synthetic pair once. Ask the same question from both conversations."""
+    def deny_text(action, table, column, schema, trigger):
+        if action == sqlite3.SQLITE_READ and (table, column) == ("source_messages", "content"):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    options = dict(embed=EmbedChoice("none"), source_excerpts=False, verify=False, touch_on_answer=False,
+                   evidence_tokens=EVIDENCE_TOKENS, decay_cfg=DecayConfig(), resilience=LOCAL_RESILIENCE,
+                   fallback=FallbackConfig(enabled=False))
+    arms = {key: [] for key in (("off", "legacy", "on") if legacy else ("off", "on"))}
+    conversations = ("one", "two")
+    for left, right, question, a, b in FACT_PAIRS:
+        with InteractiveMemory(llm=LLMChoice("mock"), store_path=":memory:", **options) as writer:
+            for cid, text in zip(conversations, (left, right)):
+                writer.ingest_session(Session(cid, "2026-01-01", [Turn("user", text)], conversation_id=cid))
+            if [c.value for c in writer.store.all_cards()] != [a, b]:
+                raise ValueError("Unexpected rule extraction for a fact pair")
+            with InteractiveMemory(llm=LLMChoice("openai" if model else "mock"), model_config=model,
+                                   store=writer.store, owns_store=False, **options) as reader:
+                reader.store.conn.set_authorizer(deny_text)
+                for cid, target, other in zip(conversations, (a, b), (b, a)):
+                    for name, cases in arms.items():
+                        reader.typed_memory = name != "off"
+                        with _legacy_reader() if name == "legacy" else nullcontext():
+                            result = reader.answer(question, conversation_id=cid, use_source_excerpts=False)
+                        evidence = result["evidence"]
+                        first = bool(evidence and evidence[0]["session_id"] == cid)
+                        case = dict(question=question, target=target, distractor=other, first=first)
+                        if model:
+                            answer = normalized_answer(result["answer"])
+                            hit = normalized_answer(target) in answer and normalized_answer(other) not in answer
+                            case.update(answer=result["answer"], usage=result["meta"].get("usage"),
+                                        passed=bool(result["generated"] and result["llm_status"] == "ok" and hit))
+                        cases.append(case)
+                reader.store.conn.set_authorizer(None)
+    return {name: dict(first=sum(r["first"] for r in rows), cases=rows,
+                       passed=sum(r["passed"] for r in rows) if model else None) for name, rows in arms.items()}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, help="Write the JSON report to this path.")
     parser.add_argument("--url", help="OpenAI-compatible API root for the local reader.")
     parser.add_argument("--model", help="Model name for the local reader.")
+    parser.add_argument("--legacy", action="store_true", help="Include the 2026-11-25 working-memory arm")
+    parser.add_argument("--facts-only", action="store_true", help="Use the six fact pairs and deny source body reads")
     args = parser.parse_args()
     if bool(args.url) != bool(args.model):
         parser.error("--url and --model must be supplied together.")
@@ -227,8 +305,16 @@ def main() -> None:
             request_timeout_s=LOCAL_RESILIENCE.llm_timeout_s,
             operation_timeout_s=LOCAL_RESILIENCE.operation_timeout_s, workers=1,
         )
-    report["off"] = measure_arm(False, model)
-    report["on"] = measure_arm(True, model)
+    if args.facts_only:
+        report.update(benchmark="scoped-fact-pairs-v1", scope="Six pairs, two questions per pair.",
+                      **measure_facts(model, args.legacy))
+        report["settings"].update(source_sessions=2 * len(FACT_PAIRS), source_excerpts=False, excerpt_limit=0,
+                                  known_at=None, excerpt_ranking=None)
+    else:
+        report["off"] = measure_arm(False, model)
+        if args.legacy:
+            report["legacy"] = measure_legacy(model)
+        report["on"] = measure_arm(True, model)
     output = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
     if args.out:
         args.out.write_text(output, encoding="utf-8")
