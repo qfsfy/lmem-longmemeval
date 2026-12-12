@@ -24,6 +24,7 @@ include scripts/windows/launcher.cs scripts/windows/lmem-cli.cmd scripts/windows
 include docs/assets/lmem-first-note.png
 include docs/evidence/memory-types-20261125/working-local12.json
 include docs/evidence/memory-types-20261212/summary.json
+include docs/evidence/memory-quality-20261212/summary.json
 include docs/evidence/memory-types-20261125/oracle500-summary.json docs/evidence/memory-types-20261125/oracle500-reproducibility.json
 include docs/evidence/memory-types-20261125/oracle60-summary.json docs/evidence/memory-types-20261125/oracle60-paired-audit.json
 include docs/evidence/oracle500-20261127/benchmark.json
@@ -36,6 +37,7 @@ include docs/evidence/oracle500-20261127/gpt61-sol-judge/batch-1[0-9]/manifest.j
 include docs/evidence/oracle500-20261127/gpt61-sol-judge/batch-2[0-5]/manifest.json docs/evidence/oracle500-20261127/gpt61-sol-judge/batch-2[0-5]/attempt-01.json
 include scripts/benchmark_semantic_updates.py scripts/benchmark_glm_updates.py
 include scripts/benchmark_working_memory.py scripts/benchmark_product_oracle.py
+include scripts/oracle_snapshot.py
 include scripts/benchmark_memory_types.py scripts/benchmark_frozen_types.py
 include scripts/frozen_oracle.py scripts/oracle_local_reader.py
 include scripts/benchmark_archive_reader.py scripts/oracle_frozen_embeddings.py
@@ -53,6 +55,7 @@ prune tests
 include tests/test_api_validation.py tests/test_assistant_onboarding.py tests/test_attribution_and_derived.py tests/test_bitemporal_queries.py
 include tests/test_answer_budget.py tests/test_bounded_evidence.py tests/test_desktop_first_use.py tests/test_dialogue_retrieval.py
 include tests/test_fact_projection.py
+include tests/test_fact_quality.py tests/test_memory_quality.py tests/test_snapshot_replay.py tests/test_state_evolution.py
 include tests/test_extraction_cooldown.py tests/test_fused_excerpts.py tests/test_host_lookup.py
 include tests/test_host_memory_hooks.py tests/test_host_recall.py tests/test_memory_types.py
 include tests/test_network_security.py tests/test_product_oracle_eval.py tests/test_reader_grounding.py

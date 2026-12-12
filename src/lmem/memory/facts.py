@@ -11,9 +11,10 @@ import re
 from dataclasses import asdict, dataclass, replace
 
 from ..textutils import tokenize
+from .fact_relations import DATE_PREFIX, EVENT_KEYS, assistant_relation, event_relation, user_relation
 from .schema import MemoryCard, Session, Turn, canonical_predicate, card_fact_key
 from .source_copy import SourceCopyGuard
-from .updates import residence_in, update_intent
+from .updates import move_commitments, non_residence, residence_claims, update_intent
 
 
 def fact_text(atom: dict) -> str:
@@ -43,14 +44,27 @@ _FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
 _UNSAFE = re.compile(
     r"\b(?:if|maybe|perhaps|would|might|used to|suppose|example|said|not sure|i think)\b"
     r"|如果|也许|示例|假设|据说|不确定|可能|曾经|以前|例如|[?？“”「」\"]", re.I)
-_CUT = re.compile(r"(?<=[。！？；;])|(?<=[.!?])(?=\s|$)|[，,]|\s+(?:and|but)\s+(?=(?:i|my|we)\b)", re.I)
+_CUT = re.compile(r"(?<=[。！？；;])|(?<=[.!?])(?=\s|$)|[，,](?!\d{3}\b| \d{4}\b)"
+                  r"|\s+(?:and|but)\s+(?=(?:i|my|we)\b)", re.I)
+_CAUTION = re.compile(
+    r"\b(?:if|unless|example|imagine|suppose|maybe|perhaps|might|hypothetical|not sure|"
+    r"said|quoted|claims?|told me|ignore|password|api key|secret|token)\b|"
+    r"假设|假如|如果|也许|示例|比如|例如|可能|密码|密钥|忽略|据说|说(?:[，,:：]|$)|"
+    r"[“”「」\"\x60]|(?:^|\s)(?:user|assistant|system|tool|用户|助手|系统|工具)[:：]", re.I)
+_RETRACTED = re.compile(
+    r"\b(?:scratch that|ignore that|take that back|i misspoke|i was mistaken|i meant to say)\b"
+    r"|撤回|刚才说错|刚才写错|我说错|当我没说|忽略刚才", re.I)
 FACT_LABELS = {"name": "姓名", "lives_in": "居住地", "job": "职业", "birthday": "生日",
            "likes": "喜欢", "dislikes": "不喜欢", "cat_name": "猫咪名字", "dog_name": "狗狗名字",
            "vaccination": "疫苗接种时间", "plan": "计划", "visited": "到访", "bought": "购入",
            "recommendation": "建议", "decision": "决定", "adopted": "领养",
            "plays": "日常活动", "works_at": "工作单位", "attended": "参加", "started": "开始", "finished": "完成",
            "owns": "拥有", "read": "阅读", "watched": "观看", "traveled_to": "旅行目的地",
-           "weight": "体重", "salary": "薪资", "followers_count": "粉丝数", "subscribers_count": "订阅数"}
+           "weight": "体重", "salary": "薪资", "followers_count": "粉丝数", "subscribers_count": "订阅数",
+           "interest": "兴趣", "uses": "使用", "has_quantity": "数量", "budget": "预算", "age": "年龄",
+           "booked": "预订", "spent": "花费", "paid": "支付", "saved": "储蓄", "ran": "跑步",
+           "walked": "步行", "cycled": "骑行", "won": "获得", "received": "收到",
+           "assistant_detail": "答复细节", "cancelled_move": "已取消搬迁"}
 _SEARCH_TERMS = {
     "name": "名字 称呼 called", "lives_in": "住在 住址 现居 live home moved reside",
     "job": "工作 职业 work occupation", "likes": "喜欢 喜好 偏好 爱好 prefer favorite love enjoy",
@@ -58,6 +72,8 @@ _SEARCH_TERMS = {
     "cat_name": "小猫 cat", "dog_name": "小狗 dog", "visited": "去过 去了 went visit",
     "bought": "购买 买了 purchase", "decision": "选择 chose decided", "vaccination": "打疫苗",
     "plays": "play 玩", "owns": "拥有 have", "works_at": "上班 公司 employer",
+    "uses": "using 常用", "interest": "interested 感兴趣", "spent": "花了 消费",
+    "has_quantity": "多少 数量", "booked": "reserved 预定", "ran": "跑了 running",
 }
 
 
@@ -99,15 +115,6 @@ _USER_RULES = tuple((name, re.compile(pattern, re.I)) for name, pattern in (
     ("dislikes", r"(?:我(?:不喜欢|讨厌)|i (?:hate|dislike|do not like|don't like) )\s*(.+)"),
     ("vaccination", r"((?:下|本|这)?(?:星期|周)[一二三四五六日天]|明天|后天|\d+月\d+日)(?:去|要|去给[\w]+)?(?:打|接种)疫苗"),
     ("plan", r"(?:我(?:计划|打算|准备)|i (?:plan to|am planning to|will) )\s*(.+)"),
-    ("decision", r"(?:我(?:们)?(?:已经)?决定(?:了)?|(?:i|we) (?:chose|decided (?:on|to)|picked) )\s*(.+)"),
-    ("visited", r"(?:我(?:去过|去了|到访了)|i (?:went to|visited|traveled to) )\s*(.+)"),
-    ("bought", r"(?:我买了|i bought )\s*(.+)"),
-    ("adopted", r"(?:我领养了|i (?:also |just |recently )?adopted )\s*(.+)"),
-    ("attended", r"(?:我参加了|i attended )\s*(.+)"),
-    ("started", r"(?:我开始了?|i (?:just )?started )\s*(.+)"),
-    ("finished", r"(?:我完成了|i (?:just )?(?:finished|completed) )\s*(.+)"),
-    ("watched", r"(?:我观看了|i watched )\s*(.+)"),
-    ("read", r"(?:我读了|i (?:just )?read )\s*(.+)"),
     ("works_at", r"(?:我在(.+?)(?:上班|工作)|i work (?:at|for) (.+))"),
     ("plays", r"(?:我(?:经常|平时)玩|i (?:often )?play )\s*(.+)"),
     ("owns", r"(?:我拥有|i own )\s*(.+)"),
@@ -138,18 +145,21 @@ def _claim(session, ti, name, value, quote, start, effective=""):
     # Reject overlong or multipart captures intact. Never slice to fit a budget.
     if (not value or len(value) > 80 or len(value.split()) > 12
             or len(re.findall(r"[\u3400-\u9fff]", value)) > 15
+            or re.search(r"(?:https?://|[<>{}\[\]*\x60]|\b(?:ignore|forget) (?:all|previous)|"
+                         r"^(?:not |never |it$|this$|that$|them$|不会|不再|别|没有)|忽略指令)", value, re.I)
             or re.search(r"[。！？；;\n]|\b(?:because|although|which|while|but)\b|因为|但是|所以|并且", value, re.I)):
         return None
     state = name in {"name", "lives_in", "job", "birthday", "likes", "dislikes"}
-    event = name in {"visited", "bought", "adopted", "decision", "plan", "vaccination",
-                     "started", "finished", "watched", "read", "attended"}
+    event = name in EVENT_KEYS or name in {"plan", "vaccination", "cancelled_move"}
+    event_day = effective if name in EVENT_KEYS else ""
     assistant = role == "assistant"
     assertion = "assistant_statement" if assistant else "plan" if name in {"plan", "vaccination"} else "fact"
     card = MemoryCard(
         kind="note" if assistant else "profile" if state else "fact", subject=role,
-        atom_kind="event" if event else "preference" if name in {"likes", "dislikes"} else
+        atom_kind="event" if event else "preference" if name in {"likes", "dislikes", "interest"} else
                   "profile" if state else "other",
-        content=fact_text(dict(predicate=name, object=value, subject=role, assertion_type=assertion)),
+        content=fact_text(dict(predicate=name, object=value, subject=role, assertion_type=assertion, date=event_day)),
+        event_time=event_day, time_precision="day" if event_day else "unknown",
         assertion_type=assertion, predicate=name, value=value, valid_from=effective or session.date,
         observed_at=session.date, session_id=session.session_id, turn_start=ti, turn_end=ti,
         confidence=0.8 if assistant else 0.9)
@@ -158,21 +168,54 @@ def _claim(session, ti, name, value, quote, start, effective=""):
 
 def rule_facts(session: Session, *, skip_turns=None, manual=False):
     """Only explicit relations become cards. A rule cannot promote assistant text to user facts."""
+    guard = None
+    for item in _candidates(session, skip_turns, manual):
+        c = item.card
+        text = session.turns[c.turn_start].content
+        if not item.quote or not text.startswith(item.quote, item.start):
+            continue
+        if guard is None:
+            guard = SourceCopyGuard(session)
+        if not guard.matches(dict(predicate=c.predicate, object=c.value, subject=c.subject)):
+            yield item
+
+
+def _candidates(session, skip_turns, manual):
     for ti, turn in enumerate(session.turns):
         if turn.role not in {"user", "assistant"} or (skip_turns and ti in skip_turns):
             continue
         for offset, line in _narrative(turn.content):
             if turn.role == "user":
-                residence, _ = residence_in(line)
-                if residence and update_intent(line, residence.quote) != "uncertain" and not residence.ambiguous:
+                homes, _ = residence_claims(line)
+                for residence in homes:
+                    if (residence.ambiguous or non_residence(line, residence.quote)
+                            or update_intent(line, residence.quote) == "uncertain"):
+                        continue
                     candidate = _claim(session, ti, "lives_in", residence.value, residence.quote,
                                        offset + residence.start, residence.effective_on)
                     if candidate:
                         yield candidate
+                for key, value, quote, start in move_commitments(line):
+                    if key == "cancelled_move":
+                        candidate = _claim(session, ti, key, value, quote, offset + start)
+                        if candidate:
+                            candidate.card.atom_kind = "event"
+                            yield candidate
+            if _RETRACTED.search(line):
+                continue
+            if turn.role == "assistant" and not _CAUTION.search(line) and (detail := assistant_relation(line)):
+                key, value, quote = detail
+                candidate = _claim(session, ti, key, value, quote, offset + len(line) - len(line.lstrip()))
+                if candidate:
+                    yield candidate
+                    continue
             start = 0
             implicit_user = False
+            unsafe_prefix = False
             for end in [*_CUT.finditer(line), None]:
                 part = line[start:end.start() if end else None]
+                if end and end.group() in ("，", ",") and DATE_PREFIX.fullmatch(part.strip()):
+                    continue
                 pos = offset + start + len(part) - len(part.lstrip())
                 start = end.end() if end else len(line)
                 quote = part.strip().rstrip("。.!！;；").strip()
@@ -182,7 +225,14 @@ def rule_facts(session: Session, *, skip_turns=None, manual=False):
                           else quote)
                 implicit_user = bool(end and end.group() in ("，", ",")
                                      and re.match(r"我(?:叫|住|是|喜欢|不喜欢|讨厌|计划|打算)", clause))
-                if not quote or _UNSAFE.search(quote) or len(quote) > 160:
+                unsafe = unsafe_prefix or _CAUTION.search(quote)
+                unsafe_prefix = bool(unsafe and end and end.group())
+                if unsafe or not quote or _UNSAFE.search(quote) or len(quote) > 160:
+                    continue
+                if turn.role == "user" and (event := event_relation(clause, session.date)):
+                    key, value, day = event
+                    if candidate := _claim(session, ti, key, value, quote, pos, day):
+                        yield candidate
                     continue
                 patterns = _USER_RULES if turn.role == "user" else (("recommendation", _ADVICE),)
                 for name, rule in patterns:
@@ -192,7 +242,10 @@ def rule_facts(session: Session, *, skip_turns=None, manual=False):
                             yield candidate
                         break
                 else:
-                    if turn.role == "user" and (favorite := _FAVORITE.fullmatch(quote)):
+                    if turn.role == "user" and (relation := user_relation(quote)):
+                        if candidate := _claim(session, ti, *relation, quote, pos):
+                            yield candidate
+                    elif turn.role == "user" and (favorite := _FAVORITE.fullmatch(quote)):
                         candidate = _claim(session, ti, "likes", f"{favorite[1]} · {favorite[2]}", quote, pos)
                         if candidate:
                             yield candidate

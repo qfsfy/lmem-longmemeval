@@ -57,6 +57,7 @@ function currentSpace() { return state?.space || 'default'; }
 
 function clearSpaceViews() {
   spaceViewGeneration += 1;
+  clearFactGroups();
   lastRecordsKey = lastRecordsRender = '';
   lastRecordsCache = { rows: [] };
   forgetPlan = null;
@@ -188,7 +189,8 @@ function route() {
   renderPageStatus();
   if (page === 'overview' && state) renderOverview(state);
   if (page === 'agents') { refreshAgents(); refreshAssistant(); }
-  if (page === 'records') loadRecords($('#search-q').value.trim());
+  if (page === 'records') loadRecords($('#search-q').value.trim(), changed);
+  else if (changed) clearFactGroups();
   if (page === 'listen') refreshListen();
   if (page === 'config' && !configBusy) {
     if (!configHasDraft()) readConfig();
@@ -225,6 +227,7 @@ function renderConfigForms(out) {
   }
   if (!budgetDirty) {
     $('#typed-memory').checked = doc.memory?.typed_memory === true;
+    $('#adaptive-retrieval').checked = doc.memory?.adaptive_retrieval === true;
     $('#answer-max-tokens').value = doc.memory?.answer_max_tokens ?? '';
     $('#evidence-tokens').value = doc.memory?.evidence_tokens ?? '';
     $('#answer-timeout').value = doc.memory?.answer_timeout_s ?? '';
@@ -475,6 +478,7 @@ function bindConfig() {
     try {
       document = structuredDocument(draft => {
         draft.memory.typed_memory = $('#typed-memory').checked;
+        draft.memory.adaptive_retrieval = $('#adaptive-retrieval').checked;
         draft.memory.answer_max_tokens = $('#answer-max-tokens').valueAsNumber;
         draft.memory.evidence_tokens = $('#evidence-tokens').valueAsNumber;
         draft.memory.answer_timeout_s = timeout.value ? timeout.valueAsNumber : null;
@@ -682,6 +686,8 @@ function renderState(st) {
     ? '启动当前空间后可导入会话并检索派生事实。'
     : '保存笔记会启动当前空间，也可直接启动查看已有记忆。';
   $('#panel-note').hidden = st.derived_only;
+  $('#panel-overview').hidden = !st.running;
+  if (!st.running) clearFactGroups();
   $('#records-policy').textContent = st.derived_only
     ? '这里仅展示提炼后的事实。当前空间不归档原文。'
     : '这里仅展示提炼后的事实。对话和笔记原文保存在独立的归档库中。';
@@ -1063,6 +1069,56 @@ async function saveNote(event) {
   }
 }
 
+let factsView = null;
+let factsRequest = 0;
+function clearFactGroups() {
+  factsRequest++;
+  factsView = null;
+  $('#fact-groups').replaceChildren();
+  $('#fact-caption').textContent = '';
+}
+
+function renderFactGroups() {
+  if (!factsView) return;
+  const view = $('#fact-views [aria-pressed="true"]').dataset.view;
+  const groups = factsView[view];
+  const descriptions = {
+    profile: '仅展示当前有效的个人语义事实，相同事实合并展示。',
+    changes: '仅展示有明确替代关系的历史事实和后续事实。',
+    related: '同一条消息中的事实，每组最多显示 8 条。'
+  };
+  const count = factsView.counts[view];
+  $('#fact-caption').textContent = descriptions[view] + (count ? ` 共 ${count} 组` : ' 暂无记录');
+  const list = $('#fact-groups');
+  list.replaceChildren();
+  for (const group of groups) {
+    const row = el('li');
+    for (const item of (view === 'profile' ? [group] : group)) {
+      const block = el('div', 'fact-node');
+      const label = view === 'profile' ? `${item.cards} 张卡 · ${item.sources} 条来源` :
+        view === 'changes' ? (item.status === 'superseded' ? '已替换' : '有效') : item.memory_type_label;
+      block.append(el('small', '', [item.date, label].filter(Boolean).join('　')), el('span', '', item.content));
+      row.append(block);
+    }
+    list.append(row);
+  }
+}
+
+async function loadFactGroups() {
+  if (!state?.running || !$('#panel-overview').open || activePage !== 'records') return;
+  const request = ++factsRequest;
+  try {
+    const view = await api('/api/records/overview');
+    if (request !== factsRequest) return;
+    factsView = view;
+    renderFactGroups();
+  } catch (error) {
+    if (request !== factsRequest) return;
+    clearFactGroups();
+    $('#fact-caption').textContent = `读取失败：${error.message}`;
+  }
+}
+
 let lastRecordsRender = '';
 async function loadRecords(query, force) {
   try {
@@ -1074,6 +1130,7 @@ async function loadRecords(query, force) {
     if (out.space && out.space !== currentSpace()) return;
     const rk = JSON.stringify([query, kind, state?.running, out.total, out.rows]);
     if (!force && rk === lastRecordsRender) return;
+    loadFactGroups();
     lastRecordsRender = rk;
     lastRecordsCache.rows = out.rows;
     $('#record-detail').hidden = true;
@@ -1098,7 +1155,7 @@ async function loadRecords(query, force) {
       meta.append(el('span', 'ef-field',
         [r.memory_type_label, (r.date || '无日期').replaceAll('-', '.')].filter(Boolean).join(' · ')));
       btn.append(meta);
-      btn.append(el('div', '', String(r.content).slice(0, 120)));
+      btn.append(el('div', '', r.content));
       btn.dataset.act = 'record-open';
       btn.dataset.id = r.id;
       li.append(btn);
@@ -1864,6 +1921,16 @@ async function reconnectMcp(agent) {
 
 // ---------------------------------------------------------------- 绑定
 function bind() {
+  $('#panel-overview').ontoggle = (event) => {
+    if (event.target.open) loadFactGroups();
+    else clearFactGroups();
+  };
+  $('#fact-views').onclick = (event) => {
+    const selected = event.target.closest('button');
+    if (!selected) return;
+    for (const button of $('#fact-views').children) button.setAttribute('aria-pressed', String(button === selected));
+    renderFactGroups();
+  };
   bindConfig();
   bindAssistant();
 

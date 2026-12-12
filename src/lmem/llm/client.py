@@ -746,7 +746,7 @@ def _mock_extract_rules(extra: dict) -> list[dict]:
     用户事实；助手侧由规则提炼可识别的建议。每条 fact 附 quote
     （用户原文匹配片段，非生成的陈述句）。
     """
-    from ..memory.updates import residence_in
+    from ..memory.updates import move_commitments, residence_claims
 
     turns = extra.get("turns", [])
     date = extra.get("date", "")
@@ -756,9 +756,6 @@ def _mock_extract_rules(extra: dict) -> list[dict]:
         (r"(?:我(?:现在|以前|一直|最近)?(?:特别|更|最)?(?:喜欢|爱)|我喜欢上了)\s*"
          r"(?:穿|吃|用|听|玩|看)?\s*"
          r"([\u4e00-\u9fa5A-Za-z0-9 ]{1,20}?)(?:[，。,.!！]|$)", "likes", "喜好"),
-        # Fallback for implicit Chinese move phrases such as “移居上海”.
-        (r"(?:我住在|我搬到了?|搬到|移居(?:到|在)?|定居(?:在|于)?|搬去)\s*"
-         r"([\u4e00-\u9fa5A-Za-z]{1,20}?)(?:[，。,.!！]|$)", "lives_in", "居住地"),
         (r"(?:我是一名|我是|我担任|我在做|我做|现在做|如今做|I (?:am|work as))\s*(?:一名)?"
          r"([\u4e00-\u9fa5A-Za-z]{1,12}?)(?:[，。,.!！]|$)", "job", "职业"),
         (r"(?:我(?:的生日)?(?:是|在)\s*(\d{4}[-/年]\d{1,2}[-/月]\d{1,2})|my birthday is (\S+))",
@@ -776,22 +773,25 @@ def _mock_extract_rules(extra: dict) -> list[dict]:
         if t.get("role") != "user":
             continue
         content = t.get("content", "")
-        residence, _ = residence_in(content)
+        homes, _ = residence_claims(content)
+        for home in homes:
+            facts.append(dict(subject="user", predicate="lives_in", value=home.value,
+                              content=f"用户居住地：{home.value}", confidence=0.9,
+                              quote=home.quote, date=home.effective_on or date))
+        for kind, value, quote, _ in move_commitments(content):
+            facts.append(dict(subject="user", predicate=kind, value=value, quote=quote,
+                              assertion_type="plan" if kind == "plan" else "fact",
+                              content=f"{kind}: {value}", confidence=0.9, date=date))
         for pat, pred, label in pats:
-            fact_date = date
-            if pred == "lives_in" and residence:
-                matches = [(residence.value, residence.quote)]
-                fact_date = residence.effective_on or date
-            else:
-                matches = [(next((g for g in m.groups() if g), ""), m.group(0))
-                           for m in re.finditer(pat, content)]
+            matches = [(next((g for g in m.groups() if g), ""), m.group(0))
+                       for m in re.finditer(pat, content)]
             for value, quote in matches:
                 value = _clean(value.strip(), pred)
                 if value:
                     facts.append({
                         "subject": "user", "predicate": pred, "value": value,
                         "content": f"用户{label}：{value}", "confidence": 0.9,
-                        "quote": quote, "date": fact_date,
+                        "quote": quote, "date": date,
                     })
     facts = [f for f in facts if f["confidence"] >= 0.5]
     return facts
@@ -799,7 +799,8 @@ def _mock_extract_rules(extra: dict) -> list[dict]:
 
 # Mock 原子 kind 映射（design §3.3 第 2 条）
 _MOCK_KIND = {"name": "profile", "lives_in": "profile", "job": "profile",
-              "birthday": "profile", "likes": "preference", "dislikes": "preference"}
+              "birthday": "profile", "likes": "preference", "dislikes": "preference",
+              "cancelled_move": "event", "plan": "event"}
 
 
 def _mock_extract(schema, extra: dict) -> BaseModel:
@@ -815,6 +816,7 @@ def _mock_extract(schema, extra: dict) -> BaseModel:
             "predicate": f["predicate"],
             "object": f["value"],
             "kind": _MOCK_KIND.get(f["predicate"], "other"),
+            "assertion_type": f.get("assertion_type", "fact"),
             "date": f.get("date", ""),
             "quote": f.get("quote", ""),
             "importance": float(f["confidence"]),

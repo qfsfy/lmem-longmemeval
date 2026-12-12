@@ -52,6 +52,7 @@
     "excerpt_ranking": "passage",
     "excerpt_limit": 6,
     "typed_memory": false,
+    "adaptive_retrieval": false,
     "capacity": 400,
     "supersede_on_conflict": true,
     "touch_on_answer": true,

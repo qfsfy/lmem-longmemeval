@@ -349,7 +349,8 @@ def summary(records):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("structure", "ingest", "audit", "answer", "replay"),
+    parser.add_argument("mode", choices=("structure", "ingest", "audit", "answer", "replay",
+                                         "snapshot", "snapshot-replay"),
                         help="structure runs CPU-only mock write/search/answer and never judges QA")
     parser.add_argument("--data", type=Path, default=ROOT / "data/longmemeval/longmemeval_oracle.json")
     parser.add_argument("--out", type=Path, required=True)
@@ -363,11 +364,30 @@ def main():
     parser.add_argument("--operation-timeout", type=float, default=180)
     parser.add_argument("--question-id", action="append", help="Isolated diagnostic on named IDs")
     parser.add_argument("--full", action="store_true", help="All rows instead of the fixed pilot")
+    parser.add_argument("--snapshot-llm", choices=("mock", "openai"),
+                        help="snapshot defaults to mock. Replay is offline unless openai is explicitly selected.")
+    parser.add_argument("--snapshot-embedding", choices=("none", "hash", "openai"),
+                        help="Snapshot only. hash is a deterministic offline test double, not a semantic model.")
+    parser.add_argument("--embed-url")
+    parser.add_argument("--embed-model")
+    parser.add_argument("--embed-api-key-env")
+    parser.add_argument("--judge-url", help="Use a separate judge endpoint, with its own key if required")
+    parser.add_argument("--judge-model", help="Judge model for live snapshots. Defaults to the reader.")
+    parser.add_argument("--judge-api-key-env")
+    parser.add_argument("--snapshot-sha256", help="Trusted manifest SHA-256 to pin on snapshot-replay")
+    parser.add_argument("--typed-memory", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--adaptive-retrieval", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--reader-effort", choices=("low", "medium", "high"),
+                        help="Optional OpenAI-compatible reasoning_effort for first answers only")
+    parser.add_argument("--evidence-tokens", type=int)
     args = parser.parse_args()
+    root = args.source_root.resolve()
+    sys.path[:0] = [str(root / "src"), str(root), str(ROOT)]
+    if args.mode in ("snapshot", "snapshot-replay"):
+        from scripts.oracle_snapshot import run
+        return run(args)
     use_endpoint(parser, args)
     args.out.mkdir(parents=True, exist_ok=True)
-    root = args.source_root.resolve()
-    sys.path[:0] = [str(root / "src"), str(root)]
     from lmem.evals.longmemeval import load_questions
     from systems import interactive
     if not Path(interactive.__file__).resolve().is_relative_to(root):

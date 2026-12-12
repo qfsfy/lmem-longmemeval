@@ -303,9 +303,11 @@ def test_desktop_typed_setting_and_scoped_fact_answer(fresh_desktop):
     state, request = fresh_desktop
     config = request("/api/config")
     config["document"]["memory"]["typed_memory"] = True
+    config["document"]["memory"]["adaptive_retrieval"] = True
     request("/api/config", config)
     request("/api/start", {})
     assert state.memory.typed_memory and not state.memory.source_excerpts
+    assert state.memory.adaptive_retrieval
     for cid, value in (("work", "蓝色"), ("home", "红色")):
         request("/api/ingest", {"text": f"我喜欢{value}。", "conversation_id": cid})
     out = request("/api/ask", {"question": "刚才我喜欢什么颜色？", "conversation_id": "work"})
@@ -313,12 +315,17 @@ def test_desktop_typed_setting_and_scoped_fact_answer(fresh_desktop):
     assert item["memory_type"] == "working" and item["memory_type_label"] == "工作记忆"
     assert "蓝色" in item["content"] and "红色" not in json.dumps(out, ensure_ascii=False)
     assert all(row["memory_type"] == "semantic" for row in request("/api/records")["rows"])
+    assert request("/api/records/overview")["counts"]["profile"] == 2
 
 
 def test_desktop_records_answers_and_forget_review_show_only_facts(fresh_desktop):
     state, request = fresh_desktop
     request("/api/start", {})
     _archive_and_fact(state.memory)
+    overview = request("/api/records/overview")
+    assert overview["profile"][0]["content"] == "用户 · 喜欢：blue compass"
+    assert "raw-only-98421" not in json.dumps(overview)
+    assert not state.memory.adaptive_retrieval
     for path in ("/api/records", "/api/records?q=compass"):
         records = request(path)
         assert [r["content"] for r in records["rows"]] == ["用户 · 喜欢：blue compass"]

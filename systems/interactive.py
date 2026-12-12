@@ -31,6 +31,7 @@ from lmem.memory.excerpts import (MAX_CONFIGURED_EXCERPTS, MAX_EXCERPTS, MAX_FUS
 from lmem.memory.memory_types import (focus_working_answer, memory_type, prioritize_recent_facts,
                                      rank_memory_types, refers_to_working_memory)
 from lmem.memory.facts import direct_fact_hit
+from lmem.memory.routing import plan_evidence, prefer_direct_excerpt, route_cards
 from lmem.memory.schema import MemoryCard, Session, Turn
 from lmem.memory.input_pipeline import SourceSpan, parse_text_sessions
 from lmem.memory.grounding import contextual_episodes
@@ -187,7 +188,7 @@ class InteractiveMemory:
                  verification_strategy: VerificationStrategy | None = None,
                  excerpt_ranking: str = "passage", excerpt_limit: int = MAX_EXCERPTS,
                  typed_memory: bool = False, answer_max_tokens: int = 8192,
-                 answer_timeout_s: float | None = None) -> None:
+                 answer_timeout_s: float | None = None, adaptive_retrieval: bool = False) -> None:
         from lmem.spaces import validate_space
         if verification_strategy is None:
             verification_strategy = getattr(harness_config, "verification_strategy", DEFAULT_VERIFICATION_STRATEGY)
@@ -201,6 +202,7 @@ class InteractiveMemory:
             raise ValueError(f"excerpt_limit must be an integer from 1 to {max_excerpts}")
         self.excerpt_limit = excerpt_limit
         self.typed_memory = typed_memory
+        self.adaptive_retrieval = adaptive_retrieval
         if derived_only and source_excerpts:
             raise ValueError("Source excerpts require archive storage (derived_only=False)")
         self.source_excerpts = source_excerpts
@@ -1310,6 +1312,9 @@ class InteractiveMemory:
                                                        "knowledge_update"))
         if excerpts:
             cards = interleave_excerpts(cards, excerpts)
+            if (not self.typed_memory and self.excerpt_ranking.startswith("dialogue") and excerpts
+                    and cards[0].kind != "source_excerpt" and prefer_direct_excerpt(cards[0], excerpts[0], question)):
+                cards[0], cards[1] = cards[1], cards[0]
         if self.typed_memory:
             if working_conversation and not excerpts_enabled:
                 cards = prioritize_recent_facts(self.store, cards, question, working_conversation,
@@ -1317,9 +1322,14 @@ class InteractiveMemory:
             cards = rank_memory_types(cards, question, info)
             if working_conversation:
                 cards = focus_working_answer(cards, question)
+        if self.adaptive_retrieval:
+            cards, routing = plan_evidence(cards, question, info, self.evidence_tokens)
+            meta.update(routing)
         cards, budget_meta = budget_evidence(cards, question, max_tokens=self.evidence_tokens)
         meta.update(budget_meta)
         meta["n_evidence"] = len(cards)
+        if self.adaptive_retrieval:
+            meta["evidence_chars"] = sum(len(c.content) for c in cards)
         if excerpts_enabled:
             meta["source_excerpt_count"] = sum(c.kind == "source_excerpt" for c in cards)
             meta["evidence_chars"] = sum(len(c.content) for c in cards)
@@ -1671,7 +1681,8 @@ class InteractiveMemory:
         as_of, valid_at, known_at = query_dates(as_of, valid_at, known_at)
         visibility = "MANAGE" if include_invalid else "CURRENT"
         fact_followup = working_conversation and not excerpts_enabled and not include_invalid
-        candidate_k = max(k, 8) if fact_followup else k
+        adaptive = self.adaptive_retrieval and not include_invalid and not excerpts_enabled
+        candidate_k = max(k, 8) if fact_followup or adaptive else k
         if as_of or valid_at or known_at:
             if include_invalid:
                 raise ValueError("Historical search cannot be combined with include_invalid")
@@ -1716,16 +1727,22 @@ class InteractiveMemory:
                       "access_count": 0, "score": round(1 / (61 + rank), 4)}
                      for rank, card in enumerate(excerpts)]
             results = interleave_excerpts(results, items)
-        if self.typed_memory:
+            if (not self.typed_memory and self.excerpt_ranking.startswith("dialogue") and excerpts and ranked
+                    and prefer_direct_excerpt(by_id[ranked[0][0]][0], excerpts[0], query)):
+                results[0], results[1] = results[1], results[0]
+        if self.typed_memory or adaptive:
             hits = interleave_excerpts([by_id[cid][0] for cid, _ in ranked], excerpts)
             if fact_followup:
                 hits = prioritize_recent_facts(self.store, hits, query, working_conversation,
                                                known_at or as_of or valid_at or today_iso())
-            if not include_invalid:
+            if self.typed_memory and not include_invalid:
                 hits = rank_memory_types(hits, query, analyze_query_rules(query))
+            if adaptive:
+                hits, _ = route_cards(hits, query, analyze_query_rules(query))
             rows = {item["id"]: item for item in results}
-            results = [{**rows[hit.id], "memory_type": memory_type(hit)} for hit in hits]
-        if (excerpts_enabled or fact_followup) and not include_invalid:
+            results = [{**rows[hit.id], "memory_type": memory_type(hit)} if self.typed_memory else rows[hit.id]
+                       for hit in hits]
+        if (excerpts_enabled or fact_followup or adaptive) and not include_invalid:
             results = results[:k]
         if self.touch_on_answer and results and not include_invalid:
             self.store.touch([], retrieved_ids=[row["id"] for row in results if row["kind"] != "source_excerpt"])

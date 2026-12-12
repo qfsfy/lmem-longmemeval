@@ -15,6 +15,7 @@ from lmem.memory.grounding import ground_atom
 from lmem.memory.input_pipeline import SourceSpan, estimate_tokens, slice_span
 from lmem.memory.schema import UPDATE_PREDICATES, MemoryCard, canonical_predicate, fact_tokens, same_fact
 from lmem.memory.timebase import normalize_day
+from lmem.memory.updates import non_residence
 
 
 @dataclass
@@ -298,7 +299,7 @@ def review_updates(backend, cfg, session, ep, episode_atoms, get_prior_states, o
         value = item.value_now.strip()
         event = item.event
         basis = _new_quote(item.evidence, turn, value)
-        if event == "no_update" or not basis:
+        if event == "no_update" or not basis or (predicate == "lives_in" and non_residence(turn.text, basis)):
             continue
         if not value or value not in turn.text:
             # A multilingual reviewer can correctly identify the event but

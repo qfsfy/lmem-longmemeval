@@ -41,6 +41,20 @@ def fact_display(card: MemoryCard) -> dict:
             "memory_type_label": _TYPES.get(category, category)}
 
 
+def fact_overview(memory, limit=30):
+    from lmem.memory.overview import overview
+
+    def item(card):
+        date = card.valid_from if card.event_time != card.valid_from else ""
+        return {"id": card.id, "date": date, "status": card.card_status, **fact_display(card)}
+
+    profile, changes, groups = overview(memory.store)
+    return {"counts": {"profile": len(profile), "changes": len(changes), "related": len(groups)},
+            "profile": [dict(**item(c), cards=n, sources=s) for c, n, s in profile[:limit]],
+            "changes": [[item(old), item(new)] for old, new in changes[:limit]],
+            "related": [[item(c) for c in group[:8]] for group in groups[:limit]]}
+
+
 def fact_rows(memory, query: str = "", kind: str = "", *, limit: int = 50) -> list[dict]:
     """Project only management fields. Archive excerpts are never UI records.
 

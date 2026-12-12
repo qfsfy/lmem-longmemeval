@@ -304,6 +304,11 @@
           "title": "Typed Memory",
           "type": "boolean"
         },
+        "adaptive_retrieval": {
+          "default": false,
+          "title": "Adaptive Retrieval",
+          "type": "boolean"
+        },
         "capacity": {
           "anyOf": [
             {

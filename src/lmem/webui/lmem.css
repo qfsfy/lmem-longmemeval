@@ -173,6 +173,22 @@ html { scroll-padding-block: 1rem 3.5rem; }
   outline-offset: 0.35rem;
 }
 .task-disclosure .ef-pair { font-size: var(--ef-t-h2); }
+#fact-views { display: flex; flex-wrap: wrap; gap: .3rem; margin-bottom: 1rem; }
+#fact-views button {
+  background: var(--ef-chip); color: var(--ef-ink); font: inherit; font-size: .88rem;
+  padding: .65rem 1rem; border: 0; cursor: pointer;
+}
+#fact-views button[aria-pressed="true"] { background: var(--ef-signal); color: var(--bar); font-weight: 700; }
+#fact-views button:hover { box-shadow: inset 0 -2px var(--ef-ink-2); }
+#fact-groups { list-style: none; max-height: 28rem; overflow: auto; margin: 0; padding: 0; }
+#fact-groups li {
+  display: grid; gap: .85rem; border-top: 1px solid var(--ef-rule); padding: 1rem .6rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+}
+.fact-node { display: grid; align-content: start; gap: .35rem; padding-left: .85rem;
+  border-left: 3px solid var(--ef-rule); line-height: 1.6; overflow-wrap: anywhere; font-size: .93rem; }
+.fact-node:last-child { border-color: var(--ef-signal); }
+.fact-node small { color: var(--ef-ink-2); font: 500 .8rem var(--ef-font-ui); }
 .disclosure-hint {
   color: var(--ef-ink-2);
   font-family: var(--ef-font-text);

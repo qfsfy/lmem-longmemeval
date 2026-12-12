@@ -1,0 +1,229 @@
+"""Round trips, split integrity, disclosure and fail-closed behavior of Oracle snapshots."""
+import json
+import socket
+import sys
+from dataclasses import fields
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from lmem.llm.client import MockBackend, OpenAICompatBackend
+from lmem.memory.schema import MemoryCard
+from scripts import benchmark_product_oracle as cli
+from scripts import oracle_snapshot as snap
+
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+
+def blocked(*a, **kw):
+    pytest.fail("unexpected inference, write or network access")
+
+
+@pytest.fixture
+def sample(tmp_path, monkeypatch):
+    monkeypatch.setattr(socket.socket, "connect", blocked)
+    monkeypatch.setattr(httpx.Client, "send", blocked)
+    monkeypatch.setattr(sys, "path", sys.path[:])
+    rows = [
+        dict(question_id="private-id", question_type="single-session-user", question_date="2025/01/03",
+             question="我现在住在上海吗？", answer="ReferenceOnly42", haystack_session_ids=["answer_unique"],
+             haystack_dates=["2025/01/01"],
+             haystack_sessions=[[dict(role="user", content="我现在住在上海。我喜欢跳舞。RawSentence999!", has_answer=True)]]),
+        dict(question_id="private-id_abs", question_type="single-session-user", question_date="2025/01/04",
+             question="Where did I go to school?", answer="Unknown", haystack_session_ids=["answer_unique"],
+             haystack_dates=["2025/01/01"], haystack_sessions=[[dict(role="user", content="?", has_answer=False)]]),
+    ]
+    file = tmp_path / "input.json"
+    file.write_text(json.dumps(rows), encoding="utf-8")
+    base = tmp_path / "base"
+
+    def run(*opts, result=None):
+        args = ["bench", "snapshot" if result is None else "snapshot-replay", "--data", str(file),
+                "--out", str(base), *opts]
+        if result is not None:
+            args += ["--results", str(tmp_path / result)]
+        monkeypatch.setattr(sys, "argv", args)
+        cli.main()
+        return tmp_path / result if result else base
+
+    return run
+
+
+def test_full_checkpoint_and_offline_replay(sample, monkeypatch):
+    base = sample("--snapshot-embedding", "hash")
+    frozen = {p: p.read_bytes() for p in base.rglob("*") if p.is_file()}
+    manifest = read(base / "manifest.json")
+    digest = (base / "manifest.sha256").read_text().strip()
+    assert manifest["dimensions"] == 128
+    assert manifest["config"]["reader"]["max_tokens"] == 400
+    assert manifest["config"]["source_excerpts"] is False
+    assert manifest["packets"][0]["id"] == "private-id"
+    packet = read(base / "private/0000.json")
+    assert packet["cards"] and packet["extraction"][0]["atoms"]
+    assert all(set(card) == {f.name for f in fields(MemoryCard)} for card in packet["cards"])
+    assert all(set(loc) == set(snap.LOCATOR) for locs in packet["refs"].values() for loc in locs)
+    assert packet["retrieval"]["dense"] and packet["retrieval"]["lexical"]
+    assert packet["retrieval"]["final"] and packet["metrics"]["covered"] == 1
+    assert not read(base / "private/0001.json")["retrieval"]["final"]
+    assert read(base / "report.json")["stages"]["reader"]["calls"] == 2
+    for p, contents in frozen.items():
+        if p.suffix == ".json":
+            for text in ("RawSentence999", "我现在住在上海。", "answer_unique", "ReferenceOnly42"):
+                assert text not in contents.decode()
+    for text in ("private-id", "上海", "school", "hypothesis", "question_id"):
+        assert text not in (base / "report.json").read_text(encoding="utf-8")
+
+    monkeypatch.setattr(snap, "_test_vector", blocked)
+    monkeypatch.setattr(MockBackend, "complete", blocked)
+    monkeypatch.setattr(snap.interactive.InteractiveMemory, "ingest_session", blocked)
+    replay = sample("--snapshot-sha256", digest, result="same")
+    assert read(replay / "manifest.json")["base_sha256"] == digest
+    assert all(p.read_bytes() == original for p, original in frozen.items())
+    for f in ("0000.json", "0001.json"):
+        a, b = (read(d / "private" / f) for d in (base, replay))
+        assert a["metrics"] == b["metrics"]
+        assert b["reader"]["reused"] and a["reader"]["hypothesis"] == b["reader"]["hypothesis"]
+        assert a["retrieval"]["final"] == b["retrieval"]["final"]
+        assert a["retrieval"]["dense"] == b["retrieval"]["dense"]
+    report = read(replay / "report.json")
+    assert report["answerable"]["paired_first"] == {"gained": 0, "lost": 0, "p": 1.0}
+    assert all(not report["stages"][name].get("calls") for name in ("reader", "write", "vectors", "judge"))
+
+
+@pytest.mark.parametrize("filename", ["manifest.json", "report.json", "private/0000.f32", "private/0001.json"])
+def test_refuse_corrupt_checkpoint_before_inference(sample, monkeypatch, filename):
+    base = sample("--snapshot-embedding", "hash")
+    path = base / filename
+    path.write_bytes(path.read_bytes() + b" ")
+    monkeypatch.setattr(MockBackend, "complete", blocked)
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        sample("--typed-memory", result="replay")
+
+
+def test_refuse_split_dataset_pin_model_and_overwrite(sample, tmp_path):
+    sample()
+    with pytest.raises(FileExistsError):
+        sample()
+    with pytest.raises(ValueError, match="digest mismatch"):
+        sample("--snapshot-sha256", "0" * 64, result="pin")
+    with pytest.raises(ValueError, match="split or ordering"):
+        sample("--question-id", "private-id_abs", "--question-id", "private-id", result="split")
+    with pytest.raises(ValueError, match="model mismatch"):
+        sample("--snapshot-llm", "openai", result="swap")
+    with pytest.raises(ValueError, match="pinned embedding cache"):
+        sample("--embed-model", "another", result="remap")
+    file = tmp_path / "input.json"
+    file.write_bytes(file.read_bytes().replace(b"2025/01/03", b"2025/01/09"))
+    with pytest.raises(ValueError, match="dataset"):
+        sample(result="changed")
+
+
+def test_replay_is_paired_and_uses_only_frozen_vectors(sample, monkeypatch):
+    sample("--snapshot-embedding", "hash")
+    monkeypatch.setattr(snap, "_test_vector", blocked)
+    replay = sample("--typed-memory", "--evidence-tokens", "2000", result="different")
+    manifest = read(replay / "manifest.json")
+    assert manifest["config"]["typed_memory"] and manifest["config"]["evidence_tokens"] == 2000
+    report = read(replay / "report.json")
+    assert report["answerable"]["changed_prompts"] == 1
+    assert report["stages"]["reader"]["calls"] == 1
+    assert "passed" not in report["answerable"]
+
+
+
+def test_live_protocol_from_mock_transport_and_offline_refusal(sample, monkeypatch):
+    """No sockets. Exercise the real writer, embedding client, reader and alternate judge."""
+    reader_key, judge_key, embed_key = ("unshared-credential-" + s for s in ("llm", "judge", "embed"))
+    for key, value in zip(("TEST_READER", "TEST_JUDGE", "TEST_EMBED"), (reader_key, judge_key, embed_key)):
+        monkeypatch.setenv(key, value)
+    calls = []
+
+    def respond(client, request, **kw):
+        body = json.loads(request.content)
+        calls.append(body["model"])
+        usage = {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12}
+        if body["model"] == "toy-vector":
+            assert request.headers["authorization"] == "Bearer " + embed_key
+            return httpx.Response(200, request=request, json={"usage": usage, "data": [
+                {"index": i, "embedding": [0.7, 0.2]} for i in range(len(body["input"]))]})
+        assert body["model"] == "toy-judge"
+        assert request.headers["authorization"] == "Bearer " + judge_key
+        assert request.url.host == "judge.invalid"
+        return httpx.Response(200, request=request, json={
+            "usage": usage, "choices": [{"message": {"content": "yes"}}]})
+
+    def chat(cfg, body, **kw):
+        assert cfg.api_key() == reader_key and kw["max_attempts"] == 1
+        if body.get("extra_body"):
+            assert body["max_tokens"] == 400 and body["extra_body"]["reasoning_effort"] == "low"
+            assert body["response_format"] == {"type": "json_object"}
+            assert body["temperature"] == 0
+            text = '{"answer":"上海","abstained":false}'
+        else:
+            assert body["model"] == "toy-reader"
+            text = json.dumps({"atoms": [{"predicate": "lives_in", "object": "上海", "kind": "profile",
+                                          "date": "", "quote": "我现在住在上海", "importance": 0.8}]})
+        return SimpleNamespace(usage=SimpleNamespace(prompt_tokens=9, completion_tokens=3), choices=[
+            SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content=text))])
+
+    monkeypatch.setattr(httpx.Client, "send", respond)
+    monkeypatch.setattr(OpenAICompatBackend, "_client", lambda self, cfg: cfg)
+    monkeypatch.setattr(OpenAICompatBackend, "_create_with_retry", staticmethod(chat))
+    opts = ["--snapshot-llm", "openai", "--model", "toy-reader", "--url", "https://reader.invalid/v1",
+            "--api-key-env", "TEST_READER", "--judge-url", "https://judge.invalid/v1",
+            "--judge-model", "toy-judge", "--judge-api-key-env", "TEST_JUDGE"]
+    base = sample("--question-id", "private-id", *opts, "--reader-effort", "low",
+                  "--snapshot-embedding", "openai", "--embed-url", "https://embed.invalid/v1",
+                  "--embed-model", "toy-vector", "--embed-api-key-env", "TEST_EMBED")
+    stats = read(base / "report.json")
+    assert stats["answerable"]["passed"] == 1
+    for stage in ("reader", "judge", "vectors", "write"):
+        assert stats["stages"][stage]["total_tokens"] > 0
+    assert calls.count("toy-judge") == 1 and calls.count("toy-vector") == 2
+    for path in base.rglob("*.json"):
+        assert not any(key in path.read_text(encoding="utf-8") for key in
+                       (reader_key, judge_key, embed_key, "judge.invalid", "reader.invalid", "embed.invalid"))
+    monkeypatch.setattr(httpx.Client, "send", blocked)
+    replay = sample(result="offline")
+    report = read(replay / "report.json")
+    assert report["answerable"]["paired_answers"]["n"] == 1
+    assert all(cost["calls"] == 0 for cost in report["stages"].values())
+    with pytest.raises(ValueError, match="Changed reader request"):
+        sample("--typed-memory", result="refuse")
+    with pytest.raises(ValueError, match="Judge model or endpoint mismatch"):
+        sample(*opts, "--judge-model", "other", result="mismatch")
+
+
+def test_reject_unbound_source_and_input_swap(sample, tmp_path):
+    base = sample("--snapshot-embedding", "hash")
+    row = read(tmp_path / "input.json")[0]
+    data = read(base / "private/0000.json")
+    cards = snap.validate(data, row)
+    spec = read(base / "manifest.json")["config"]["embedding"]
+    for changed, question in ((spec, "Another question"), (dict(spec, model="renamed"), row["question"])):
+        with pytest.raises(ValueError, match="Vector model, input or order mismatch"):
+            snap.vectors(base / "private/0000.f32", cards, question, changed, None, data["vectors"])
+    atom = data["extraction"][0]["atoms"][0]
+    atom["quote"] = "RawSentence999"
+    with pytest.raises(ValueError, match="Unexpected extraction field"):
+        snap.validate(data, row)
+    del atom["quote"]
+    loc = next(iter(data["refs"].values()))[0]
+    loc["turn_index"] = -1
+    with pytest.raises(ValueError, match="Source locator"):
+        snap.validate(data, row)
+    loc["turn_index"] = 0
+    data["cards"][0]["value"] = "我现在住在上海。"
+    with pytest.raises(ValueError, match="Transcript text"):
+        snap.validate(data, row)
+
+
+def test_refuse_echoed_credentials(tmp_path):
+    key = 'synthetic"token'
+    dst = tmp_path / "out.json"
+    with pytest.raises(ValueError, match="Credential"):
+        snap._save(dst, {"result": key}, SimpleNamespace(api_key=key))
+    assert not dst.exists()

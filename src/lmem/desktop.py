@@ -30,7 +30,7 @@ from urllib.parse import parse_qs, urlparse
 from lmem import apiprofiles, autoconfig
 from lmem.protocols import API_EMBED_TIERS
 from lmem.apiprofiles import Profile
-from lmem.ui import answer_from_facts, fact_display, fact_rows
+from lmem.ui import answer_from_facts, fact_display, fact_overview, fact_rows
 
 _WEBUI = Path(__file__).resolve().parent / "webui"
 _ASSETS = Path(__file__).resolve().parent / "assets"
@@ -1431,6 +1431,10 @@ def make_handler() -> type:
                 elif u.path == "/api/config/schema":
                     from lmem.settings import schema_document
                     self._json(schema_document())
+                elif u.path == "/api/records/overview":
+                    with STATE.lock:
+                        STATE.assert_view(self.headers.get("X-LMem-View"))
+                        self._json(fact_overview(STATE._started_memory()))
                 elif u.path == "/api/records":
                     qs = parse_qs(u.query)
                     with STATE.lock:

@@ -31,7 +31,8 @@ from lmem.memory.sources import SourceRepository, message_id
 from lmem.memory.facts import fact_text, rule_facts
 from lmem.memory.source_copy import SourceCopyGuard
 from lmem.memory.timebase import normalize_day
-from lmem.memory.updates import correction_reference, residence_in, update_intent
+from lmem.memory.updates import (completed_move, correction_reference, move_commitments, non_residence,
+                                plan_destination, residence_in, update_intent)
 from lmem.llm.client import OperationBudgetExceeded, remaining_request_budget
 
 from systems.prompts import EXTRACT_SYSTEM
@@ -158,6 +159,50 @@ class AtomOut(BaseModel):
     atoms: list[Atom]
 
 
+def _complete_prefix(text: str) -> list[dict]:
+    """Only sealed, independently supported records from an interrupted atoms array.
+
+    Never guess a closing quote, skip past a malformed item, apply state
+    changes or trigger new lookups from an incomplete response. The caller
+    still grounds each quote and marks the episode incomplete.
+    """
+    start = re.match(r'\s*\{\s*"atoms"\s*:\s*\[\s*', text)
+    if not start:
+        return []
+
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError("Duplicate key in incomplete response")
+        return dict(pairs)
+
+    decoder = json.JSONDecoder(object_pairs_hook=unique)
+    pos = start.end()
+    recovered = []
+    while pos < len(text) and text[pos] == "{":
+        try:
+            obj, end = decoder.raw_decode(text, pos)
+        except (ValueError, RecursionError):
+            break
+        delimiter = re.compile(r"\s*(?:,\s*|\]|\Z)").match(text, end)
+        if not delimiter:
+            break
+        pos = delimiter.end()
+        try:
+            atom = Atom.model_validate(obj, strict=True)
+        except ValueError:
+            break
+        if (not obj.keys() - Atom.model_fields.keys() and atom.action == "record"
+                and atom.kind in {"event", "preference", "opinion", "other"}
+                and atom.predicate.strip() and 0 <= atom.importance <= 1
+                and canonical_predicate(atom.predicate) not in {*UPDATE_PREDICATES, "name", "birthday", "cancelled_move"}
+                and not any((atom.update_intent, atom.intent_quote, atom.previous_value, atom.previous_source_id))
+                and _literal_value(atom.object, atom.quote)):
+            recovered.append(atom.model_dump())
+        if not delimiter.group().strip().startswith(","):
+            break
+    return recovered
+
+
 def _lenient_atoms(text: str) -> list[dict] | None:
     """宽松解析：pydantic 严格校验失败时手工容错（类型强转、缺字段补默认）。"""
     m = re.search(r"\{.*\}", text or "", re.S)
@@ -259,7 +304,7 @@ def _extract_call_once(backend, model_cfg: ModelConfig, session: Session,
     latency = getattr(comp, "latency_ms", 0) or 0
     text = comp.text or ""
     if finish == "length":
-        return "truncated", [], finish, latency, len(text), comp.data is None
+        return "truncated", _complete_prefix(text), finish, latency, len(text), comp.data is None
     if comp.data is not None:
         return "schema", [a.model_dump() for a in comp.data.atoms], \
             finish, latency, len(text), False
@@ -321,11 +366,11 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
             calls += 1
             text_len += length
             retried, data_none = True, none
-        if stage != "schema" and not (prior_states and stage in ("parse_failed", "truncated")):
+        if stage != "schema" and not raw and not (prior_states and stage in ("parse_failed", "truncated")):
             failures.append(stage)
             continue
         atom_start = len(atoms)
-        schema_used = "lenient" if none else "strict"
+        schema_used = "complete_prefix" if stage == "truncated" and raw else "lenient" if none else "strict"
         raw_count += len(raw)
         # A model can explicitly request earlier context instead of fabricating it.
         requests = [a for a in raw if a.get("action") == "retrieve"]
@@ -540,6 +585,30 @@ def atom_to_card(a: dict, session: Session) -> MemoryCard:
     )
 
 
+def _close_move_plans(store, card, effective_on):
+    """Close only a matching user plan. Never create a residence from a plan."""
+    closed = []
+    ids = store.conn.execute(
+        "SELECT id FROM cards WHERE assertion_type='plan' AND subject=? AND scope=? "
+        "AND condition='' AND forget_request_id IS NULL AND corrected_by=''",
+        (card.subject, card.scope)).fetchall()
+    for (plan_id,) in ids:
+        plan = store.get(plan_id)
+        if not plan.active_at(effective_on):
+            continue
+        predicate = canonical_predicate(plan.predicate)
+        if predicate in {"lives_in", "move_to", "moved_to", "moving_to", "relocate_to", "planned_move"}:
+            target = plan.value
+        elif predicate in {"plan", "plans_to"}:
+            target = plan_destination(plan.value)
+        else:
+            continue
+        if target and fact_tokens(target) == fact_tokens(card.value):
+            store.supersede(plan.id, card.id, effective_on)
+            closed.append(plan.id)
+    return closed
+
+
 def supersede_conflicts(store: MemoryStore, new_cards: list[MemoryCard],
                         date: str, *, enabled: bool = True, indexed: bool = False) -> list[str]:
     """Invalidate conflicting single-value facts already landed in the store.
@@ -554,12 +623,16 @@ def supersede_conflicts(store: MemoryStore, new_cards: list[MemoryCard],
     for card in new_cards:
         canon = canonical_predicate(card.predicate)
         if (card.assertion_type != "fact" or card.condition or not card.value
-                or canon not in UPDATE_PREDICATES):
+                or (canon not in UPDATE_PREDICATES and canon != "cancelled_move")):
             continue
         landed = store.get(card.id)
         if landed is None or landed.forget_request_id is not None:
             continue
         effective_on = normalize_day(card.valid_from) or date
+        if canon in {"lives_in", "cancelled_move"} and card.subject == "user":
+            superseded.extend(_close_move_plans(store, card, effective_on))
+        if canon == "cancelled_move":
+            continue
         later = []
         options = store.fact_slot(card.subject, card.scope, canon) if indexed else store.all_cards()
         for old in options:
@@ -756,26 +829,40 @@ class AtomStore:
                        atom: dict | None = None, indexed: bool = False, retain_current: bool = False):
         """Return the write decision, intended corrections and confirmations for one claim."""
         canon = canonical_predicate(card.predicate)
+        if canon == "cancelled_move" and card.subject == "user":
+            if not (0 <= card.turn_start < len(session.turns) and session.turns[card.turn_start].role == "user"
+                    and any(kind == canon and fact_tokens(value) == fact_tokens(card.value)
+                            for kind, value, *_ in move_commitments(session.turns[card.turn_start].content))):
+                return "withdrawn", (), [], ""
         if (card.assertion_type != "fact" or card.condition or not card.value
                 or canon not in UPDATE_PREDICATES
                 or not 0 <= card.turn_start < len(session.turns)
                 or session.turns[card.turn_start].role != "user"):
             return "record", (), [], ""
-        previous = ""
+        previous = origin = ""
+        turn = session.turns[card.turn_start].content
         if atom is not None:
             intent = atom["update_intent"]
             if intent in ("change", "correction", "confirmation") and not atom.get("intent_grounded"):
                 intent = "uncertain"
         else:
-            turn = session.turns[card.turn_start].content
             intent = update_intent(turn, quote)
-            target, previous = residence_in(turn) if canon == "lives_in" else (None, correction_reference(turn))
+            target, previous = residence_in(turn, quote) if canon == "lives_in" else (None, correction_reference(turn))
+            if target:
+                origin = target.origin
+                if target.effective_on and intent == "plain" and completed_move(quote, target.effective_on):
+                    intent = "change"
             if target and target.ambiguous:
                 intent = "uncertain"
             if target and intent != "uncertain" and not same_fact(canon, target.value, canon, card.value):
                 return "withdrawn", (), [], ""
-        known = (tuple(self.store.active_slot(card.subject, card.scope, canon, session.date)) if indexed else
-                 tuple(old for old in self.store.active_at(session.date)
+        if canon == "lives_in" and card.subject == "user" and non_residence(turn, quote):
+            intent = "uncertain"
+        # A late report of a move refers to the resident at the transition,
+        # not necessarily today's incumbent. Reviewed updates retain their race guard.
+        day = card.valid_from if origin and card.valid_from else session.date
+        known = (tuple(self.store.active_slot(card.subject, card.scope, canon, day)) if indexed else
+                 tuple(old for old in self.store.active_at(day)
                        if old.subject == card.subject and old.scope == card.scope
                        and old.assertion_type == "fact" and not old.condition and old.value
                        and canonical_predicate(old.predicate) == canon))
@@ -805,7 +892,7 @@ class AtomStore:
             if tuple(atom["reviewed_source"]) not in {
                     (span.message_id, span.focus_start, span.focus_end) for span in visible}:
                 return "pending", (), [], key
-        if intent == "uncertain":
+        if intent == "uncertain" or (origin and conflicts(origin) and prior):
             return "pending", (), [], key
         if intent == "correction" and previous:
             originals = tuple(old for old in prior if fact_tokens(old.value) == fact_tokens(previous))
@@ -817,6 +904,8 @@ class AtomStore:
             confirmations = self.sources.pending_update_ids(session, key)
             if confirmations:
                 return "record", (), [(item, "resolved") for item in confirmations], ""
+            if canon == "lives_in" and completed_move(quote):
+                intent = "change"
         if not prior or (intent == "change" and (atom is None or len({fact_tokens(o.value) for o in prior}) == 1)):
             return "record", (), [], ""
         return "pending", (), [], key
@@ -987,11 +1076,13 @@ class AtomStore:
                 stats.atoms_skipped_tombstone += 1
         # Rules supplement missing facts, never append a transcript to the semantic layer.
         # An interpreted slot (including a withheld update) belongs to the model.
-        covered = {(a.get("turn_start", 0), canonical_predicate(a["predicate"])) for a in atom_dicts}
+        interpreted = {}
+        for atom in atom_dicts:
+            interpreted.setdefault(atom.get("turn_start", 0), []).append(atom)
         for item in (() if self.derived_only else rule_facts(session, skip_turns=semantic_turns)):
             card = item.card
             note = card.kind == "note"
-            if (card.turn_start, canonical_predicate(card.predicate)) in covered:
+            if _rule_already_covered(item, interpreted.get(card.turn_start, ())):
                 continue
             corrections, confirmations = (), []
             if self.guard_updates and not note:
@@ -1063,13 +1154,33 @@ class AtomStore:
 _NOTE_MAX_WORDS = 45
 
 
+def _rule_already_covered(item, interpreted):
+    """Keep model-owned slots intact. Distinct assistant list items may share a predicate."""
+    card = item.card
+    predicate = canonical_predicate(card.predicate)
+    for atom in interpreted:
+        same_slot = canonical_predicate(atom["predicate"]) == predicate
+        if card.assertion_type != "assistant_statement":
+            if same_slot:
+                return True
+            continue
+        quote = atom.get("quote") or ""
+        if (not quote and same_slot) or (quote and (quote in item.quote or item.quote in quote)):
+            return True
+        if fact_tokens(card.value) == fact_tokens(atom.get("object", "")):
+            return True
+    return False
+
+
 def _active_rule_fact_dup(store: MemoryStore, card: MemoryCard, date: str) -> MemoryCard | None:
     """Match semantic and rule projections without folding distinct occurrences."""
     for old in store.active_at(date):
         if (old.forgotten or old.subject != card.subject or old.scope != card.scope
                 or old.assertion_type != card.assertion_type or old.condition != card.condition):
             continue
-        if card.atom_kind == "event" and (old.session_id, old.turn_start) != (card.session_id, card.turn_start):
+        if card.atom_kind == "event" and (
+                (old.session_id, old.turn_start) != (card.session_id, card.turn_start)
+                or old.event_time != card.event_time):
             continue
         if same_fact(old.predicate, old.value, card.predicate, card.value):
             return old
