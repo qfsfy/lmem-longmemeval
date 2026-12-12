@@ -277,6 +277,25 @@
           "title": "Derived Only",
           "type": "boolean"
         },
+        "source_retention_minutes": {
+          "anyOf": [
+            {
+              "maximum": 10080,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": 30,
+          "title": "Source Retention Minutes"
+        },
+        "source_recall": {
+          "default": true,
+          "title": "Source Recall",
+          "type": "boolean"
+        },
         "source_excerpts": {
           "default": false,
           "title": "Source Excerpts",

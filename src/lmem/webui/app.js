@@ -45,6 +45,8 @@ const modelRequests = { pf: null, em: null };
 let configView = null;
 let configDirty = false;
 let fallbackDirty = false;
+let sourceDirty = false;
+let sourceRecallPreference = true;
 let budgetDirty = false;
 let resilienceDirty = false;
 let configBusy = false;
@@ -212,10 +214,46 @@ const RESILIENCE_INPUTS = {
   index_retry_max_s: '#rs-index-retry-max',
 };
 
-function configHasDraft() { return configDirty || fallbackDirty || budgetDirty || resilienceDirty; }
+function configHasDraft() { return configDirty || fallbackDirty || sourceDirty || budgetDirty || resilienceDirty; }
+
+function renderSourceOptions() {
+  const memory = configView?.document?.memory;
+  const derived = memory?.derived_only === true;
+  const disabled = configBusy || !configView?.valid || !memory || derived;
+  const mode = $('#source-retention-mode');
+  const timed = !derived && mode.value === 'timed';
+  const canRecall = !derived && mode.value !== 'immediate';
+  mode.disabled = disabled;
+  $('#btn-source-save').disabled = disabled;
+  $('#source-duration').hidden = !timed;
+  $('#source-retention-minutes').disabled = disabled || !timed;
+  $('#source-mode-note').hidden = timed;
+  $('#source-mode-note').textContent = derived
+    ? '已启用仅存事实模式，记忆库不会保存原文。'
+    : canRecall ? '原文不设到期时间，可按会话手动清除。' : '抽取成功后只保留记忆事实。';
+  $('#source-retry').hidden = derived;
+  $('#source-retry').textContent = mode.value === 'indefinite'
+    ? '抽取失败的原文也不设到期时间。开启回查后，相关历史归档也可能用于问答。'
+    : '抽取失败时，原文最多暂存 24 小时供重试。无到期时间的历史归档不参与自动回查。';
+  $('#source-excerpts-note').hidden = !memory?.source_excerpts;
+  $('#source-recall').disabled = disabled || !canRecall;
+  $('#source-recall').checked = canRecall && sourceRecallPreference;
+  $('#source-recall-help').textContent = canRecall
+    ? '仅在模型明确缺少细节且已有相关事实时，才将未过期的相关原文片段发给问答模型。离线规则不回查。'
+    : '当前保留方式不支持回查原文。';
+}
 
 function renderConfigForms(out) {
   const doc = out.document || {};
+  if (!sourceDirty || doc.memory?.derived_only) {
+    sourceDirty = false;
+    const { source_retention_minutes: minutes = 30, source_recall: recall = true } = doc.memory || {};
+    $('#source-retention-mode').value = doc.memory?.derived_only ? 'derived' :
+      minutes === 0 ? 'immediate' : minutes === null ? 'indefinite' : 'timed';
+    $('#source-retention-minutes').value = minutes || 30;
+    sourceRecallPreference = recall;
+  }
+  renderSourceOptions();
   if (!fallbackDirty) {
     const fallback = doc.fallback || {};
     $('#fallback-enabled').checked = fallback.enabled === true;
@@ -264,12 +302,13 @@ async function configAction(action, target = '#config-notice') {
   finally {
     controls.forEach((control, index) => { control.disabled = previouslyDisabled[index]; });
     configBusy = false;
+    renderSourceOptions();
   }
 }
 
 async function readConfig() {
   if (configHasDraft() && !(await uiConfirm('重新读取会放弃表单和 JSON 编辑器中尚未保存的修改，继续？'))) return;
-  fallbackDirty = budgetDirty = resilienceDirty = false;
+  fallbackDirty = sourceDirty = budgetDirty = resilienceDirty = false;
   await configAction(async () => {
     showConfig(await api('/api/config'));
     await readSpaces();
@@ -290,6 +329,7 @@ async function saveStructuredConfig(kind, document, successText) {
   await configAction(async () => {
     const out = await api('/api/config', { document, revision: configView.revision });
     if (kind === 'fallback') fallbackDirty = false;
+    else if (kind === 'source') sourceDirty = false;
     else if (kind === 'budget') budgetDirty = false;
     else resilienceDirty = false;
     showConfig(out);
@@ -463,6 +503,27 @@ function bindConfig() {
     } catch (error) { notice('#fallback-notice', error.message); return; }
     await saveStructuredConfig('fallback', document,
       '备用模型配置已保存。重新启动系统后生效；此处的“已配置”不代表备用端点已通过网络探测。');
+  };
+
+  $('#form-source').oninput = event => {
+    sourceDirty = true;
+    notice('#source-notice', '');
+    if (event.target.id === 'source-recall') sourceRecallPreference = event.target.checked;
+    renderSourceOptions();
+  };
+  $('#form-source').onsubmit = async event => {
+    event.preventDefault();
+    if ($('#btn-source-save').disabled || !event.currentTarget.reportValidity()) return;
+    const mode = $('#source-retention-mode').value;
+    let document;
+    try {
+      document = structuredDocument(draft => {
+        draft.memory.source_retention_minutes = mode === 'immediate' ? 0 :
+          mode === 'indefinite' ? null : $('#source-retention-minutes').valueAsNumber;
+        draft.memory.source_recall = sourceRecallPreference;
+      });
+    } catch (error) { notice('#source-notice', error.message); return; }
+    await saveStructuredConfig('source', document, '原文设置已保存。启动或重启系统后应用于新写入的内容。');
   };
 
   $('#form-budget').oninput = () => { budgetDirty = true; notice('#budget-notice', ''); };
@@ -688,12 +749,14 @@ function renderState(st) {
   $('#panel-note').hidden = st.derived_only;
   $('#panel-overview').hidden = !st.running;
   if (!st.running) clearFactGroups();
-  $('#records-policy').textContent = st.derived_only
-    ? '这里仅展示提炼后的事实。当前空间不归档原文。'
-    : '这里仅展示提炼后的事实。对话和笔记原文保存在独立的归档库中。';
-  $('#listen-archive-policy').textContent = st.derived_only
-    ? '当前空间不归档对话原文。清理监听暂存不会删除已生成的记忆卡。'
-    : '记忆卡仅保留事实，原文单独归档。清理监听暂存不会删除记忆卡或已归档的原文。';
+  const minutes = st.source_retention_minutes;
+  const retention = st.derived_only ? '仅存事实' : minutes === 0 ? '立即清除' :
+    minutes === null ? '长期保留' : Number.isInteger(minutes) ? `暂存 ${minutes} 分钟` : '读取中';
+  const recall = minutes === 0 ? '' : !st.source_recall ? ' · 回查关闭' :
+    st.running && st.llm === 'mock' ? ' · 离线不回查' : ' · 按需回查';
+  $('#source-runtime').textContent = `${st.running ? '当前运行' : '已配置'} · ${retention}${recall}`;
+  $('#records-policy').textContent = '这里仅展示提炼后的事实。' + storageNotice(st);
+  $('#listen-archive-policy').textContent = archiveNotice() + '清理监听暂存不会删除已入库的内容。';
   $('#active-profile').textContent = `已保存连接 │ ${st.active_profile || '未选择'}`;
   renderConnectionOptions(st);
   renderFallbackChain(st);
@@ -1043,7 +1106,15 @@ async function saveNote(event) {
     input.value = '';
     const storage = out.persistent ? '' : '当前空间为临时内存，退出后数据会丢失。';
     if (out.status === 'archived_only') {
-      notice('#note-notice', '原文已单独归档，未提炼出可靠事实，未生成记忆卡。可改写为简短事实，或配置模型后使用「导入」。' + storage);
+      if (state.source_retention_minutes === 0 || state.derived_only) {
+        input.value = text;
+        notice('#note-notice', '未提炼出可靠事实，未保存笔记或原文。可修改内容后重试。');
+        return;
+      }
+      const minutes = state.source_retention_minutes;
+      const kept = minutes === null ? '原文不设到期时间。' : `原文暂存 ${minutes} 分钟。`;
+      notice('#note-notice', '未提炼出可靠事实，未生成记忆卡。' + kept +
+        '可改写为简短事实，或配置模型后使用「导入」。' + storage);
       if (out.session_id) {
         const purge = el('button', 'ef-btn small danger', '清除此笔记归档…');
         purge.type = 'button';
@@ -1055,7 +1126,7 @@ async function saveNote(event) {
       return;
     }
     notice('#note-notice', '');
-    const status = out.status === 'already_saved' ? '这条笔记已保存过。' : '已保存提炼后的记忆，原文已单独归档。';
+    const status = out.status === 'already_saved' ? '这条笔记已保存过。' : '已保存提炼后的记忆。' + storageNotice(state);
     notice('#records-notice', `${status}${storage}可在上方按关键词搜索。`);
     $('#search-q').value = '';
     $('#sel-kind').value = '';
@@ -1546,10 +1617,25 @@ function renderListenAttention(items) {
 }
 
 const PRIVACY_CONFIRM = {
-  derived: '当前空间不归档原文。',
-  archive: '记忆卡仅保存提炼后的事实，对话原文另存到本机归档库。',
+  derived: '记忆库不保存原文。',
+  immediate: '抽取成功后立即清除原文。',
+  indefinite: '已选择长期保留，抽取成功或失败的原文均不设到期时间。',
 };
-const archiveNotice = () => state?.derived_only ? PRIVACY_CONFIRM.derived : PRIVACY_CONFIRM.archive;
+function storageNotice(st) {
+  if (st?.derived_only) return PRIVACY_CONFIRM.derived;
+  const minutes = st?.source_retention_minutes;
+  if (minutes === 0) return PRIVACY_CONFIRM.immediate;
+  if (minutes === null) return PRIVACY_CONFIRM.indefinite;
+  return Number.isInteger(minutes) ? `抽取成功后，原文暂存 ${minutes} 分钟。` : '原文按当前空间的设置处理。';
+}
+function archiveNotice() {
+  const indefinite = state?.source_retention_minutes === null;
+  const retry = state?.derived_only || indefinite ? '' : '抽取失败时，原文最多暂存 24 小时供重试。';
+  const recall = state?.source_recall && state.llm !== 'mock'
+    ? '仅在相关事实缺少必要细节时，才会将未过期的相关原文片段发给问答模型。' +
+      (indefinite ? '相关历史归档也可能用于问答。' : '') : '';
+  return storageNotice(state) + retry + recall;
+}
 
 const privacyConfirm = () => [
   '开启后，被允许来源的 Agent 对话原文会暂存到当前空间的本机监听目录；',
@@ -2091,12 +2177,12 @@ function bind() {
     async 'record-delete'(btn) {
       const id = btn.dataset.id;
       const view = state?.memory_revision;
-      const retained = state?.derived_only ? '' : '归档库中的原文仍会保留。';
+      const retained = state?.derived_only ? '' : '此操作不会清除仍在保留期内的原文。';
       if (!(await uiConfirm(`删除空间 ${currentSpace()} 的记忆卡 ${id} 及其证据链接？${retained}`, { danger: true }))) return;
       try {
         const out = await api('/api/records/delete', { id }, undefined, view);
         if (out.ok) {
-          notice('#records-notice', `已删除 ${id}。${out.source_retained ? '归档原文仍保留。' : ''}`);
+          notice('#records-notice', `已删除 ${id}。`);
           loadRecords($('#search-q').value.trim(), true); refresh();
           $('#record-detail').hidden = true;
         } else notice('#records-notice', '删除失败：未找到该卡');

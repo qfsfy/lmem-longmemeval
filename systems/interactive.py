@@ -17,6 +17,7 @@ import os
 import sys
 import threading
 import time
+import weakref
 from dataclasses import dataclass, field, replace
 from typing import Optional
 from lmem.verification import (DEFAULT_VERIFICATION_STRATEGY, VerificationStrategy,
@@ -36,6 +37,7 @@ from lmem.memory.schema import MemoryCard, Session, Turn
 from lmem.memory.input_pipeline import SourceSpan, parse_text_sessions
 from lmem.memory.grounding import contextual_episodes
 from lmem.memory.sources import SourceRevisionChanged
+from lmem.memory.source_recall import linked_sentence, still_visible
 from lmem.memory.strength import DecayConfig, load_decay_config
 from lmem.memory.store import MemoryStore
 from lmem.memory.timebase import normalize_day_strict, query_dates, today_iso
@@ -79,6 +81,8 @@ def _tracked_operation(method=None, *, answer=False):
             local_deadline = time.monotonic() + timeout
             token = operation_deadline.set(min(local_deadline, deadline) if deadline is not None else local_deadline)
         try:
+            # On reopening or after sleep, expire plaintext before any public read.
+            self.sources.expire_due()
             return method(self, *args, **kwargs)
         finally:
             if token is not None:
@@ -184,6 +188,7 @@ class InteractiveMemory:
                  fallback=None, resilience=None, space: str = "default",
                  semantic_updates: bool = True, semantic_update_lookup: bool = True,
                  contrastive_updates: bool = True, derived_only: bool = False,
+                 source_retention_minutes: int | None = 30, source_recall: bool = True,
                  source_excerpts: bool = False, avoid_full_source_sessions: bool = False,
                  verification_strategy: VerificationStrategy | None = None,
                  excerpt_ranking: str = "passage", excerpt_limit: int = MAX_EXCERPTS,
@@ -205,7 +210,9 @@ class InteractiveMemory:
         self.adaptive_retrieval = adaptive_retrieval
         if derived_only and source_excerpts:
             raise ValueError("Source excerpts require archive storage (derived_only=False)")
-        self.source_excerpts = source_excerpts
+        self.source_retention_minutes = 0 if derived_only else source_retention_minutes
+        self.source_recall = bool(source_recall and self.source_retention_minutes != 0)
+        self.source_excerpts = source_excerpts and self.source_retention_minutes != 0
         self.avoid_full_source_sessions = (avoid_full_source_sessions or excerpt_limit > MAX_EXCERPTS
                                          or excerpt_ranking == "dialogue_fused")
         if store is not None and getattr(store, "space", "default") != self.space:
@@ -268,6 +275,8 @@ class InteractiveMemory:
         if harness_config is not None:
             self.atoms.supersede_on_conflict = harness_config.writer.supersede_on_conflict
         self.sources = self.atoms.sources
+        self.sources.configure_retention(self.source_retention_minutes)
+        self.sources.expire_due()
         self.embed_status = "ok"
         try:
             self.embedder = resolve_embedder(self.embed_choice)
@@ -301,8 +310,9 @@ class InteractiveMemory:
         self._degrade_until = 0.0     # 熔断窗口：降级后 5 分钟内直接走备用端点
         self._fallback_retry_at = 0.0
         self._resolved_cache: dict = {}
-        if not self.atoms.derived_only and self.llm_choice.protocol != "mock" and self.store.path != ":memory:":
-            threading.Thread(target=self._run_recovery, name="lmem-memory-recovery", daemon=True).start()
+        if not self.atoms.derived_only and self.store.path != ":memory:":
+            threading.Thread(target=self._run_recovery, args=(weakref.ref(self), self._stop_event),
+                             name="lmem-memory-recovery", daemon=True).start()
 
     # ------------------------------------------------------------ forget 门面
     @property
@@ -446,6 +456,16 @@ class InteractiveMemory:
             if task == "verify" and getattr(result, "finish_reason", "") == "length":
                 raise AnswerIncomplete("verification_token_limit")
             return result
+
+        # A linked source is private to the primary reader. In particular, no
+        # secondary provider or local evidence fallback may receive that body.
+        private = [item for item in (extra or {}).get("evidence", ())
+                   if isinstance(item, dict) and item.get("retrieval_mode") == "on_demand"]
+        if private:
+            if time.time() < self._degrade_until or not all(
+                    still_visible(self.sources, item["id"], item["source_refs"][0]) for item in private):
+                raise AnswerIncomplete("source_unavailable")
+            return request(self.backend, self._model_cfg("verify" if task == "verify" else purpose))
 
         status = primary_failure or "unavailable: primary cooling down"
         if not primary_failure and time.time() >= self._degrade_until:
@@ -665,7 +685,7 @@ class InteractiveMemory:
         enabled = self.source_excerpts if override is None else override
         if enabled and self.atoms.derived_only:
             raise ValueError("Source excerpts require archive storage (derived_only=False)")
-        return enabled
+        return enabled and self.source_retention_minutes != 0
 
     @_tracked_operation
     def capture_source_session(self, session: Session) -> dict:
@@ -676,12 +696,15 @@ class InteractiveMemory:
         if not session.session_id or not day:
             raise ValueError("A session_id and a valid source date are required")
         source = replace(session, date=day, context=[], context_spans=[])
-        self.sources.capture(source, (), record_attempts=False)
+        def save():
+            self.sources.capture(source, (), record_attempts=False)
+            self.sources.finalize_retention(source)
+        self.store.write_txn(save)
         return {"session_id": source.session_id, "turns": len(source.turns)}
 
     @_tracked_operation
     def save_note(self, text: str) -> dict:
-        """Archive the complete manual note and publish only locally recognized facts."""
+        """Publish only recognized facts, with the same source lifetime as imports."""
         from lmem.memory.facts import note_projection
         self._require_open()
         if not isinstance(text, str) or not text.strip():
@@ -693,6 +716,8 @@ class InteractiveMemory:
         session = Session(f"note-{digest[:24]}", day, [Turn("user", text)])
         episodes = contextual_episodes(session)
         summary, kind = note_projection(text)
+        if not summary and self.source_retention_minutes == 0:
+            raise ValueError("没有提炼出可保存的事实。当前设置会立即清除原文，笔记未保存。")
         card = MemoryCard(kind="note", content=summary, atom_kind=kind, id=digest[:12], subject="user",
                           assertion_type="user_statement", valid_from=day, observed_at=day,
                           session_id=session.session_id)
@@ -706,6 +731,7 @@ class InteractiveMemory:
                 return status
             self.sources.capture(session, episodes, record_attempts=False)
             self.store.add_session(session.session_id, day, 1)
+            self.sources.finalize_retention(session)
             if not summary:
                 return status
             refs = [dict(source_id=span.source_id, session_id=span.session_id,
@@ -830,6 +856,8 @@ class InteractiveMemory:
                 retry_at = (None if effective_status in _HEALTHY_EXTRACTION_REASONS else
                             time.time() + max(30, self.resilience.llm_cooldown_s))
                 self.sources.finish_retry(session.session_id, revision, ready_at=retry_at)
+            if not revision or effective_status in _HEALTHY_EXTRACTION_REASONS:
+                self.sources.finalize_retention(session)
             return stats
 
         stats = self.store.write_txn(publish)
@@ -872,7 +900,7 @@ class InteractiveMemory:
                            f"仅落库助手笔记 {stats.note_cards_added}。")
                 level = "warning"
         elif reason == "deferred":
-            info = f"已保存原文；{len(pending)} 条信息等待补全指代或条件"
+            info = f"{len(pending)} 条信息等待补全指代或条件"
             level = "info"
         elif reason == "valid_empty":
             if user_output > 0:
@@ -917,13 +945,13 @@ class InteractiveMemory:
                        f"笔记 {stats.note_cards_added}。")
             if trace["degraded_to"]:
                 destination = "备用模型" if trace["degraded_to"] == "fallback" else "规则写入"
-                warning += f"已降级到{destination}；原文已保存。"
+                warning += f"已降级到{destination}。"
             if trace["fallback_extract_status"] not in ("", *_HEALTHY_EXTRACTION_REASONS):
                 warning += f"备用抽取失败（{trace['fallback_extract_status']}）。"
             level = "warning"
         if not self.atoms.derived_only and stats.atoms_skipped_source_copy:
             warning = "；".join(filter(None, [warning,
-                f"跳过 {stats.atoms_skipped_source_copy} 条含原文的候选，完整消息已单独归档"]))
+                f"跳过 {stats.atoms_skipped_source_copy} 条含原文的候选"]))
             level = "warning"
         update_info = []
         if stats.updates_pending:
@@ -991,13 +1019,22 @@ class InteractiveMemory:
             "warning": warning,
         }
 
-    def _run_recovery(self) -> None:
-        while not self._stop_event.wait(30):
+    @staticmethod
+    def _run_recovery(owner, stop_event) -> None:
+        # Don't keep the facade (and its database) alive between sweeps.
+        # A caller may also close a borrowed store independently.
+        while not stop_event.wait(30):
+            memory = owner()
+            if memory is None or memory.store._closed:
+                return
             try:
-                self._recover_one()
+                memory._recover_one()
             except Exception as exc:
-                if not self._stop_event.is_set():
-                    print(f"[lmem] recovery: {type(exc).__name__}", file=sys.stderr, flush=True)
+                if stop_event.is_set() or memory.store._closed:
+                    return
+                print(f"[lmem] recovery: {type(exc).__name__}", file=sys.stderr, flush=True)
+            finally:
+                del memory
 
     @_tracked_operation
     def _recover_one(self) -> bool:
@@ -1044,6 +1081,8 @@ class InteractiveMemory:
                 self.sources.finish(session, result.reason)
             self.sources.finish_retry(session.session_id, revision, claim,
                                       None if final else time.time() + 30, advance=not final)
+            if final:
+                self.sources.finalize_retention(session)
             return True
 
         return self.store.write_txn(publish)
@@ -1356,6 +1395,7 @@ class InteractiveMemory:
     def answer(self, question: str, as_of: Optional[str] = None, *,
                valid_at: Optional[str] = None, known_at: Optional[str] = None,
                use_source_excerpts: bool | None = None,
+               use_source_recall: bool | None = None,
                verification_strategy: VerificationStrategy | None = None,
                conversation_id: str = "") -> dict:
         self._require_open()
@@ -1393,11 +1433,20 @@ class InteractiveMemory:
         final_cards = cards              # final_evidence 追踪点（design §3.1）
         user = build_prompt(final_cards, question, as_of, info["qtype"], typed_memory=self.typed_memory)
         briefs = [c.brief(i) for i, c in enumerate(final_cards, 1)]
-        _, answer_obj = self._generate_cited(question, user, briefs, budget=budget)
+        comp, answer_obj = self._generate_cited(question, user, briefs, budget=budget)
         ans = answer_obj.answer
 
+        allow_recall = self.source_recall and not excerpts_enabled and (
+            use_source_recall if use_source_recall is not None else use_source_excerpts is not False)
+        if (allow_recall and self.llm_choice.protocol != "mock" and self._route_trace.result == ("ok", None)
+                and answer_obj.abstained and getattr(comp, "data", None) is not None and budget.remaining >= 64):
+            recovered = self._recall_detail(question, cards, as_of, meta, info, budget,
+                                            conversation_id=conversation_id)
+            if recovered is not None:
+                return recovered
+
         # 假拒答恢复（真实模型才值得重试）；final_evidence 切换为 focus
-        if (self.llm_choice.protocol != "mock" and budget.remaining >= 64
+        if (not meta.get("source_recall_attempted") and self.llm_choice.protocol != "mock" and budget.remaining >= 64
                 and ans.lower().strip(". !") == ABSTAIN_PHRASE and bm25_top >= 3):
             focus = final_cards[:8]
             lines2 = evidence_lines(focus)
@@ -1432,6 +1481,52 @@ class InteractiveMemory:
         return self._finish_reader(question, final_cards, as_of, meta, answer_obj, gen_trace,
                                    revise=None if meta.get("retried") else revise)
 
+    def _recall_detail(self, question, cards, as_of, meta, info, budget, *, conversation_id):
+        """Spend the existing abstention retry on one fact's own source, never another search."""
+        from lmem.memory.input_pipeline import estimate_tokens
+
+        cutoff = meta.get("known_at") or as_of or today_iso()
+        hit = linked_sentence(self.sources, question, cards, as_of=cutoff,
+                              conversation_id=conversation_id.strip())
+        if hit is None:
+            return None
+        index, quote = hit
+        # The public evidence stays on the original fact and citation number.
+        # The reader sees the source sentence in that slot for this request only.
+        public = list(cards[:8])
+        private = public.copy()
+        private[index] = quote
+        while estimate_tokens("\n".join(evidence_lines(private))) > self.evidence_tokens:
+            if len(private) == index + 1:
+                return None  # Never truncate or splice the source to make it fit.
+            private.pop()
+            public.pop()
+        meta.update(source_recall_attempted=True, source_recall_used=False, retried=True)
+        prompt = build_prompt(private, question, as_of, info["qtype"], typed_memory=self.typed_memory)
+        evidence = [c.brief(i) for i, c in enumerate(private, 1)]
+        try:
+            _, candidate = self._generate_cited(question, prompt, evidence, budget=budget, retry=True)
+        except Exception:
+            # Do not interpolate provider errors: they can echo private request data.
+            meta["source_recall_status"] = "unavailable"
+            return None
+        claims = candidate.supported_claims(len(private))
+        if (not any(index + 1 in c["citations"] for c in claims)
+                or not still_visible(self.sources, quote.id, quote.source_ref)):
+            meta["source_recall_status"] = "unsupported"
+            return None
+        trace = {"generated": True, "degraded_to": "", "llm_status": "ok"}
+        result = self._finish_reader(question, public, as_of, meta, candidate, trace, review_cards=private)
+        used = result["generated"] and not meta["abstained"]
+        meta.update(source_recall_used=used, source_recall_status="supported" if used else "rejected",
+                    n_evidence=len(public), evidence_chars=sum(len(c.content) for c in public))
+        if used:
+            meta["recovered"] = True
+            item = result["evidence"][index]
+            item["source_refs"] = [dict(quote.source_ref)]
+            item["source_checked"] = True
+        return result
+
     def _no_evidence(self, meta):
         meta.update(abstain="no_evidence", abstained=True, gate_action="abstain_coverage",
                     coverage=0.0, confidence=0.0, route="flash", model_used=(
@@ -1452,6 +1547,10 @@ class InteractiveMemory:
         if reader_feedback:
             prompt = with_reader_feedback(prompt, reader_feedback)
         stage = "revision" if reader_feedback else "abstention_retry" if retry else "initial"
+        if any(e.get("retrieval_mode") == "on_demand" for e in evidence):
+            stage = "source_recall"
+            quote_rules += (" Answer just the requested detail. Do not reproduce the passage or unrelated "
+                            "details. Cite its memory number in the supported claim, or abstain.")
         comp = self._complete(task="generate", schema=AnswerObj, budget=budget, primary_failure=primary_failure,
                               system=(REVISION_SYSTEM if reader_feedback else GEN_SYSTEM_V3) + quote_rules
                                      + (RETRY_ADDON if retry else "")
@@ -1582,7 +1681,7 @@ class InteractiveMemory:
                 pending = result
         return replace(pending, checks=checks) if checks else ReaderVerdict(0.5)
 
-    def _finish_reader(self, question, cards, as_of, meta, answer, trace, revise=None):
+    def _finish_reader(self, question, cards, as_of, meta, answer, trace, revise=None, *, review_cards=None):
         from lmem.pipeline.generator import AnswerObj, ReaderVerdict
         evidence = [c.brief(i) for i, c in enumerate(cards, 1)]
         if self.typed_memory:
@@ -1597,14 +1696,28 @@ class InteractiveMemory:
         if (self.verify and not legacy_configured and cards and trace["generated"]
                 and answer.answer.lower().strip(". !") != ABSTAIN_PHRASE
                 and (policy == "legacy" or not answer.abstained)):
-            if policy == "legacy":
-                verdict = self._check_legacy_reader(question, answer, cards)
+            if review_cards is not None and policy != "legacy":
+                # At most one check with the temporary sentence, never a chain of
+                # per-claim reviews or revisions containing the same private text.
+                import json
+                draft = json.dumps({"draft_answer": answer.answer,
+                                    "claims": answer.supported_claims(len(cards))}, ensure_ascii=False)
+                verdict = self._verify_quality(question, (list(range(1, len(cards) + 1)), draft), review_cards)
+                scope = "linked_source"
+            elif policy == "legacy":
+                verdict = self._check_legacy_reader(question, answer, review_cards or cards)
                 scope = "whole_packet"
             else:
-                verdict = self._check_reader(question, answer, cards, as_of)
+                verdict = self._check_reader(question, answer, review_cards or cards, as_of)
                 claims = answer.supported_claims(len(cards))
                 scope = "answer_text" if not claims else (
                     "cited_claims" if answer.claims_cover_answer(claims) else "cited_and_unattributed")
+            if review_cards is not None and (verdict.quality != 1 or not all(
+                    still_visible(self.sources, c.id, c.source_ref)
+                    for c in review_cards if c.kind == "source_excerpt")):
+                # An error/uncertain verdict must not expose a rejected private
+                # draft in diagnostics, nor degrade to rendering its source.
+                verdict = ReaderVerdict(0.0, "unverified_source", checks=verdict.checks)
             review.update(initial=verdict.status, issue=verdict.issue, question_part=verdict.question_part,
                           initial_checks=verdict.checks, scope=scope)
             if (verdict.quality == 0 and verdict.issue and revise is not None

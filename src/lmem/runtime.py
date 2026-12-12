@@ -116,6 +116,8 @@ class MemoryConfig:
     answer_max_tokens: int = 8192
     answer_timeout_s: float | None = None
     adaptive_retrieval: bool = False
+    source_retention_minutes: int | None = 30
+    source_recall: bool = True
 
     @classmethod
     def from_document(cls, document):
@@ -259,6 +261,8 @@ class RuntimeConfig:
             resilience=self.resilience,
             verify=self.memory.verify, verification_strategy=self.memory.verification_strategy,
             derived_only=self.memory.derived_only,
+            source_retention_minutes=self.memory.source_retention_minutes,
+            source_recall=self.memory.source_recall,
             source_excerpts=self.memory.source_excerpts,
             excerpt_ranking=self.memory.excerpt_ranking, excerpt_limit=self.memory.excerpt_limit,
             typed_memory=self.memory.typed_memory,

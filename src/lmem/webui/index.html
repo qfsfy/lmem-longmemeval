@@ -108,7 +108,7 @@
           <div>
             <span class="ef-eyebrow">MEMORY RECORDS</span>
             <h1>记忆库</h1>
-            <p id="records-policy">这里仅展示提炼后的事实。原文单独归档。</p>
+            <p id="records-policy">这里仅展示提炼后的事实。</p>
           </div>
           <span class="page-heading-meta" id="records-space">当前空间：default</span>
           <button class="ef-btn go" data-act="add-record" type="button"><svg class="icon icon-plus" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M3 12h18"/></svg><span>记录一条记忆</span></button>
@@ -155,7 +155,7 @@
 
         <details class="ef-panel task-disclosure" id="panel-note">
           <summary><span class="ef-pair"><span class="ef-eyebrow">Note</span><span>记录笔记</span></span>
-            <span class="disclosure-hint">在本机提炼事实，笔记原文另存到归档库</span></summary>
+            <span class="disclosure-hint">在本机提炼笔记中的事实</span></summary>
           <div class="disclosure-content">
             <form class="ef-form" id="form-note">
               <label class="field wide"><span>笔记内容</span>
@@ -312,7 +312,7 @@
           <div>
             <span class="ef-eyebrow">SYSTEM SETTINGS</span>
             <h1>系统配置</h1>
-            <p>管理记忆空间、问答预算和故障恢复策略，或导入与导出共享 JSON。</p>
+            <p>管理记忆空间、原文保留、问答预算和故障恢复策略，或导入与导出共享 JSON。</p>
           </div>
         </header>
         <section class="ef-panel">
@@ -330,6 +330,40 @@
           <p id="space-help">使用小写字母、数字、下划线或短横线，首位为字母或数字。保存后启动或重启系统应用；新空间首次启动时创建。</p>
           <p class="ef-field config-path" id="space-store"></p>
           <p class="ef-notice" id="space-notice" role="status" aria-live="polite" hidden></p>
+        </section>
+
+        <section class="ef-panel" id="source-panel">
+          <h2><span class="ef-pair"><span class="ef-eyebrow">Source retention</span><span>原文保留与回查</span></span>
+            <span class="ef-state" id="source-runtime">读取中</span></h2>
+          <p class="intro">记忆卡只存提炼后的事实。以下设置适用于新写入的内容，不会删除没有到期时间的历史归档。</p>
+          <form class="ef-form" id="form-source">
+            <div class="form-grid two-columns">
+              <label class="field"><span>抽取成功后</span>
+                <select id="source-retention-mode" disabled>
+                  <option value="derived" hidden disabled>仅存事实，不保存原文</option>
+                  <option value="timed">限时暂存原文</option>
+                  <option value="immediate">立即清除原文</option>
+                  <option value="indefinite">长期保留原文</option>
+                </select>
+              </label>
+              <label class="field" id="source-duration"><span>暂存时长（分钟）</span>
+                <input id="source-retention-minutes" type="number" min="1" max="10080" step="1" required disabled />
+                <small>默认 30 分钟，可设为 1 至 10,080 分钟（7 天）。</small>
+              </label>
+              <p class="source-mode-note" id="source-mode-note" hidden></p>
+            </div>
+            <div class="ef-setting">
+              <label class="switch-row" for="source-recall">
+                <input type="checkbox" role="switch" class="ef-switch" id="source-recall" disabled />
+                <span class="ef-setting-text"><b>必要时回查原文</b>
+                  <small id="source-recall-help"></small></span>
+              </label>
+            </div>
+            <p class="source-policy-note" id="source-retry"></p>
+            <p class="source-policy-note" id="source-excerpts-note" hidden>高级配置中的原文摘录偏好保持不变。桌面端不使用该功能，立即清除模式下其他入口也会停用摘录。</p>
+            <p class="ef-actions"><button class="ef-btn go" type="submit" id="btn-source-save" disabled>保存原文设置</button></p>
+          </form>
+          <p class="ef-notice" id="source-notice" role="status" aria-live="polite" hidden></p>
         </section>
 
         <section class="ef-panel" id="budget-panel">
@@ -557,7 +591,7 @@
           <h2><span class="ef-pair"><span class="ef-eyebrow">Privacy</span><span>隐私与数据边界</span></span></h2>
           <p class="ef-facts privacy">
             <span>监听会在本机暂存对话。达到入库条件时，对话内容会发送给当前连接的模型服务用于提炼记忆。</span>
-            <span id="listen-archive-policy">记忆卡仅保留事实。清理监听暂存不会删除记忆卡或已归档的原文。</span>
+            <span id="listen-archive-policy">记忆卡只存提炼后的事实。监听暂存与入库后的原文分开管理。</span>
             <span>REST 上报一律归入 custom，不采纳调用方填写的 Agent 名称。</span>
             <span>来源开关只是记录偏好，不是调用方认证或安全边界；本机进程可请求本地接口，Host/Origin 校验不等于进程鉴权。</span>
           </p>

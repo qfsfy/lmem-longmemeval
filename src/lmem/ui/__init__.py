@@ -81,7 +81,8 @@ def fact_rows(memory, query: str = "", kind: str = "", *, limit: int = 50) -> li
 
 
 def answer_from_facts(memory, question: str, as_of=None, **axes) -> dict:
-    """Exclude archived passages before generation, including fallback text and citations."""
+    """Never search the archive or display quotations as cards in the UI."""
+    axes.setdefault("use_source_recall", getattr(memory, "source_recall", False))
     out = memory.answer(question, as_of, **{**axes, "use_source_excerpts": False})
     out["evidence"] = [e for e in out.get("evidence", []) if e.get("kind") != "source_excerpt"]
     for evidence in out["evidence"]:

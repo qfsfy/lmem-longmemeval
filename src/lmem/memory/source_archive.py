@@ -91,6 +91,35 @@ def _create_payload_tables(conn, schema):
         conn.execute(f"ALTER TABLE {schema}.pending_inputs ADD COLUMN update_key TEXT NOT NULL DEFAULT ''")
 
 
+def _retention_schema(conn):
+    """Keep deadlines and their payloads in the same SQLite file, even in WAL mode.
+
+    Never backfill the table from existing messages. Legacy and explicitly permanent
+    archives have no deadlines. A reset/purge deletes the corresponding metadata;
+    normal expiry keeps the hashes so a replay cannot restore erased text.
+    """
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS archive.source_retention(
+          kind TEXT NOT NULL, item_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+          owner_id TEXT NOT NULL, expires_at REAL NOT NULL, minutes INTEGER NOT NULL,
+          finalized INTEGER NOT NULL DEFAULT 0, erased INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY(kind,item_id))
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS archive.idx_source_due "
+                 "ON source_retention(expires_at) WHERE erased=0")
+    conn.execute("CREATE INDEX IF NOT EXISTS archive.idx_source_retention_revision "
+                 "ON source_retention(revision_id) WHERE finalized=0 AND erased=0")
+    conn.execute("CREATE INDEX IF NOT EXISTS archive.idx_source_retention_owner "
+                 "ON source_retention(owner_id) WHERE finalized=0 AND erased=0")
+    for kind, table in (("message", "source_messages"), ("pending", "pending_inputs")):
+        conn.execute(f"""
+            CREATE TRIGGER IF NOT EXISTS archive.clear_{kind}_retention
+            AFTER DELETE ON {table} BEGIN
+              DELETE FROM source_retention WHERE kind='{kind}' AND item_id=OLD.{kind}_id;
+            END
+        """)
+
+
 def _legacy_payloads(conn):
     existing = _tables(conn, "main")
     for name in PAYLOAD_TABLES:
@@ -124,6 +153,7 @@ def initialize_sources(store, *, derived_only):
     _attach(store, required=ready)
     if ready:
         _validate(conn, identity)
+        store.write_txn(lambda: _retention_schema(conn))
         return
 
     def preserve():
@@ -137,6 +167,7 @@ def initialize_sources(store, *, derived_only):
               conn.execute("SELECT archive_id FROM archive.archive_identity").fetchall() != [(identity,)]):
             raise SourceRetentionConflict("原文归档已被其他数据库使用，未覆盖原文件")
         _create_payload_tables(conn, "archive")
+        _retention_schema(conn)
         for name, fields in _legacy_payloads(conn):
             columns = ",".join(fields)
             conn.execute(f"INSERT OR IGNORE INTO archive.{name} ({columns}) SELECT {columns} FROM main.{name}")

@@ -3,6 +3,7 @@
 
 目录布局（<listen_root>/）：
     inbox/<agent>__<session>.jsonl   每个被监听的 agent 会话一个文件，逐行 JSON
+    archive/<filename>.<timestamp>   收尾回执（行数，无事件正文）
     hook.log                          生产者侧错误日志（追加，自旋截断）
     hook_metrics.json                 丢弃计数（见 hook_metrics.py，跨进程持久）
     policy.lock                       配置写入与事件追加共用的线性化锁
@@ -163,7 +164,8 @@ def append_event_result(root: Path, event: dict,
     return result
 
 
-def read_events(path: Path, offset: int, *, limit: int | None = None) -> tuple[list[dict], int]:
+def read_events(path: Path, offset: int, *, limit: int | None = None,
+                track_lines: bool = False) -> tuple[list[dict], int]:
     """从第 offset 行（0 起）读事件，返回 (事件列表, 新完整行数)。
 
     只有以换行结束的完整行才计入 consumed；生产者尚未写完的半行尾部停在
@@ -174,7 +176,7 @@ def read_events(path: Path, offset: int, *, limit: int | None = None) -> tuple[l
     events: list[dict] = []
     n = 0
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as fh:
             for i, line in enumerate(fh):
                 if i < offset:
                     continue
@@ -189,6 +191,10 @@ def read_events(path: Path, offset: int, *, limit: int | None = None) -> tuple[l
                 except json.JSONDecodeError:
                     continue
                 if isinstance(ev, dict):
+                    if track_lines:
+                        # Physical, one-based positions include blank and malformed
+                        # lines. Never trust a position supplied by the producer.
+                        ev["_spool_line"] = i + 1
                     events.append(ev)
     except OSError:
         return events, n
@@ -201,13 +207,32 @@ def count_complete_lines(path: Path) -> int:
         return 0
     n = 0
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as fh:
             for line in fh:
                 if line.endswith("\n"):
                     n += 1
     except OSError:
         pass
     return n
+
+
+def redact_prefix(path: Path, through: int, keep: int = 0) -> None:
+    """Replace delivered records by empty lines while holding policy.lock.
+
+    Keep consumed offsets valid for other consumers (including older versions).
+    Copy the tail byte-for-byte, even if the final UTF-8 character is incomplete.
+    Windows readers may briefly prevent a replace. Retry on the next poll rather
+    than hold the producer lock through a long backoff.
+    """
+    if not 0 <= keep < through or path.is_symlink():
+        return
+    with path.open("rb") as stream:
+        legacy = b"".join(stream.readline() for _ in range(keep))
+        for _ in range(through - keep):
+            if not stream.readline().endswith(b"\n"):
+                return
+        tail = stream.read()
+    fileops.atomic_write_bytes(path, legacy + b"\n" * (through - keep) + tail, retry=False)
 
 
 def _append_log(root: Path, level: str, message: str) -> None:
@@ -241,14 +266,20 @@ def log_hook_info(root: Path, message: str) -> None:
 
 
 def archive_file(root: Path, path: Path) -> bool:
-    """会话完结后把 spool 文件移入 archive/（保留审计轨迹）。
+    """会话完结后仅保留一张元数据回执。旧归档不读不改。
 
-    返回是否成功：失败返回 False（文件仍在 inbox，调用方必须保留其
-    state 条目，否则同名重建会被当作新文件从 0 重消费→重复入库）。
-    同秒同名归档加序号，绝不静默覆盖既有归档。
+    调用者持有 policy.lock 且已核对全部行均完成。进度提交前始终保留原行数，
+    由调用者在提交后移除占位文件。半行必须留给下次折叠。
     """
     import shutil
+    import tempfile
     try:
+        if path.parent != Path(root) / "inbox" or path.is_symlink():
+            return False
+        data = path.read_bytes()
+        if data and not data.endswith(b"\n"):
+            return False
+        lines = data.count(b"\n")
         dst = Path(root) / "archive"
         dst.mkdir(parents=True, exist_ok=True)
         stem = f"{path.name}.{time.strftime('%Y%m%d-%H%M%S')}"
@@ -257,7 +288,17 @@ def archive_file(root: Path, path: Path) -> bool:
         while target.exists() and n < 99:   # 同秒多次归档：追加序号防覆盖
             n += 1
             target = dst / f"{stem}-{n}"
-        shutil.move(str(path), str(target))
+        if target.exists():
+            return False
+        if data != b"\n" * lines:
+            fileops.atomic_write_bytes(path, b"\n" * lines, retry=False)
+        receipt = tempfile.NamedTemporaryFile(dir=dst, mode="w", encoding="ascii", delete=False)
+        try:
+            with receipt:
+                json.dump({"version": 1, "events": lines}, receipt)
+            shutil.move(receipt.name, str(target))
+        finally:
+            Path(receipt.name).unlink(missing_ok=True)
         return True
     except OSError:
         return False

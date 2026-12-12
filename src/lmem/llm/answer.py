@@ -126,7 +126,8 @@ class AnswerBudget:
             # Don't trust even parseable, partially generated JSON. Increase the
             # allowance at most once, only when another call can get more space.
             available = min(limit, self.remaining)
-            if self.meta["answer_retried"] or available <= allowance:
+            if ((extra or {}).get("reader_stage") == "source_recall"
+                    or self.meta["answer_retried"] or available <= allowance):
                 break
             expanded = retry = True
             allowance = available

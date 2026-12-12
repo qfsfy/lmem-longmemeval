@@ -48,6 +48,8 @@
     "answer_max_tokens": 8192,
     "answer_timeout_s": null,
     "derived_only": false,
+    "source_retention_minutes": 30,
+    "source_recall": true,
     "source_excerpts": false,
     "excerpt_ranking": "passage",
     "excerpt_limit": 6,

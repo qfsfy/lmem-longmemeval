@@ -608,6 +608,21 @@ html { scroll-padding-block: 1rem 3.5rem; }
 .form-grid.two-columns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .form-grid.three-columns { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .structured-config { margin-top: 1.25rem; }
+#source-panel .ef-state { white-space: normal; }
+#source-panel .switch-row:has(:disabled), #source-panel .ef-switch:disabled { cursor: default; }
+#source-panel .ef-switch:disabled { opacity: .55; }
+.source-policy-note, .source-mode-note {
+  margin: 0;
+  color: var(--ef-ink-2);
+  font-size: .85rem;
+  line-height: 1.65;
+}
+.source-mode-note {
+  padding: .75rem 1rem;
+  border-left: 3px solid var(--ef-ink);
+  background: var(--ef-paper);
+  align-self: end;
+}
 .form-subsection { padding-top: 1rem; border-top: 1px solid var(--ef-rule); }
 .form-subsection h3 {
   display: flex;

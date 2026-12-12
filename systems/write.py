@@ -116,6 +116,7 @@ def ingest_rules(store: MemoryStore, session: Session) -> dict:
                         store.supersede(old.id, card.id, session.date)
                         out["superseded"] += 1
         store.add_session(session.session_id, session.date, len(session.turns))
+        sources.finalize_retention(session)
         return out
 
     return store.write_txn(write)
@@ -989,6 +990,7 @@ class AtomStore:
         if result:
             self.sources.defer(session, result.pending)
             self.sources.finish(session, result.reason)
+        self.sources.finalize_retention(session)
         return {"atoms": added}
 
     def apply_atoms_with_stats(self, session: Session,
@@ -1144,6 +1146,8 @@ class AtomStore:
         if held:
             self.sources.defer(session, list(held.values()))
         stats.updates_pending = len(held)
+        if not sources_captured:
+            self.sources.finalize_retention(session)
         return stats
 
     def apply_atoms(self, session: Session, atom_dicts: list[dict]) -> int:
@@ -1317,6 +1321,7 @@ def extract_group_with_sources(backend, extract_cfg, g: dict, *, atom_store=None
             applied = writer.apply_atoms_with_stats(session, result.atoms, sources_captured=True)
             writer.sources.defer(session, result.pending)
             writer.sources.finish(session, result.reason)
+            writer.sources.finalize_retention(session)
             original.context_spans = list(session.context_spans)
             results[index] = result
             if on_result is not None:

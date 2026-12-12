@@ -76,6 +76,17 @@ def _new_file_state(fname: str) -> dict:
             "last_error_at": 0.0, "fail_ts": 0.0, "dropped_rounds": 0}
 
 
+def _delivered_prefix(st: dict) -> int:
+    """Never equate folded lines with committed rounds while work is pending."""
+    consumed = int(st.get("consumed") or 0)
+    if st.get("dropped_rounds"):
+        return 0  # Ambiguous legacy progress cannot authorize removal.
+    if st.get("stored_rounds") and not st.get("rounds") and st.get("pending_user") is None:
+        # On older versions only a successful, fully drained queue is unambiguous.
+        return consumed
+    return min(consumed, int(st.get("delivered_through") or 0))
+
+
 def _round_key(r: dict) -> tuple:
     """轮次内容指纹（忽略空白/大小写，不含 ts）——跨流同轮去重用（Bug3）。"""
     return (" ".join(str(r.get("user") or "").split()).lower(),
@@ -243,15 +254,18 @@ class ListenerService:
         for ev in events:
             kind, text = self._classify(ev)
             if kind in ("user", "turn_user"):
-                if st["pending_user"] is not None:
+                if st.get("pending_user") is not None:
                     r = self._push_round(st, st["pending_user"], "",
                                          st.get("pending_ts", ""))
                     if r:
+                        # The interrupting prompt belongs to the next round.
+                        if "_spool_line" in ev:
+                            r["spool_end"] = ev["_spool_line"] - 1
                         appended.append(r)
                 st["pending_user"] = text
                 st["pending_ts"] = str(ev.get("ts") or spool.now_ts())
             elif kind in ("stop", "turn_asst"):
-                user = st["pending_user"] or ""
+                user = st.get("pending_user") or ""
                 uts = st.get("pending_ts") or str(ev.get("ts") or "")
                 assistant = text
                 if kind == "stop":
@@ -270,6 +284,8 @@ class ListenerService:
                             assistant = r.assistant
                 r = self._push_round(st, user, assistant, uts or str(ev.get("ts") or ""))
                 if r:
+                    if "_spool_line" in ev:
+                        r["spool_end"] = ev["_spool_line"]
                     if (kind == "stop" and ev.get("channel") == "hook"
                             and ev.get("auto_memory") is True
                             and normalize_agent(str(ev.get("agent") or "")) in ("codex", "claude-code")):
@@ -314,11 +330,15 @@ class ListenerService:
             return True
         snap = fileops.load_state(self.root / "state.json")
         snap_files = snap.get("files") if isinstance(snap.get("files"), dict) else {}
-        plan: list[tuple[str, dict, dict, list]] = []   # (fname, 基线, 折叠后, 新增轮次)
+        plan: list[tuple[Path, os.stat_result, dict, dict, list]] = []
         remaining = _MAX_EVENTS_PER_POLL
         for f in files:
             if remaining <= 0:
                 break
+            try:
+                identity = f.stat()
+            except OSError:
+                continue
             base = dict(snap_files.get(f.name) or _new_file_state(f.name))
             consumed = int(base.get("consumed") or 0)
             if consumed and spool.count_complete_lines(f) < consumed:
@@ -328,7 +348,7 @@ class ListenerService:
             room = _MAX_BUFFERED_ROUNDS - len(base.get("rounds") or [])
             if room <= 0:
                 continue
-            events, n = spool.read_events(f, consumed, limit=min(remaining, room))
+            events, n = spool.read_events(f, consumed, limit=min(remaining, room), track_lines=True)
             if not n:
                 continue
             remaining -= n
@@ -337,14 +357,22 @@ class ListenerService:
                 work["rounds"] = []
             new_rounds = self._fold_events(work, events)
             work["consumed"] = consumed + n
-            plan.append((f.name, base, work, new_rounds))
+            plan.append((f, identity, base, work, new_rounds))
         if not plan:
             return True
 
         def mut(state: dict) -> str:
             state.setdefault("files", {})
             merged = False
-            for fname, base, work, new_rounds in plan:
+            for path, identity, base, work, new_rounds in plan:
+                # Another consumer can retire and recreate a file while we
+                # fold it outside the lock. Never publish the old generation.
+                try:
+                    if not os.path.samestat(identity, path.stat()):
+                        continue
+                except OSError:
+                    continue
+                fname = path.name
                 cur = state["files"].get(fname)
                 cur_consumed = int((cur or {}).get("consumed") or 0)
                 base_consumed = int(base.get("consumed") or 0)
@@ -372,7 +400,14 @@ class ListenerService:
                     others |= _stored_keys_for_other_channels(state, agent, channel)
                 fresh = ([r for r in new_rounds if _round_key_str(r) not in others]
                          if channel else list(new_rounds))
+                if (new_rounds and not fresh and not base.get("rounds")
+                        and work.get("pending_user") is None and _delivered_prefix(base) == base_consumed):
+                    # A duplicate-only stream has no batch of its own. The
+                    # original was delivered or is durable in the other queue.
+                    work["delivered_through"] = work["consumed"]
                 if cur is None:
+                    if base_consumed:
+                        continue  # Another consumer archived this generation.
                     work = dict(work)
                     work["rounds"] = list(base.get("rounds") or []) + fresh
                     state["files"][fname] = work
@@ -385,7 +420,14 @@ class ListenerService:
                 # 变化。绝不整体回写快照 work——否则会把其他消费者已入库
                 # 清掉的轮次复活、把 stored_rounds/fail_ts 等回退到旧值。
                 merged_entry = dict(cur)
+                if (cur_consumed and not cur.get("rounds") and cur.get("pending_user") is None
+                        and _delivered_prefix(cur) < cur_consumed):
+                    # A later successful append cannot by itself authorize
+                    # deletion of an older prefix with no delivery record.
+                    merged_entry.setdefault("preserve_through", cur_consumed)
                 merged_entry["consumed"] = int(work.get("consumed") or cur_consumed)
+                if work.get("delivered_through") == work["consumed"]:
+                    merged_entry["delivered_through"] = work["consumed"]
                 rounds = list(cur.get("rounds") or []) + list(fresh)
                 if len(rounds) > _MAX_BUFFERED_ROUNDS:
                     drop = len(rounds) - _MAX_BUFFERED_ROUNDS
@@ -685,6 +727,8 @@ class ListenerService:
                                            rounds[:n])
                     if head_fp != plan["fingerprint"]:
                         return "none"            # 前缀已漂移：按 stale 忽略
+                    if n and rounds[n - 1].get("spool_end"):
+                        st["delivered_through"] = rounds[n - 1]["spool_end"]
                     del rounds[:n]
                     st["stored_rounds"] = int(st.get("stored_rounds") or 0) + n
                     st["last_error"] = ""
@@ -775,11 +819,41 @@ class ListenerService:
             return "structural"
 
         try:
-            fileops.state_transaction(self.root, mut, clock=self.clock)
+            latest = fileops.state_transaction(self.root, mut, clock=self.clock)
         except fileops.LockTimeout:
             self._runtime_last_error = "commit: state lock timeout"
             return "stale_ignored"
+        if verdict[0] == "committed" and outcome[0] == "success":
+            fname = plan["file"]
+            self._redact_delivered(self.root / "inbox" / fname, latest["files"].get(fname, {}))
         return verdict[0]
+
+    def _redact_delivered(self, path: Path, entry: dict) -> None:
+        """Best-effort cleanup after durable commit, retried during polling."""
+        through = _delivered_prefix(entry)
+        keep = int(entry.get("preserve_through") or 0)
+        if through <= keep or path.parent != self.root / "inbox" or path.is_symlink():
+            return
+        try:
+            # Fast path for already compacted files without blocking producers.
+            with path.open("rb") as stream:
+                for _ in range(keep):
+                    if not stream.readline():
+                        return
+                if stream.read(through - keep) == b"\n" * (through - keep):
+                    return
+            with fileops.file_lock(self.root / "policy.lock", timeout_s=0.5):
+                # Idle finalization and producers take the same lock. A new file
+                # with this name might already belong to a new generation.
+                current = fileops.read_json_with_retry(self.root / "state.json", attempts=1)
+                if not isinstance(current, dict):
+                    return
+                st = (current.get("files") or {}).get(path.name) or {}
+                spool.redact_prefix(path, min(through, _delivered_prefix(st)),
+                                    int(st.get("preserve_through") or 0))
+        except (OSError, fileops.LockTimeout):
+            # Success is already durable. Never requeue it on cleanup failure.
+            self._runtime_last_error = "spool cleanup deferred"
 
     # ================================================================ 主循环
     def poll(self) -> None:
@@ -867,6 +941,7 @@ class ListenerService:
             st = files.get(f.name)
             if not isinstance(st, dict):
                 continue
+            self._redact_delivered(f, st)
             if self._in_cooldown(st, now):
                 continue
             idle_s = now - (_parse_ts(st.get("last_event_ts") or "") or now)
@@ -906,21 +981,29 @@ class ListenerService:
                             hb.stop()
                         self._commit_result(plan, outcome)
                 return
-            # 无轮次也无 pending：闲置归档（保留审计轨迹）；归档成功才清
-            # state 条目（失败保留进度，下轮重试——防止重消费导致重复入库）
+            # 先写无正文回执，再提交 state，最后去掉占位行。若中途退出，
+            # 同名会话的新追加仍在原偏移之后，不会被旧进度当成已消费。
             try:
+                archived = False
+
                 def drop(state2: dict) -> str:
+                    nonlocal archived
                     files2 = state2.get("files") or {}
                     current = files2.get(f.name) or {}
                     if (not current or current.get("rounds") or current.get("pending_user")
-                            or spool.count_complete_lines(f) > int(current.get("consumed") or 0)
+                            or current.get("preserve_through")
+                            or _delivered_prefix(current) != int(current.get("consumed") or 0)
+                            or spool.count_complete_lines(f) != int(current.get("consumed") or 0)
                             or not spool.archive_file(self.root, f)):
                         return "none"
                     del files2[f.name]
+                    archived = True
                     return "structural"
                 with fileops.file_lock(self.root / "policy.lock", timeout_s=0.5):
                     fileops.state_transaction(self.root, drop, clock=self.clock)
-            except fileops.LockTimeout:
+                    if archived:
+                        f.unlink(missing_ok=True)
+            except (OSError, fileops.LockTimeout):
                 pass
 
     def _settle_pending(self, fname: str) -> None:

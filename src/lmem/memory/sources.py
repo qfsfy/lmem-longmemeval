@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date
@@ -18,6 +19,7 @@ from .timebase import parse_day, today_iso
 from .input_pipeline import SourceSpan, source_span, slice_span
 from .source_archive import (PAYLOAD_DDL, SourceRetentionConflict, initialize_sources,
                              is_attached)
+from . import source_retention as retention
 
 SOURCE_TABLES = ("source_messages", "source_spans", "source_episodes",
                  "memory_evidence", "pending_inputs", "source_revisions", "source_heads",
@@ -127,6 +129,7 @@ class _SourceMessageFilter:
 
     def __init__(self, conn, *, include_archived_replays: bool = False):
         self.conn = conn
+        self.archived = is_attached(conn)
         self.include_archived_replays = include_archived_replays
         self._prefixes: _TombstonePrefix | None = None
 
@@ -158,6 +161,8 @@ class _SourceMessageFilter:
         node.cutoff = max(node.cutoff, cutoff)
 
     def blocked(self, mid: str, sid: str, day: str, index: int, text: str) -> bool:
+        if self.archived and retention.expired(self.conn, mid, time.time()):
+            return True
         if self.conn.execute(
             "SELECT 1 FROM source_forget_barriers WHERE message_id=? LIMIT 1", (mid,)).fetchone():
             return True
@@ -197,7 +202,65 @@ class SourceRepository:
     def __init__(self, store, *, derived_only: bool = False):
         self.store = store
         self.derived_only = derived_only
+        self.retention_minutes: int | None = 30
         store.run_write(self._initialize)
+
+    def configure_retention(self, minutes: int | None) -> None:
+        """Select the policy for future writes only. None enables permanent archival."""
+        if minutes is not None and (type(minutes) is not int or not 0 <= minutes <= 10080):
+            raise ValueError("原文保留分钟数必须是 0 到 10080 的整数或 null")
+        self.retention_minutes = minutes
+
+    def expire_due(self) -> dict:
+        """Avoid reserving a write lock on ordinary reads when no text is due."""
+        if self.derived_only:
+            return retention.empty_counts()
+        with self.store._lock:
+            if not retention.has_due(self.store.conn, time.time()):
+                return retention.empty_counts()
+        return self.store.write_txn(lambda: retention.erase_due(self.store.conn, time.time()))
+
+    def finalize_retention(self, session: Session) -> dict:
+        """Start the requested lifetime once, after the last retry has completed."""
+        if self.derived_only:
+            return retention.empty_counts()
+
+        def finish():
+            now = time.time()
+            conn = self.store.conn
+            for source in [*session.context, session]:
+                ids = [message_id(source, i) for i in range(len(source.turns))]
+                revision = self._revision_id(source, ids)
+                if not conn.execute("SELECT 1 FROM source_retries WHERE session_id=? AND revision_id=?",
+                                    (source.session_id, revision)).fetchone():
+                    retention.finalize(conn, revision, ids, now)
+            return retention.erase_due(conn, now)
+
+        return self.store.write_txn(finish)
+
+    def recallable(self, message_id: str) -> bool:
+        """Whether this body's retention policy permits use in the temporary reader."""
+        return bool(self.recallable_content(message_id))
+
+    def recallable_content(self, message_id: str) -> str:
+        """Read one linked body, filtering expired and unapproved rows inside SQLite."""
+        if self.derived_only or self.retention_minutes == 0:
+            return ""
+        with self.store.read_snapshot():
+            row = self.store.conn.execute(
+                "SELECT m.session_id,m.date,m.turn_index,m.content FROM archive.source_messages m"
+                " LEFT JOIN archive.source_retention t ON t.kind='message' AND t.item_id=m.message_id"
+                " WHERE m.message_id=? AND m.content<>''"
+                " AND ((t.finalized=1 AND t.erased=0 AND t.expires_at>?) OR (t.item_id IS NULL AND ?))"
+                " AND NOT EXISTS"
+                " (SELECT 1 FROM source_retries q JOIN source_revisions r USING(revision_id)"
+                " WHERE q.session_id=m.session_id AND json_extract(r.message_ids,"
+                " '$['||m.turn_index||']')=m.message_id)",
+                (message_id, time.time(), self.retention_minutes is None)).fetchone()
+            if not row or _SourceMessageFilter(self.store.conn, include_archived_replays=True).blocked(
+                    message_id, *row):
+                return ""
+            return row[3]
 
     def _bind_storage_mode(self):
         # Keep the mode across reset and guard concurrent opens of an empty space.
@@ -275,28 +338,38 @@ class SourceRepository:
         """Capture the content-addressed revision under this space's retention policy."""
         sessions = {s.session_id: s for s in [*session.context, session]}
         with self.store.write_connection():
+            now = time.time()
             for s in sessions.values():
                 ids = [message_id(s, i) for i in range(len(s.turns))]
+                revision = self._revision_id(s, ids)
                 for i, turn in enumerate(s.turns):
-                    self.store.conn.execute(
+                    inserted = self.store.conn.execute(
                         "INSERT OR IGNORE INTO source_messages"
                         "(message_id,session_id,conversation_id,date,turn_index,role,content)"
-                         " VALUES(?,?,?,?,?,?,?)", (ids[i], s.session_id,
-                        s.conversation_id, s.date, i, turn.role, "" if self.derived_only else turn.content))
+                        " VALUES(?,?,?,?,?,?,CASE WHEN EXISTS (SELECT 1 FROM source_forget_barriers"
+                        " WHERE message_id=? AND request_id LIKE 'purge-%') THEN '' ELSE ? END)",
+                        (ids[i], s.session_id, s.conversation_id, s.date, i, turn.role,
+                         ids[i], "" if self.derived_only else turn.content)).rowcount
+                    if inserted and not self.derived_only and self.retention_minutes is not None:
+                        retention.remember(self.store.conn, "message", ids[i], revision, ids[i],
+                                           self.retention_minutes, now + retention.RETRY_WINDOW)
                 # Historical evidence may be an earlier revision. Capturing it
                 # must not roll back another session's current revision.
                 is_current_session = s.session_id == session.session_id
                 previous = None
-                if self.derived_only and is_current_session:
+                if is_current_session:
                     previous = self.store.conn.execute(
                         "SELECT revision_id FROM source_heads WHERE session_id=?", (s.session_id,)).fetchone()
                 revision = self._set_revision(s, ids, replace_head=is_current_session)
                 if previous and previous[0] != revision:
+                    self.store.conn.execute(
+                        "DELETE FROM source_retries WHERE session_id=? AND revision_id<>?",
+                        (s.session_id, revision))
                     # Only digests are available here. A changed revision must
                     # re-establish pending claims from the supplied text.
                     self.store.conn.execute(
-                        "UPDATE pending_inputs SET status='superseded' WHERE session_id=? AND status='pending'",
-                        (s.session_id,))
+                        "UPDATE pending_inputs SET status='superseded' WHERE session_id=? AND status='pending'"
+                        " AND (? OR quote='')", (s.session_id, self.derived_only))
                 if is_current_session and not self.derived_only:
                     stale = self.store.conn.execute(
                         "SELECT pending_id,quote FROM pending_inputs WHERE session_id=?"
@@ -315,6 +388,8 @@ class SourceRepository:
                             "SELECT session_id,turn_index,role,content FROM source_messages WHERE message_id=?",
                             (span.message_id,)).fetchone()
                         if (row is None or row[:3] != (span.session_id, span.turn_index, span.role)
+                                or (not self.derived_only and
+                                    retention.expired(self.store.conn, span.message_id, time.time()))
                                 or row[3][span.start:span.end] != span.text):
                             raise ValueError("historical source span does not match durable source")
                         self.store.conn.execute("INSERT OR IGNORE INTO source_spans VALUES(?,?,?,?)",
@@ -384,12 +459,40 @@ class SourceRepository:
     def _pending_quote(self, quote):
         return hashlib.sha256(quote.encode()).hexdigest() if self.derived_only else quote
 
-    def _pending_update_key(self, key):
-        return self._pending_quote(key) if key else ""
+    @staticmethod
+    def _pending_update_key(key):
+        # A correction may still be confirmed after its original quote expires.
+        # Only the stable candidate digest is needed to match that confirmation.
+        return hashlib.sha256(key.encode()).hexdigest() if key else ""
+
+    def _pending_policy(self, session, sid, quote, now):
+        """Bind a new pending copy to its actual source, including earlier context."""
+        source = next((s for s in [session, *session.context] if s.session_id == sid), None)
+        conn = self.store.conn
+        if source is not None:
+            ids = [message_id(source, i) for i in range(len(source.turns))]
+            revision = self._revision_id(source, ids)
+            cited = [mid for mid, turn in zip(ids, source.turns) if quote in turn.content]
+        else:
+            head = conn.execute(
+                "SELECT revision_id,message_ids FROM source_heads JOIN source_revisions"
+                " USING(session_id,revision_id) WHERE session_id=?", (sid,)).fetchone()
+            revision, ids = (head[0], json.loads(head[1])) if head else ("", [])
+            cited = [row[0] for row in conn.execute(
+                "SELECT message_id FROM source_messages WHERE message_id IN"
+                " (SELECT value FROM json_each(?)) AND instr(content,?)", (json.dumps(ids), quote))]
+        candidates = cited or ids
+        if conn.execute(
+            "SELECT 1 FROM source_forget_barriers WHERE message_id IN (SELECT value FROM json_each(?))"
+            " AND request_id LIKE 'purge-%' LIMIT 1", (json.dumps(candidates),)).fetchone():
+            return None
+        policy = retention.pending_policy(conn, candidates, self.retention_minutes, now)
+        return (revision, *policy) if policy else None
 
     @_source_write
     def defer(self, session: Session, items: list[dict]) -> None:
         with self.store.write_connection():
+            now = time.time()
             for item in items:
                 quote = item.get("quote", "")
                 if not quote:
@@ -398,15 +501,30 @@ class SourceRepository:
                 update_key = item.get("update_key", "")
                 identity = sid + "\0" + quote + ("\0" + update_key if update_key else "")
                 key = hashlib.sha256(identity.encode()).hexdigest()
-                self.store.conn.execute(
+                conn = self.store.conn
+                if conn.execute("SELECT 1 FROM pending_inputs WHERE pending_id=?", (key,)).fetchone():
+                    if not self.derived_only and conn.execute(
+                            "SELECT 1 FROM archive.source_retention WHERE kind='pending' AND item_id=?"
+                            " AND (erased=1 OR expires_at<=?)", (key, now)).fetchone():
+                        continue
+                    conn.execute(
+                        "UPDATE pending_inputs SET reason=?,conversation_id=?,status=CASE"
+                        " WHEN update_key<>'' AND status IN ('resolved','rejected')"
+                        " THEN status ELSE 'pending' END WHERE pending_id=?",
+                        ("unresolved" if self.derived_only else item.get("reason", "unresolved"),
+                         session.conversation_id, key))
+                    continue
+                policy = None if self.derived_only else self._pending_policy(session, sid, quote, now)
+                if not self.derived_only and not policy:
+                    continue
+                conn.execute(
                     "INSERT INTO pending_inputs(pending_id,session_id,conversation_id,quote,reason,update_key)"
-                    " VALUES(?,?,?,?,?,?) ON CONFLICT(pending_id) DO UPDATE SET"
-                    " reason=excluded.reason,conversation_id=excluded.conversation_id,"
-                    " status=CASE WHEN excluded.update_key<>'' AND pending_inputs.status IN ('resolved','rejected')"
-                    " THEN pending_inputs.status ELSE 'pending' END",
+                    " VALUES(?,?,?,?,?,?)",
                     (key, sid, session.conversation_id, self._pending_quote(quote),
                      "unresolved" if self.derived_only else item.get("reason", "unresolved"),
                      self._pending_update_key(update_key)))
+                if policy and policy[2] is not None:
+                    retention.remember(conn, "pending", key, *policy)
 
     def pending_update_ids(self, session: Session, update_key: str) -> list[str]:
         """Confirmation applies to a matching candidate in this conversation and time range."""
@@ -414,9 +532,11 @@ class SourceRepository:
             rows = self.store.conn.execute(
                 "SELECT p.pending_id FROM pending_inputs p JOIN source_heads h USING(session_id)"
                 " JOIN source_revisions r ON h.revision_id=r.revision_id"
-                " WHERE p.conversation_id=? AND p.update_key=? AND p.status='pending'"
+                " WHERE p.conversation_id=? AND p.update_key IN (?,?) AND p.status='pending'"
                 " AND p.session_id<>? AND r.date<=?",
-                (session.conversation_id or "", self._pending_update_key(update_key), session.session_id, session.date))
+                (session.conversation_id or "", self._pending_update_key(update_key),
+                 update_key if not self.derived_only else self._pending_update_key(update_key),
+                 session.session_id, session.date))
             return [row[0] for row in rows]
 
     def finish_updates(self, decisions: list[tuple[str, str]]) -> None:
@@ -445,7 +565,12 @@ class SourceRepository:
                 (status, session.session_id, revision))
 
     def schedule_retry(self, session: Session, ready_at: float) -> str:
-        revision = self._revision_id(session, [message_id(session, i) for i in range(len(session.turns))])
+        ids = [message_id(session, i) for i in range(len(session.turns))]
+        revision = self._revision_id(session, ids)
+        if self.derived_only or any(retention.expired(self.store.conn, mid, time.time()) for mid in ids):
+            self.store.conn.execute("DELETE FROM source_retries WHERE session_id=? AND revision_id=?",
+                                    (session.session_id, revision))
+            return ""
         self.store.conn.execute(
             "INSERT INTO source_retries(session_id,revision_id,ready_at) VALUES(?,?,?)"
             " ON CONFLICT(session_id) DO UPDATE SET revision_id=excluded.revision_id,"
@@ -467,8 +592,12 @@ class SourceRepository:
 
     def claim_retry(self, now: float, lease_until: float) -> tuple[Session, str, str, int] | None:
         """Reserve an eligible revision under the same database write lock as publication."""
+        if self.derived_only:
+            return None
+
         def claim_job():
             conn = self.store.conn
+            retention.erase_due(conn, now)
             if conn.execute("SELECT 1 FROM source_retries WHERE claim<>'' AND ready_at>? LIMIT 1",
                             (now,)).fetchone():
                 return None
@@ -510,8 +639,28 @@ class SourceRepository:
     @contextmanager
     def _message_filter(self, *, include_archived_replays: bool = False):
         with self.store.read_snapshot():
+            if include_archived_replays and self.retention_minutes == 0:
+                yield lambda *_: True
+                return
             yield _SourceMessageFilter(
                 self.store.conn, include_archived_replays=include_archived_replays).blocked
+
+    @contextmanager
+    def _extraction_filter(self, session: Session):
+        """Keep unmarked historic bodies inside their original conversation."""
+        with self._message_filter() as blocked:
+            def unavailable(mid, sid, day, index, text):
+                if blocked(mid, sid, day, index, text):
+                    return True
+                if self.retention_minutes is None:
+                    return False
+                return self.store.conn.execute(
+                    "SELECT 1 FROM archive.source_messages m LEFT JOIN archive.source_retention t"
+                    " ON t.kind='message' AND t.item_id=m.message_id WHERE m.message_id=?"
+                    " AND (t.item_id IS NOT NULL OR (m.conversation_id<>'' AND m.conversation_id=?))",
+                    (mid, session.conversation_id or "")).fetchone() is None
+
+            yield unavailable
 
     def _allowed(self, session_id: str, blocked) -> bool:
         # Kept for complete-snapshot callers: a snapshot is safe only when every
@@ -537,7 +686,7 @@ class SourceRepository:
         Recent-context calls select tails; evidence calls center on cited offsets.
         Long messages remain reachable without treating fragments as new sessions.
         """
-        if max_chars <= 0:
+        if max_chars <= 0 or self.retention_minutes == 0:
             return []
         if revision_id:
             revision = self.store.conn.execute(
@@ -613,6 +762,8 @@ class SourceRepository:
 
     def _load(self, ids: list[str], max_chars: int = 12000, as_of: str = "",
               revisions: dict[str, str] | None = None) -> list[Session]:
+        if self.retention_minutes == 0:
+            return []
         out, used = [], 0
         with self._message_filter() as blocked:
             for sid in ids:
@@ -651,9 +802,9 @@ class SourceRepository:
         return out
 
     def context_for(self, session: Session) -> list[SourceSpan]:
-        if self.derived_only or not session.conversation_id:
+        if self.derived_only or self.retention_minutes == 0 or not session.conversation_id:
             return []
-        with self._message_filter() as blocked:
+        with self._extraction_filter(session) as blocked:
             rows = self.store.conn.execute(
                 "SELECT h.session_id FROM source_heads h JOIN source_revisions r"
                 " ON r.revision_id=h.revision_id"
@@ -728,14 +879,14 @@ class SourceRepository:
         amendment. Legacy/rule cards without span references may use the current
         revision only if their verbatim content still exists in that snapshot.
         """
-        if self.derived_only:
+        if self.derived_only or self.retention_minutes == 0:
             return []
         cutoff = parse_day(session.date)
         ids = (list(dict.fromkeys(card_ids))[:_HISTORY_LOOKUP_K] if card_ids is not None else
                self._lookup_card_ids(query, session, cutoff, index=index,
                                      index_revision=index_revision))
         out, used, selected = [], 0, set()
-        with self._message_filter() as blocked:
+        with self._extraction_filter(session) as blocked:
             for cid in ids:
                 card = self.store.get(cid)
                 if card is None or not self._lookup_visible(card, session.date, cutoff):
@@ -918,12 +1069,15 @@ class SourceRepository:
                 if not known_at or (cutoff and (observed := parse_day(r[6])) and observed <= cutoff)]
 
     def evidence_for(self, card_id: str) -> list[dict]:
-        with self.store._lock:
+        if self.retention_minutes == 0:
+            return []
+        with self._message_filter() as blocked:
             rows = self.store.conn.execute(
                 "SELECT e.source_id,m.session_id,m.turn_index,m.role,e.quote_start,"
-                "e.quote_end,m.content FROM memory_evidence e JOIN source_spans s"
+                "e.quote_end,m.content,m.message_id,m.date FROM memory_evidence e JOIN source_spans s"
                 " ON s.source_id=e.source_id JOIN source_messages m ON m.message_id=s.message_id"
                 " JOIN cards c ON c.id=e.card_id WHERE e.card_id=? AND c.forget_request_id IS NULL",
                 (card_id,)).fetchall()
-        return [dict(source_id=r[0], session_id=r[1], turn_index=r[2], role=r[3],
-                     start=r[4], end=r[5], quote=r[6][r[4]:r[5]]) for r in rows]
+            return [dict(source_id=r[0], session_id=r[1], turn_index=r[2], role=r[3],
+                         start=r[4], end=r[5], quote=r[6][r[4]:r[5]]) for r in rows
+                    if not blocked(r[7], r[1], r[8], r[2], r[6])]

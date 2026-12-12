@@ -325,6 +325,8 @@ class State:
                 _log_failure(logging.WARNING, "Desktop memory statistics", exc)
         configured_derived_only = bool(config and config.memory.derived_only)
         derived_only = getattr(getattr(mem, "atoms", None), "derived_only", configured_derived_only)
+        policy = mem if running else getattr(config, "memory", None)
+        retention = 0 if derived_only else getattr(policy, "source_retention_minutes", 30)
         notice = ""
         if not running:
             notice = ("当前空间仅保存提炼后的事实。启动后可导入会话并检索记忆。" if derived_only
@@ -355,6 +357,9 @@ class State:
             "space_override": self._space_override,
             "persistent": persistent,
             "derived_only": derived_only, "configured_derived_only": configured_derived_only,
+            "source_retention_minutes": retention,
+            "source_recall": retention != 0 and getattr(policy, "source_recall", True),
+            "source_excerpts": retention != 0 and getattr(policy, "source_excerpts", False),
             "sessions": sessions, "by_kind": by_kind,
             "llm": llm, "embed": embed_running, "embed_tier": embed_tier,
             "embedding": {"base_url": self.embedding.get("base_url", ""),

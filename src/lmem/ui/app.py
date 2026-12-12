@@ -155,6 +155,21 @@ def _connection_env(memory, *, redact_keys: bool = False) -> dict[str, str]:
     return env
 
 
+def _source_policy(memory) -> str:
+    if memory.atoms.derived_only:
+        return "当前空间只存提炼后的事实，不保存会话原文。"
+    minutes = memory.source_retention_minutes
+    if minutes == 0:
+        policy = "抽取成功后立即清除原文。"
+    elif minutes is None:
+        return ("记忆卡只存提炼后的事实。已选择长期保留，抽取成功或失败的原文均不设到期时间。"
+                "启用按需回查时，相关历史归档也可能用于问答。")
+    else:
+        policy = f"抽取成功后，原文暂存 {minutes} 分钟。"
+    return ("记忆卡只存提炼后的事实。" + policy + "抽取失败时，原文最多暂存 24 小时供重试。"
+            "没有到期时间的历史归档不受影响。")
+
+
 def launch(memory, host: str = "127.0.0.1", port: int = 7860,
            share: bool = False, api_port: Optional[int] = None) -> None:
     username = os.environ.get("LMEM_UI_USERNAME", "").strip()
@@ -310,6 +325,9 @@ def launch(memory, host: str = "127.0.0.1", port: int = 7860,
                 with gr.Row(equal_height=True):
                     with gr.Column(scale=7, min_width=410, elem_classes="lm-panel"):
                         heading("记忆问答", "CHAT")
+                        if memory.source_recall and memory.llm_choice.protocol != "mock":
+                            gr.Markdown("仅在已有相关事实、模型明确缺少细节时，才会把有效的原文片段发给问答模型。",
+                                        elem_classes="lm-help")
                         chat = gr.Chatbot(
                             label="记忆问答", show_label=False, elem_id="lm-chat", height="clamp(280px, 40vh, 520px)",
                             placeholder=('<div class="lm-welcome"><strong>想回顾哪段记忆？</strong>'
@@ -362,9 +380,7 @@ def launch(memory, host: str = "127.0.0.1", port: int = 7860,
                 with gr.Row():
                     with gr.Column(scale=7, min_width=410, elem_classes="lm-panel"):
                         heading("导入会话", "IMPORT")
-                        gr.Markdown("记忆卡仅保存提炼后的事实。"
-                                    + ("当前空间不归档会话原文。" if memory.atoms.derived_only
-                                       else "会话原文另存于当前空间的独立归档库。"), elem_classes="lm-help")
+                        gr.Markdown(_source_policy(memory), elem_classes="lm-help")
                         txt = gr.Textbox(lines=9, label="会话文本", placeholder="粘贴会话，以空行分隔不同会话")
                         date = gr.Textbox(label="默认会话日期（可选）", placeholder="YYYY-MM-DD")
                         imp_btn = action("导入记忆", variant="primary", short=True)

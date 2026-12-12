@@ -156,6 +156,8 @@ class MemoryDocument(_StrictModel):
     answer_max_tokens: Annotated[int, Field(ge=64, le=65536)] = 8192
     answer_timeout_s: Annotated[float, Field(gt=0, le=600)] | None = None
     derived_only: bool = False
+    source_retention_minutes: Annotated[int, Field(ge=0, le=10080)] | None = 30
+    source_recall: bool = True
     source_excerpts: bool = False
     excerpt_ranking: Literal["passage", "dialogue", "dialogue_fused"] = "passage"
     excerpt_limit: Annotated[int, Field(strict=True, ge=1, le=16)] = 6
@@ -588,12 +590,13 @@ def update_document(mutator: Callable[[dict], dict | None], path: str | os.PathL
                 raise ConfigValidationError("Redacted keys must be merged with the original document before saving")
             # The writer and loader must agree on the bound. Validate bytes
             # before backups/markers/replacement so rejected edits are inert.
-            # The previous release rejects unknown keys. Switching this experiment
-            # off and saving must make the file readable there again.
-            persisted = document
-            if not document["memory"]["adaptive_retrieval"]:
-                persisted = {**document, "memory": dict(document["memory"])}
-                del persisted["memory"]["adaptive_retrieval"]
+            # Older releases reject unknown keys. Omit default settings only.
+            # A null retention is explicit long-term storage, not a missing value.
+            memory = dict(document["memory"])
+            for name in ("adaptive_retrieval", "source_retention_minutes", "source_recall"):
+                if memory[name] == MemoryDocument.model_fields[name].default:
+                    del memory[name]
+            persisted = {**document, "memory": memory}
             serialized = json.dumps(persisted, ensure_ascii=False, indent=2)
             try:
                 size = len(serialized.replace("\n", os.linesep).encode("utf-8"))

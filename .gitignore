@@ -43,6 +43,9 @@ deliverables/lmem-clean-*/
 
 # 本地保留但不再发布的资料（评测、回归、答辩与个人素材）
 /tests/*
+!/tests/test_source_retention.py
+!/tests/test_source_retention_settings.py
+!/tests/test_on_demand_recall.py
 !/tests/test_host_memory_hooks.py
 !/tests/test_host_lookup.py
 !/tests/test_bitemporal_queries.py
