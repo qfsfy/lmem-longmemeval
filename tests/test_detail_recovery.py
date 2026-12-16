@@ -11,7 +11,7 @@ from lmem.memory.input_pipeline import build_episodes, format_episode
 from lmem.memory.schema import MemoryCard, Session, Turn
 from lmem.memory.sources import SourceRepository
 from lmem.memory.store import MemoryStore
-from systems.write import (AtomOut, ReferencedAtomOut, _extraction_budget, _ground_with_context,
+from systems.write import (CompactAtomOut, CompactReferencedAtomOut, _extraction_budget, _ground_with_context,
                            extract_atoms_with_status)
 
 
@@ -194,7 +194,7 @@ def test_only_extractions_with_prior_facts_pay_for_the_reference_field():
     hint = _pair(0, "Ferry booking")
     for hints in ((), (hint,)):
         extract_atoms_with_status(Backend(), ModelConfig(), sample, fact_context=hints)
-    assert seen[0][0] is AtomOut and "Ferry booking" not in seen[0][1]
-    assert seen[1][0] is ReferencedAtomOut and "Ferry booking" in seen[1][1]
-    assert "antecedents" not in json.dumps(AtomOut.model_json_schema())
-    assert "antecedents" in json.dumps(ReferencedAtomOut.model_json_schema())
+    assert seen[0][0] is CompactAtomOut and "Ferry booking" not in seen[0][1]
+    assert seen[1][0] is CompactReferencedAtomOut and "Ferry booking" in seen[1][1]
+    assert "antecedents" not in json.dumps(CompactAtomOut.model_json_schema())
+    assert "antecedents" in json.dumps(CompactReferencedAtomOut.model_json_schema())

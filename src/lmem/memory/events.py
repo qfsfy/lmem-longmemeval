@@ -36,6 +36,30 @@ class EventFrame:
     items: tuple[str | None, ...] = ()
 
     @classmethod
+    def from_compact(cls, value: str, *, assistant: bool = False) -> EventFrame | None:
+        """Decode the writer's compact format only when it round-trips exactly.
+
+        This operates on a new model fact, never on an archived utterance or a
+        legacy card. Unnumbered attributes do not imply an ordered choice list.
+        """
+        focus, *parts = value.split(" | ")
+        if not focus.strip() or any(not p.strip() for p in parts):
+            return None
+        if assistant:
+            if len(parts) < 2 or not all(option_label(p, i) for i, p in enumerate(parts, 1)):
+                return None
+            return cls(focus, items=tuple(parts))
+        args = []
+        for part in parts:
+            key, sep, tail = part.partition("=")
+            if (sep and key == key.strip() and tail == tail.strip() and tail
+                    and re.fullmatch(r"[\w][\w -]{0,47}", key)):
+                args.append(Argument(key, tail))
+            else:
+                args.append(Argument("", part))
+        return cls(focus, tuple(args))
+
+    @classmethod
     def from_fields(cls, focus: str, fields: list[str], when: str = "") -> EventFrame:
         args = []
         for field in fields:
@@ -89,6 +113,12 @@ class EventFrame:
                 or result.render() != projection):
             raise ValueError("Invalid event projection")
         return result
+
+
+def option_label(item: str, position: int) -> str:
+    """Strip an explicit matching ordinal, without treating a price or year as one."""
+    match = re.match(r"(\d{1,3})(?:[.、)]\s*|\s+)(?!\d)(.+)", item)
+    return match[2].strip() if match and int(match[1]) == position else ""
 
 
 _WHEN = {"when", "event_date", "date", "日期", "发生时间", "时间"}

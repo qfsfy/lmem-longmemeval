@@ -15,7 +15,7 @@ import re
 from collections import Counter
 from dataclasses import asdict, dataclass, replace, field
 from pathlib import Path
-from typing import Literal
+from typing import ClassVar, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -37,7 +37,8 @@ from lmem.memory.updates import (completed_move, correction_reference, move_comm
                                 plan_destination, residence_in, update_intent)
 from lmem.llm.client import OperationBudgetExceeded, remaining_request_budget
 
-from systems.prompts import EXTRACT_SYSTEM, EXTRACT_SYSTEM_ZH
+from systems.prompts import (EXTRACT_SYSTEM, EXTRACT_SYSTEM_ZH,
+                             EVENT_EXTRACT_SYSTEM, EVENT_EXTRACT_SYSTEM_ZH)
 from systems.update_review import literal_value as _literal_value, review_updates
 
 _DEFAULT_CAPACITY = object()
@@ -212,6 +213,29 @@ class ReferencedAtomOut(AtomOut):
     replies: list[ReferencedReply] = Field(default_factory=list)
 
 
+class CompactAtomOut(AtomOut):
+    # Request the original compact object, still accept the richer response.
+    localize_schema_hint: ClassVar[bool] = False
+
+    @classmethod
+    def model_json_schema(cls, *args, **kwargs):
+        schema = super().model_json_schema(*args, **kwargs)
+        defs = schema["$defs"]
+        schema["properties"].pop("replies")
+        for name in ("AnswerDigest", "ReferencedReply"):
+            defs.pop(name, None)
+        for name in ("Atom", "ReferencedAtom"):
+            if name in defs:
+                for key in ("fields", "when"):
+                    defs[name]["properties"].pop(key)
+        return schema
+
+
+class CompactReferencedAtomOut(CompactAtomOut):
+    atoms: list[ReferencedAtom]
+    replies: list[ReferencedReply] = Field(default_factory=list)
+
+
 def _event_fields(item: dict) -> dict:
     """Project the structured value before grounding, duplicate and copy checks."""
     fields = item.pop("fields", [])
@@ -224,7 +248,12 @@ def _event_fields(item: dict) -> dict:
             or item.get("kind") == "profile"
             or canonical_predicate(item.get("predicate", "")) in UPDATE_PREDICATES):
         return item
-    frame = EventFrame.from_fields(item["object"], fields, when)
+    if not fields and not when.strip():
+        frame = EventFrame.from_compact(item["object"].strip())
+        if frame is None:
+            return item
+    else:
+        frame = EventFrame.from_fields(item["object"], fields, when)
     return dict(item, object=frame.render(), _event=frame.as_dict())
 
 
@@ -407,13 +436,22 @@ def _reference_instructions(chinese):
 
 def _ground_event(item, ep):
     atom, reason = ground_atom(item, ep)
-    if atom is None or not atom.get("_event"):
+    if atom is None:
+        return None, reason
+    if atom["assertion_type"] == "assistant_statement":
+        # Only the actual source role can turn a numbered object into a reply.
+        if not atom.get("_event"):
+            frame = EventFrame.from_compact(atom["object"], assistant=True)
+            if frame is not None:
+                atom["_event"] = frame.as_dict()
+        return atom, reason
+    if not atom.get("_event"):
         return atom, reason
     frame = EventFrame.restore(atom["_event"], atom["object"])
     if frame.items:
         return atom, reason
     primary = [r for r in atom["source_refs"] if r["evidence_kind"] == "primary"]
-    if (len(primary) == 1 and atom["kind"] == "event" and atom["assertion_type"] != "assistant_statement"
+    if (len(primary) == 1 and atom["kind"] == "event"
             and not atom.get("antecedents") and not atom.get("supporting_quotes")):
         span = next(s for s in ep.spans if s.source_id == primary[0]["source_id"])
         when = event_time(frame, span.date, span.text, primary[0]["quote"], atom["date"])
@@ -460,20 +498,27 @@ def _ground_with_context(item, ep, context):
 
 def _extract_call_once(backend, model_cfg: ModelConfig, session: Session,
                        dialogue: str, turns_extra: list[dict],
-                       fast_fail: bool, max_tokens: int | None, fact_context=()):
+                       fast_fail: bool, max_tokens: int | None, fact_context=(),
+                       detailed_events: bool = False):
     """单次抽取调用 → (stage, raw_atoms, finish_reason, latency_ms, text_len,
     data_none)。stage ∈ {"schema", "empty_completion", "parse_failed", "truncated"}。"""
     if fast_fail:
         remaining_request_budget(float("inf"))
     prompt = _extraction_prompt(turns_extra)
+    chinese = prompt == EXTRACT_SYSTEM_ZH
+    if detailed_events:
+        prompt = EVENT_EXTRACT_SYSTEM_ZH if chinese else EVENT_EXTRACT_SYSTEM
+        schema = ReferencedAtomOut if fact_context else AtomOut
+    else:
+        schema = CompactReferencedAtomOut if fact_context else CompactAtomOut
     preamble = ""
     if fact_context:
-        prompt += _reference_instructions(prompt == EXTRACT_SYSTEM_ZH)
+        prompt += _reference_instructions(chinese)
         preamble = "".join(f"F{i} {line}\n" for i, (_, line) in enumerate(fact_context)) + "\n"
     comp = backend.complete(
         task="extract", model_cfg=model_cfg, system=prompt,
         user=f"Session date: {session.date}\n\n{preamble}Conversation:\n{dialogue}",
-        schema=ReferencedAtomOut if fact_context else AtomOut,
+        schema=schema,
         extra={"date": session.date, "turns": turns_extra},
         fast_fail=fast_fail, max_tokens=max_tokens,
     )
@@ -512,7 +557,8 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
                               *, fast_fail: bool = False,
                               retry_empty: bool = False,
                               context_lookup=None, update_slot_lookup=None, prior_states=None,
-                              on_episode=None, episodes=None, fact_context=()) -> ExtractionResult:
+                              on_episode=None, episodes=None, fact_context=(),
+                              detailed_events: bool = False) -> ExtractionResult:
     """Shared, complete-coverage extraction for product interfaces and Oracle.
 
     One call per bounded episode; source roles and offsets survive extraction.
@@ -542,7 +588,7 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
         cfg = replace(model_cfg, max_tokens=budget) if model_cfg is not None else model_cfg
         try:
             stage, raw, finish, latency, length, none = _extract_call_once(
-                backend, cfg, session, dialogue, turns_extra, fast_fail, None, fact_context)
+                backend, cfg, session, dialogue, turns_extra, fast_fail, None, fact_context, detailed_events)
         except OperationBudgetExceeded:
             failures.append("operation_budget_exhausted")
             break
@@ -552,7 +598,7 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
         if retry_empty and stage in ("empty_completion", "truncated") and latency < 10000:
             stage, raw, finish, latency, length, none = _extract_call_once(
                 backend, cfg, session, dialogue, turns_extra, fast_fail,
-                min(8192, budget * 2) if stage == "truncated" else None, fact_context)
+                min(8192, budget * 2) if stage == "truncated" else None, fact_context, detailed_events)
             calls += 1
             text_len += length
             retried, data_none = True, none
@@ -614,7 +660,8 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
                     try:
                         stage2, raw2, finish, latency, length, none = _extract_call_once(
                             backend, cfg, session, format_episode(ep, turn_handles=True),
-                            [{"role": z.role, "content": z.text} for z in spans], fast_fail, None, fact_context)
+                            [{"role": z.role, "content": z.text} for z in spans], fast_fail, None,
+                            fact_context, detailed_events)
                     except OperationBudgetExceeded:
                         failures.append("operation_budget_exhausted")
                     else:
@@ -1533,7 +1580,7 @@ def _group_cache_key(g: dict, model_cfg=None) -> str:
     raw = json.dumps({"pipeline": PIPELINE_VERSION, "group_extraction": GROUP_EXTRACTION_VERSION,
         "grounding": grounding_protocol.GROUNDING_VERSION, "input": asdict(InputConfig()),
         "prompt": EXTRACT_SYSTEM, "prompt_zh": EXTRACT_SYSTEM_ZH,
-        "schema": AtomOut.model_json_schema(), "model": config,
+        "schema": CompactAtomOut.model_json_schema(), "model": config,
         "sessions": [[s.session_id, s.date, s.conversation_id,
                       [[t.role, t.content] for t in s.turns],
                       [[c.session_id, c.date, [[t.role, t.content] for t in c.turns]]

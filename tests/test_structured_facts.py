@@ -7,7 +7,7 @@ from pydantic import BaseModel, ValidationError
 from lmem.llm.client import Completion, MockBackend
 from lmem.memory.schema import Session, Turn
 from systems.interactive import InteractiveMemory, LLMChoice
-from systems.write import AtomOut
+from systems.write import AtomOut, CompactAtomOut
 
 
 @pytest.mark.parametrize("text,zh", [
@@ -56,7 +56,7 @@ class StructuredWriter(MockBackend):
 
     def complete(self, *, task, schema, **kwargs):
         self.calls += 1
-        assert task == "extract" and schema is AtomOut
+        assert task == "extract" and schema is CompactAtomOut
         result = schema.model_validate({"atoms": self.atoms})
         return Completion(data=result, text=result.model_dump_json(), finish_reason="stop")
 

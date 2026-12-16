@@ -732,7 +732,8 @@ def _schema_instructions(schema: Type[BaseModel], task: str = "", system: str = 
     schema_json = json.dumps(schema.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
     # Keep the extraction instruction and its suffix in the same language.
     # Switching languages just before a reply can translate literal evidence.
-    if task == "extract" and system.lstrip()[:1].isascii():
+    if (task == "extract" and system.lstrip()[:1].isascii()
+            and getattr(schema, "localize_schema_hint", True)):
         return ("\n\nReturn a JSON object conforming to this schema, without other text. "
                 "Keep all source languages unchanged.\n" + schema_json)
     return "\n\n输出要求：只输出一个符合以下 JSON Schema 的 JSON 对象，不要输出任何其他文字。\n" + schema_json

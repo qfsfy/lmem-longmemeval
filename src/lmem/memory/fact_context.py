@@ -9,6 +9,7 @@ import json
 import re
 import unicodedata
 
+from .events import option_label
 from .grounding import validated_time
 from .input_pipeline import estimate_tokens
 from .sources import capture_horizon
@@ -39,9 +40,10 @@ def carried_entities(atom, episode, context):
         labels = [fact["value"].partition("|")[0], fact["subject"]]
         # A reply's topic is not its only entity. Keep list entries distinct
         # when the next turn refers to one of the alternatives by position.
-        for item in fact.get("items", ()):
+        for position, item in enumerate(fact.get("items", ()), 1):
             if item:
-                labels.append(re.split(r"\s+\|\s+|\s+[—–]\s+|[:：]\s*", item, maxsplit=1)[0])
+                entry = option_label(item, position) or item
+                labels.append(re.split(r"\s+\|\s+|\s+[—–=]\s+|[:：]\s*", entry, maxsplit=1)[0])
         for label in labels:
             name = tokens(label)
             if (name.strip() in {"user", "assistant"} or sum(c.isalpha() for c in name) < 2

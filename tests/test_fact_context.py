@@ -282,7 +282,12 @@ def test_forgetting_an_explicit_dependency_only_propagates_forward(forget_parent
             assert [c.id for c in db.candidate_cards("CURRENT")] == [original.id]
             assert _values(db) == ["Atlas trailer"]
         assert set(db.restore_forget_cards("req")) == set(applied["forgotten"])
-        assert _values(db) == [original.value, child.value]
+        records = [(cid, json.loads(line)) for cid, line in recent_facts(db, NEXT)]
+        assert [cid for cid, _ in records] == [original.id, child.id]
+        parent, restored = (record for _, record in records)
+        assert parent["value"] == original.value
+        assert restored["fields"] == ["duration=4 days"]
+        assert " | ".join([restored["value"], *restored["fields"]]) == child.value
 
 
 def test_two_forgotten_parents_both_have_to_be_restored(db):

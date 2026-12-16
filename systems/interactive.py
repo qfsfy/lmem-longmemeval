@@ -193,7 +193,8 @@ class InteractiveMemory:
                  verification_strategy: VerificationStrategy | None = None,
                  excerpt_ranking: str = "passage", excerpt_limit: int = MAX_EXCERPTS,
                  typed_memory: bool = False, answer_max_tokens: int = 8192,
-                 answer_timeout_s: float | None = None, adaptive_retrieval: bool = False) -> None:
+                 answer_timeout_s: float | None = None, adaptive_retrieval: bool = False,
+                 detailed_events: bool = False) -> None:
         from lmem.spaces import validate_space
         if verification_strategy is None:
             verification_strategy = getattr(harness_config, "verification_strategy", DEFAULT_VERIFICATION_STRATEGY)
@@ -207,6 +208,7 @@ class InteractiveMemory:
             raise ValueError(f"excerpt_limit must be an integer from 1 to {max_excerpts}")
         self.excerpt_limit = excerpt_limit
         self.typed_memory = typed_memory
+        self.detailed_events = detailed_events
         self.adaptive_retrieval = adaptive_retrieval
         if derived_only and source_excerpts:
             raise ValueError("Source excerpts require archive storage (derived_only=False)")
@@ -525,7 +527,7 @@ class InteractiveMemory:
             facts = followup_facts(self.store, session)
         return extract_atoms_with_status(
             backend, config, session, fast_fail=True, retry_empty=False,
-            fact_context=facts,
+            fact_context=facts, detailed_events=self.detailed_events,
             context_lookup=self._lookup_update_history,
             update_slot_lookup=self._lookup_update_slot if self.semantic_updates else None,
             prior_states=self._prior_states if self.contrastive_updates else None,

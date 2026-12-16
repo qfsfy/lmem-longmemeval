@@ -14,7 +14,8 @@ from lmem.memory.schema import MemoryCard, Session, Turn, CARD_COLUMNS
 from lmem.memory.source_copy import SourceCopyGuard
 from lmem.memory.store import MemoryStore
 from systems.interactive import InteractiveMemory, LLMChoice
-from systems.write import (AtomOut, _complete_prefix, _lenient_atoms, atom_to_card,
+from systems.write import (AtomOut, CompactAtomOut, CompactReferencedAtomOut, ReferencedAtomOut,
+                           _complete_prefix, _lenient_atoms, atom_to_card,
                            extract_atoms_with_status)
 
 
@@ -298,6 +299,56 @@ def test_extraction_language_suffix_leaves_reader_protocol_unchanged():
     assert "source languages" in wire
     assert _schema_instructions(AtomOut, "generate", "English") == _schema_instructions(AtomOut)
     assert _schema_instructions(AtomOut, "extract", "请抽取") == _schema_instructions(AtomOut)
+
+
+@pytest.mark.parametrize("prior", [True, False])
+@pytest.mark.parametrize("detailed", [True, False])
+def test_one_request_with_compact_and_detailed_protocols_and_the_same_event_projection(detailed, prior):
+    requests = []
+    user = _event() if detailed else _event(object="North crane | " + " | ".join(_event()["fields"]), fields=[])
+
+    class Backend(_Backend):
+        def complete(self, *, schema, system, **kwargs):
+            requests.append((schema, system))
+            return super().complete(schema=schema, **kwargs)
+
+    context = [("hint", json.dumps(dict(value="Harbour", subject="Lee")))] if prior else []
+    result = extract_atoms_with_status(Backend(dict(atoms=[user])), ModelConfig(), _history(),
+                                       fact_context=context, detailed_events=detailed)
+    schema, prompt = requests[0]
+    assert len(requests) == result.detail["model_calls"] == 1
+    expected = (ReferencedAtomOut if prior else AtomOut) if detailed else (
+        CompactReferencedAtomOut if prior else CompactAtomOut)
+    assert schema is expected
+    wire = _schema_instructions(schema, "extract", prompt)
+    assert ("antecedents" in wire) == prior
+    assert ('"replies"' in prompt) == ('"replies"' in wire) == detailed
+    assert ('"fields"' in wire) == ('"when"' in wire) == detailed
+    assert ("source languages" in wire) == detailed
+    card = atom_to_card(result.atoms[0], _history())
+    assert card.event.when == "yesterday" and card.event.focus == "North crane"
+    assert card.event.render() == "North crane | " + " | ".join(_event()["fields"])
+    assert card.event_time == "2024-02-29"
+    assert [arg.value for arg in card.event.arguments if arg.role == "operator"] == ["Jo", "Sam"]
+
+
+def test_compact_projection_retains_unknown_attributes_and_only_decodes_explicit_lists():
+    value = "灯 | 高度=12 cm | 型号 = Z | 另配底座 | http://x.test?q=abc"
+    frame = EventFrame.from_compact(value)
+    assert frame.render() == value
+    assert [a.role for a in frame.arguments] == ["高度", "", "", ""]
+    for detail in ("1 red | 3 blue", "length=3m | color=green", "1.5 | 2.6", "2024 event | 2025 event"):
+        assert EventFrame.from_compact("topic | " + detail, assistant=True) is None
+    assert EventFrame.from_compact("choices |   | yellow") is None
+    value = "Sites | 1 Brighton = opens 07:30 | 2 Hove = after 11:00"
+    item = _event(kind="other", object=value, assertion_type="assistant_statement",
+                  quote="Brighton", fields=[], predicate="pickup_sites")
+    event, = _extract([item]).atoms
+    card = atom_to_card(event, _history())
+    assert card.event.render() == value and card.event.items[1] == "2 Hove = after 11:00"
+    assert card.subject == "assistant"
+    user, = _extract([dict(item, quote="North crane", assertion_type="fact")]).atoms
+    assert not user.get("_event")
 
 
 def test_no_embedded_source_clause_survives_inside_an_argument_or_reply():
