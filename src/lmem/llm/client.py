@@ -357,8 +357,13 @@ class OpenAICompatBackend(BaseBackend):
 
 def _may_reject_json_mode(detail: str) -> bool:
     # Older gateways sometimes return only "invalid argument" or an empty 422.
-    # Do not spend another request on a recognizable credential or model error.
+    # Never treat a content refusal as a request for a different output format.
+    # Native HTTP transports can supply JSON-escaped text. Decode only for
+    # classification, leaving the redacted error and wire payload untouched.
+    detail = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m[1], 16)), detail)
     return not re.search(
+        r"""["']?code["']?\s*[:=]\s*["']?1301\b|content[ _-]?(?:filter|policy|moderation)|"""
+        r"safety[ _-]?(?:policy|filter|block)|unsafe or sensitive content|不安全或敏感内容|内容安全|内容审核|"
         r"api[ _-]?key|unauthori[sz]ed|authentication|permission|credential|access denied|quota|billing|"
         r"(?:invalid|unknown|unsupported|missing|unavailable)\s+model\b|"
         r"\bmodel\b.{0,100}?(?:not found|does not exist|not available)|model[_-]not[_-]found|"
@@ -608,14 +613,13 @@ class NativeAPIBackend(BaseBackend):
                 break
             except ProtocolStatusError as exc:
                 detail = str(exc).lower()
-                if exc.status_code not in (400, 422):
+                if exc.status_code not in (400, 422) or not _may_reject_json_mode(detail):
                     raise
                 if self.protocol == "openai_responses" and "temperature" in detail and "temperature" in payload:
                     del payload["temperature"]
                     continue
                 generation = payload.get("generationConfig", {})
-                if (self.protocol != "gemini" or "responseMimeType" not in generation
-                        or not _may_reject_json_mode(detail)):
+                if self.protocol != "gemini" or "responseMimeType" not in generation:
                     raise
                 # Keep the schema in the system prompt for older compatible gateways.
                 del generation["responseMimeType"]

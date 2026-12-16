@@ -291,6 +291,22 @@ def test_chat_retries_rejected_options_once_each(endpoint):
     assert all(body["reasoning_effort"] == "low" for body in bodies)
 
 
+@pytest.mark.parametrize("protocol", ["openai", "gemini", "openai_responses"])
+@pytest.mark.parametrize("error", [
+    {"code": "1301", "message": "Rejected"},
+    {"code": 1301, "message": "Rejected"},
+    {"message": "content_filter rejection, temperature and response_format unchanged"},
+    {"message": "请求触发内容安全限制"},
+])
+def test_content_rejection_never_retries_as_a_format_change(endpoint, protocol, error):
+    url, calls, replies = endpoint
+    replies.append((400, {"error": error}, {}))
+    cfg = ModelConfig(name="test", base_url=url)
+    with make_protocol_backend(protocol) as backend, pytest.raises(ProtocolStatusError):
+        backend.complete(task="extract", user="test", model_cfg=cfg, schema=Answer, fast_fail=True)
+    assert len(calls) == 1
+
+
 def test_gemini_downgrades_json_mode_without_losing_prompt(endpoint):
     url, calls, replies = endpoint
     replies.extend([(400, {"error": {"message": "responseMimeType not supported"}}, {}), (200, GEMINI, {})])
