@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import hashlib
 import json
 from pathlib import Path
@@ -61,7 +62,7 @@ class ObservedBackend(OpenAICompatBackend):
         return reply
 
 
-def evaluate(case, llm):
+def evaluate(case, llm, *, detailed_events=False):
     # The expected terms are not available to the memory or its model.
     session = Session(case["id"], "2026-09-17", [Turn(*pair) for pair in case["turns"]])
     backend = ObservedBackend()
@@ -71,7 +72,8 @@ def evaluate(case, llm):
         options["resilience"] = ResilienceConfig(llm_timeout_s=90, operation_timeout_s=210)
     with InteractiveMemory(llm=llm, backend=backend, owns_backend=True, store_path=":memory:",
                            fallback=FallbackConfig(enabled=False), verify=False, source_recall=False,
-                           source_excerpts=False, source_retention_minutes=0, **options) as memory:
+                           source_excerpts=False, source_retention_minutes=0,
+                           detailed_events=detailed_events, **options) as memory:
         if split is not None:
             statuses = []
             for i, turns in enumerate((session.turns[:split], session.turns[split:])):
@@ -81,7 +83,10 @@ def evaluate(case, llm):
                 if memory.store.conn.execute(
                         "SELECT 1 FROM source_messages WHERE content<>'' LIMIT 1").fetchone():
                     raise RuntimeError("Source text survived a write")
-            facts = [{"session": c.session_id, "fact": c.content} for c in memory.store.all_cards()
+            facts = [{"session": c.session_id, "fact": c.content, "subject": c.subject,
+                      "assertion_type": c.assertion_type, "observed_at": c.observed_at,
+                      "event_time": c.event_time, "time_precision": c.time_precision,
+                      "event": c.event.as_dict() if c.event else None} for c in memory.store.all_cards()
                      if memory.sources.reference_locations(c.id)]
             return dict(id=case["id"], status=statuses, facts=facts, remaining_messages=0,
                         usage=dict(backend.usage), protocol_sha256=sorted(backend.protocols))
@@ -93,6 +98,8 @@ def evaluate(case, llm):
         conflicts = [any(matches(check, c) for c in linked) for check in case.get("negative", [])]
         remaining = memory.store.conn.execute(
             "SELECT count(*) FROM source_messages WHERE content<>''").fetchone()[0]
+        if remaining:
+            raise RuntimeError("Source text survived a write")
         return dict(id=case["id"], checks=hits, conflicts=conflicts, status=result["extract_status"],
                     cards=len(cards), linked=len(linked), remaining_messages=remaining,
                     usage=dict(backend.usage), protocol_sha256=sorted(backend.protocols))
@@ -105,6 +112,8 @@ def main():
     p.add_argument("--model")
     p.add_argument("--coding-plan", action="store_true",
                    help="Send these fixtures to GLM-5.3-Flash with the dedicated ZAI_CODING_KEY")
+    p.add_argument("--detailed-events", action="store_true",
+                   help="Request separate event arguments and ordered assistant replies")
     p.add_argument("--workers", type=int, choices=(1, 2, 3, 4), default=1)
     p.add_argument("--output", required=True, type=Path)
     args = p.parse_args()
@@ -132,9 +141,10 @@ def main():
         llm = LLMChoice("openai", args.model or "qwen3-4b-instruct-2507",
                         f"http://127.0.0.1:{args.port or 8321}/v1", "local")
     report = dict(fixtures_sha256=hashlib.sha256(data).hexdigest(), model=llm.model,
-                  endpoint=llm.base_url, embedding="none", cases=[])
+                  endpoint=llm.base_url, embedding="none", detailed_events=args.detailed_events, cases=[])
+    probe = partial(evaluate, llm=llm, detailed_events=args.detailed_events)
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        for result in pool.map(lambda case: evaluate(case, llm), cases):
+        for result in pool.map(probe, cases):
             report["cases"].append(result)
             print(len(report["cases"]), result["id"], result["status"], flush=True)
     if split:

@@ -42,7 +42,8 @@ def test_probe_uses_local_by_default_and_explicit_plan(config, tmp_path, monkeyp
         argv.append("--coding-plan")
     monkeypatch.setattr(sys, "argv", argv)
 
-    def offline(case, llm):
+    def offline(case, llm, *, detailed_events):
+        assert not detailed_events
         assert llm.api_key == ("ENV:ZAI_CODING_KEY" if use_plan else "local")
         return dict(id=case["id"], status="ok", checks=[True], conflicts=[])
 
@@ -82,6 +83,43 @@ def test_split_probe_never_sends_the_gold_or_first_transcript(config, tmp_path, 
     case, = result["cases"]
     assert case["remaining_messages"] == 0 and case["status"] == ["ok", "ok"]
     assert {c["session"] for c in case["facts"]} == {"step-0", "step-1"}
+
+
+def test_split_probe_reports_events_and_order_without_sources(config, tmp_path, monkeypatch):
+    from lmem.llm.client import Completion
+
+    seen = []
+
+    def reply(self, *, schema, user, **kwargs):
+        assert "replies" in schema.model_json_schema()["properties"]
+        seen.append(user)
+        if len(seen) == 1:
+            data = schema(atoms=[dict(predicate="hired", object="Wagon", quote="hired a wagon",
+                                      when="yesterday", fields=["fee=52 EUR"],
+                                      kind="event", importance=0.7, date="")])
+        else:
+            data = schema(atoms=[], replies=[dict(turn=0, topic="Pickup", quote="Cedar",
+                                                  items=["Cedar 10:00", "Pine 11:00"])])
+        return Completion(data=data, text=data.model_dump_json())
+
+    monkeypatch.setattr(probe.ObservedBackend, "complete", reply)
+    source, output = tmp_path / "story.json", tmp_path / "results.json"
+    turns = [["user", "Yesterday I hired a wagon for 52 EUR."],
+             ["assistant", "Pickup sites are Cedar at 10:00 and Pine at 11:00."]]
+    source.write_text(json.dumps([dict(id="one", split_at=1, expected=["GOLD"], turns=turns)]))
+    monkeypatch.setattr(sys, "argv", ["probe", "--cases", str(source), "--detailed-events",
+                                      "--output", str(output)])
+    probe.main()
+    result = json.loads(output.read_bytes())
+    assert result["detailed_events"] and all("GOLD" not in request for request in seen)
+    entry, = result["cases"]
+    assert entry["remaining_messages"] == 0 and entry["status"] == ["ok", "ok"]
+    user, assistant = sorted(entry["facts"], key=lambda c: c["session"])
+    assert user["event_time"] == "2026-09-16" and user["observed_at"] == "2026-09-17"
+    assert user["event"]["arguments"][-1] == {"role": "fee", "value": "52 EUR"}
+    assert assistant["assertion_type"] == "assistant_statement"
+    assert assistant["event"]["items"] == ["Cedar 10:00", "Pine 11:00"]
+    assert all(turn[1] not in json.dumps(result) for turn in turns)
 
 
 def _routes(**kwargs):
