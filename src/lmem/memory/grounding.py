@@ -13,7 +13,7 @@ from .schema import UPDATE_PREDICATES, canonical_predicate
 
 ASSERTIONS = {"fact", "plan", "conditional", "negated", "opinion",
               "assistant_statement", "unresolved"}
-GROUNDING_VERSION = "source-bound-update-review-v6"
+GROUNDING_VERSION = "source-bound-turn-refs-v7"
 MAX_ATOM_OBJECT_CHARS = 2000
 MAX_ATOM_QUOTE_CHARS = 1000
 UPDATE_INTENTS = {"statement", "change", "correction", "confirmation", "uncertain"}
@@ -84,9 +84,16 @@ def ground_atom(raw: dict, episode) -> tuple[dict | None, str]:
         return None, "quote_too_long"
     spans = [*episode.context_spans, *episode.spans]
     by_id = {s.source_id: s for s in spans}
+    # Short handles are local to this request. A turn can cross a window
+    # boundary. Never let its historical prefix satisfy a NEW citation.
+    turns = {}
+    for span in episode.spans:
+        handle = f"T{span.turn_index}"
+        turns[handle] = span.source_id if handle not in turns else None
     requested = raw.get("source_ids") or []
     if not isinstance(requested, list) or any(not isinstance(sid, str) for sid in requested):
         return None, "invalid_source_ids"
+    requested = [turns.get(sid, sid) for sid in requested]
     if any(sid not in by_id for sid in requested):
         return None, "unknown_source"
     candidates = [by_id[sid] for sid in requested] if requested else spans
@@ -124,6 +131,8 @@ def ground_atom(raw: dict, episode) -> tuple[dict | None, str]:
         if not isinstance(item, dict):
             return None, "invalid_supporting_quotes"
         sid, literal = item.get("source_id"), item.get("quote")
+        if isinstance(sid, str):
+            sid = turns.get(sid, sid)
         if not isinstance(sid, str) or sid not in by_id:
             return None, "unknown_support_source"
         s = by_id[sid]

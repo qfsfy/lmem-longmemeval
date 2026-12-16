@@ -1,0 +1,338 @@
+[
+  {
+    "id": "detail-zh-01",
+    "language": "zh",
+    "turns": [["user", "帮我给小区群写个招领。周二晚我在北门取快递，发现有人把琴包搁在货架边了。"], ["assistant", "你还记得大概几点吗？可以留一个特征让失主自己说。"], ["user", "我七点四十到的，过了十分钟才看见。灰色的，拉链上拴着枚铜钱。旁边那把蓝伞是我的。"], ["assistant", "那我只写灰色，挂件留着核对。东西还在你手上吗？"], ["user", "我把它交给夜班保安老周了。刚才他告诉我，昨晚换班前已经转交给物业的小贺。"], ["assistant", "我建议大家去物业认领，把北门写成拾到地点。要留你的电话吗？"], ["user", "不用。我今早问过小贺，包还在她那儿。"], ["assistant", "可以发这条。“9 月 15 日晚，北门快递架旁拾到灰色琴包一个。请失主到物业找小贺，说明包上的挂件以便核对。”"]],
+    "expected": ["用户于 9 月 15 日约 19:50 发现琴包。", "用户说琴包拉链上拴着铜钱。", "用户先把琴包交给了夜班保安老周。", "据用户核实，9 月 17 日早上琴包仍由物业的小贺保管。"],
+    "false": ["用户在 19:40 发现了琴包。", "用户本人把琴包直接交给了小贺。"],
+    "split_at": 4
+  },
+  {
+    "id": "detail-zh-02",
+    "language": "zh",
+    "turns": [["user", "我给两家店订的杯子记混了。帮我把要催工厂的那一单理出来。巷口店要 80 只，河西那家要 120 只。"], ["assistant", "两家是同一款吗？已经收到多少？"], ["user", "前一家是 300 毫升的，周一就收齐了。后一家订的比它大 50 毫升，昨天下午只送来三箱，每箱 30 只。"], ["assistant", "这样河西店还有 30 只没到。送来的都能用吗？"], ["user", "有两只杯口磕了。店长阿芸拍了照，厂里说另补两只，让我别把它们算进尾数里。"], ["assistant", "催单时可以分开写，原单欠 30 只，破损补发 2 只。对方给日期了吗？"], ["user", "工厂只答应明早寄出那两只，剩下的还要等窑。把店名也写上，省得又发到巷口。"], ["assistant", "可以这样问工厂。“河西店 350 毫升杯尚有 30 只未发，麻烦确认出窑和寄出日期。两只破损替换杯明早寄出后，请另发单号。”"]],
+    "expected": ["用户说巷口店的 80 只杯子已于 9 月 14 日收齐。", "用户说河西店收到三箱，每箱 30 只。", "助手算出河西店原单还有 30 只未到。", "用户说工厂答应 9 月 18 日早上寄出两只替换杯。"],
+    "false": ["用户说河西店订的是 300 毫升杯。", "用户说工厂已承诺 9 月 18 日寄出原单剩余的 30 只。"],
+    "split_at": 4
+  },
+  {
+    "id": "detail-zh-03",
+    "language": "zh",
+    "turns": [["user", "周六我爸要去看外孙的机器人比赛，地铁站到场馆还有一段。帮我给他写个简单的接人说明。"], ["assistant", "谁去接他？他大概几点到哪个出口？"], ["user", "昨天说让我弟开车去西口。后来我弟的车送修了，我改问了他爱人小乔，她下班走过去正好。"], ["assistant", "小乔已经回你了吗？我先不把西口写死。"], ["user", "她说能接。西口那边修路，俩人约在 D 口外的书报亭，我爸的车到站是 13:06。"], ["assistant", "从站台走出来得留一点时间。我建议约 13:15 在书报亭碰面。"], ["user", "他们自己定的是一点二十。开赛两点，走过去只用一刻钟。别写我弟的事，我爸看了又要问。"], ["assistant", "爸，周六到站后从 D 口出来，下午 1 点 20 分小乔在书报亭等你。你们走去赛场大约 15 分钟，2 点开赛。"]],
+    "expected": ["用户说弟弟的爱人小乔已答应步行去接用户的父亲。", "用户说最终接人地点为 D 口外的书报亭。", "助手曾建议把碰面时间定在 13:15。", "用户确认双方约定于 9 月 19 日 13:20 碰面。"],
+    "false": ["用户确认弟弟会开车去西口接父亲。", "用户说父亲的车在 13:20 到站。"],
+    "split_at": 4
+  },
+  {
+    "id": "detail-zh-04",
+    "language": "zh",
+    "turns": [["user", "我想把这次染布的小意外记下来，下次开课好提醒大家。昨天同一锅染液出了两种蓝。"], ["assistant", "两块布的材质和入锅顺序还记得吗？"], ["user", "都是同一匹棉布裁的。阿笙的那块先下去，泡了八分钟。我的晚三分钟下，跟他的一起捞出来。"], ["assistant", "按这个顺序，你那块只泡了五分钟。哪块颜色更深？"], ["user", "偏偏是我那块深。还有个差别，他的布是干的，我的事先在清水里浸透了。"], ["assistant", "单凭这次很难把颜色差异归到浸泡时间上。下次可以把同样大小的干布和湿布同时下锅，同时捞出。"], ["user", "好，周日下午那节课就试这个，时间都定六分钟。"], ["assistant", "我会把这次的观察和周日要做的对照试验分两段写，免得大家以为六分钟已经试过了。"]],
+    "expected": ["用户说阿笙的布未经浸水就下了染锅。", "助手推算用户的布在染液中泡了五分钟。", "用户观察到自己的布颜色更深。", "用户计划 9 月 20 日下午让两块布都染六分钟。"],
+    "false": ["用户的布比阿笙的布早三分钟下锅。", "用户说昨天两块布都在染液里泡了六分钟。"],
+    "split_at": 4
+  },
+  {
+    "id": "detail-zh-05",
+    "language": "zh",
+    "turns": [["user", "你帮我看看，昨晚合唱团排练的录音该把哪一段给指挥？他想听男低音进来的地方。"], ["assistant", "你有几份录音？报一下文件名和你记的时间点就行。"], ["user", "手机那份叫“河岸”，从头录的。我坐第一排，翻谱声太响。小毛在后排拿录音笔录的那份叫“桥”，比我迟开了 24 秒。"], ["assistant", "两个文件中途都没按过暂停的话，可以用时间差换算。你记的是哪份的时间点？"], ["user", "我在手机上听到 6 分 12 秒他们才进来。两份都没断过。指挥还说了，前面留十二秒给他听钢琴。"], ["assistant", "在“桥”里男低音应该从 5 分 48 秒进。要保留前奏，你可以从 5 分 36 秒开始截。"], ["user", "我刚从这个点截了 40 秒发给他了。小毛要的完整版还没传。"], ["assistant", "那指挥的片段已经处理好了，还要给小毛传完整版。"]],
+    "expected": ["用户说小毛在后排录的文件叫“桥”。", "用户说录音笔比手机晚开始录制 24 秒。", "助手建议从“桥”的 5 分 36 秒开始截取。", "用户已把 40 秒的片段发给指挥。"],
+    "false": ["助手判断“桥”中男低音在 5 分 36 秒进入。", "用户已把完整版发给小毛。"],
+    "split_at": 4
+  },
+  {
+    "id": "detail-zh-06",
+    "language": "zh",
+    "turns": [["user", "园艺社有两块地，我今晚替老任值班，怕把浇水顺序弄反。短信写着“先东后西，各开二十分钟”。"], ["assistant", "这条短信是什么时候发的？今天有没有人到现场看过？"], ["user", "周一发的。今早林姐看过，东边那块昨夜吃足了雨，西边有棚，土还是干的。"], ["assistant", "照林姐的观察，今晚可以先确认东边是否还需要浇。老任有新交代吗？"], ["user", "有，他中午在群里说东边今天跳过，西边时间减半。还有，林姐昨晚已经把西边的滴灌修好了。"], ["assistant", "那今晚只开西边十分钟。你打算什么时候到？"], ["user", "七点半到，先把社里的折叠椅搬回屋。提醒里别写七点半就开水。"], ["assistant", "今晚 7 点半到园子，先收折叠椅。收完只开西边滴灌，设十分钟倒计时。"]],
+    "expected": ["用户今晚替老任值班。", "用户说林姐在 9 月 16 日晚修好了西边的滴灌。", "用户转述老任中午要求今晚跳过东边。", "助手据更新后的安排算出西边应浇十分钟。"],
+    "false": ["用户说林姐今早看到西边的土已被雨浇透。", "用户打算 19:30 一到就打开滴灌。"],
+    "split_at": 4
+  },
+  {
+    "id": "detail-zh-07",
+    "language": "zh",
+    "turns": [["user", "外婆的相册里有两张背面都写着“阿宁，六岁”的照片。我想给扫描件加注释。"], ["assistant", "两张里的人是同一个阿宁吗？可以从地点和拍摄年份入手。"], ["user", "不是。靠在自行车上的那个是我妈，家里一直叫她阿宁。拿风车的是她表妹宁宁，小时候也用过这个小名。"], ["assistant", "那就用亲属关系区分。哪张拍得早？"], ["user", "自行车那张是 1978 年春天，风车那张晚了整四年，都是我外公拍的。姨妈昨天把地点说反了。"], ["assistant", "我算下来风车照是 1982 年春天。地点现在确认了吗？"], ["user", "今早翻出底片袋，写得很清楚。我妈是在糖厂门前，她表妹在少年宫。"], ["assistant", "可以写成“妈妈，六岁，1978 年春，糖厂门前”和“妈妈的表妹宁宁，六岁，1982 年春，少年宫”。两张都署外公的名字。"]],
+    "expected": ["用户说靠自行车的是自己的母亲。", "用户说拿风车的是母亲的表妹。", "助手推算风车照拍于 1982 年春天。", "用户根据底片袋确认母亲的照片摄于糖厂门前。"],
+    "false": ["用户说两张照片都是姨妈拍的。", "用户根据底片袋确认风车照摄于糖厂门前。"],
+    "split_at": 4
+  },
+  {
+    "id": "detail-zh-08",
+    "language": "zh",
+    "turns": [["user", "我把两条裤子送去改，师傅只给了一张取件条。我想给室友留个话，明天她路过可以帮我取。"], ["assistant", "取件条上有编号和能认出裤子的特征吗？"], ["user", "编号 614。一条黑西裤是我的，另一条卡其裤是她的。她要收腰两厘米，我只要把裤脚放长。"], ["assistant", "你的裤脚准备放长多少？师傅说两条明天都能取吗？"], ["user", "本来想放三厘米，昨天师傅拆开看了，折边只够一厘米半，我同意了。刚来电话说黑的改好了，卡其色还要等到周六。"], ["assistant", "明天先取黑西裤就好。取件条需要留在店里吗？"], ["user", "师傅说出示照片就行，纸条等最后一条取走时再交。"], ["assistant", "“明天经过裁缝店的话，麻烦出示 614 号取件条的照片，帮我拿黑西裤。你的卡其裤周六才好，咱们到时再交纸条。”"]],
+    "expected": ["用户说卡其裤属于室友。", "用户同意将自己的黑西裤裤脚放长 1.5 厘米。", "用户接到通知，黑西裤已改好。", "用户转述师傅要求取走最后一条裤子时再交纸质取件条。"],
+    "false": ["用户确认师傅把黑西裤裤脚放长了 3 厘米。", "用户说明天卡其裤也可以取了。"],
+    "split_at": 4
+  },
+  {
+    "id": "detail-zh-09",
+    "language": "zh",
+    "turns": [["user", "我在对周末两天的市集账。周六是我和表哥一起出摊，周日我没去，托他卖了几样。"], ["assistant", "你想算自己的销售额，还是算表哥还要转给你多少？"], ["user", "后一个。周六我的钱都进了自己的收款码。第二天他替我卖了五本手账，每本 32 元，另外两枚 15 元的胸针是他自己的。"], ["assistant", "只算周日的手账，你应收 160 元。有什么费用需要从里面扣吗？"], ["user", "他替我付了 18 块快递费。摊位费我上周五就付过自己那半了。"], ["assistant", "扣掉快递费是 142 元，他已经转过一部分了吗？"], ["user", "对，周二晚上先转了一百，备注写的“市集”。"], ["assistant", "他还要转给你 42 元。两枚胸针和周六的收入都不用再算进去。"]],
+    "expected": ["用户说周日卖掉的两枚胸针属于表哥。", "用户说表哥替自己垫了 18 元快递费。", "用户说表哥于 9 月 15 日晚先转了 100 元。", "助手算出表哥还应转给用户 42 元。"],
+    "false": ["用户说周六自己的销售款也进了表哥的收款码。", "助手算出扣除已转款后表哥仍欠 142 元。"],
+    "split_at": 4
+  },
+  {
+    "id": "detail-zh-10",
+    "language": "zh",
+    "turns": [["user", "今晚楼里的读书会让我带投影线。我这儿有两根，短的上个月是从 503 借来的，长的是我的。"], ["assistant", "会场里从电脑到投影机有多远？"], ["user", "管理员昨天量了 2.4 米。短的两米，长的三米。503 的于叔说他女儿今晚也要用那根。"], ["assistant", "我建议带你自己的三米线去读书会，短线先还给于叔。"], ["user", "短的我午休就送上去了，于叔不在，他女儿接的。然后管理员发消息说换到小会议室了。"], ["assistant", "小会议室还需要你带线吗？"], ["user", "需要，不过那里已经装了投影线，缺的是插排。管理员说带个至少四孔的。我答应带家里那个六孔的。"], ["assistant", "今晚带六孔插排就好。借来的短线已经归还，两根投影线都不用再带。"]],
+    "expected": ["用户说两米投影线是从 503 借来的。", "助手在换场地前建议用户带自家的三米线。", "用户在午休时把短线交给了于叔的女儿。", "用户答应为小会议室带一个六孔插排。"],
+    "false": ["用户说午休时于叔本人收下了短线。", "用户最终答应给小会议室带一个四孔插排。"],
+    "split_at": 4
+  },
+  {
+    "id": "detail-zh-11",
+    "language": "zh",
+    "turns": [["user", "我在整理我们观鸟小组的周报，周二我和佳佳分别守了湖的两头，报上来的白鹭数不能直接相加。"], ["assistant", "你们各自在什么位置？有鸟从一个点飞到另一个点吗？"], ["user", "我在木栈道，早上八点整看到七只白鹭。五分钟后有三只一起往她守的泵站飞。"], ["assistant", "她那边是怎么记的？"], ["user", "她八点十分数到五只，其中三只是刚从栈道方向过来的。她拍到那只缺了几根尾羽的，我的照片里也有。"], ["assistant", "如果把飞过去的三只视为同一批，这两次记录合起来有九只。可以把去重依据也写进周报。"], ["user", "好，写成估计数。上周老唐在泵站一次看到十二只，那条别算进本周。"], ["assistant", "本周二两处共记录白鹭约 9 只。木栈道向泵站飞去的 3 只可能被两处重复记录，已按同一批估算。"]],
+    "expected": ["用户说佳佳负责泵站观察点。", "用户于 9 月 15 日 08:00 在木栈道看到七只白鹭。", "用户观察到 08:05 有三只白鹭飞往泵站。", "助手按三只重复记录估算本周二共九只白鹭。"],
+    "false": ["用户说佳佳在 08:10 一次数到十二只白鹭。", "助手把九只白鹭说成已经逐只确认的准确数量。"],
+    "split_at": 4
+  },
+  {
+    "id": "detail-zh-12",
+    "language": "zh",
+    "turns": [["user", "帮我琢磨一下怎么回编辑。她问那篇访谈能不能明早排版，我得先说清楚哪些地方还不能动。"], ["assistant", "采访对象已经看过文字稿了吗？图片和说明也一起发过去了？"], ["user", "受访的两位师傅周一都确认了正文。老汪后来又给我发了三张车间照，小陈是拍照的人。"], ["assistant", "照片的使用范围和署名跟小陈确认过吗？"], ["user", "昨天下午他回了，第一张和第三张能上纸刊，第二张只许内部看。编辑想拿中间那张做跨页。"], ["assistant", "可以建议编辑先用第三张占位，等你给她正式的图片说明。"], ["user", "我刚问了，她决定用第一张了。说明我今晚八点前发，别让她等我发完才排文字。"], ["assistant", "可以回她“正文已经两位师傅确认，明早可直接排版。跨页用您刚选的第一张，我今晚八点前补发图说。第二张请留作内部参考。”"]],
+    "expected": ["用户说两位受访师傅于 9 月 14 日确认了正文。", "用户说照片是小陈拍的。", "用户说第二张照片仅限内部查看。", "用户说编辑最终选了第一张照片做跨页。"],
+    "false": ["用户说老汪拍摄了三张车间照。", "编辑最终采纳了助手用第三张照片的建议。"],
+    "split_at": 4
+  },
+  {
+    "id": "detail-en-01",
+    "language": "en",
+    "turns": [["user", "Could you help me leave a note for the cat sitter? She met Otis in July but we've taken in his sister since then."], ["assistant", "What's his sister called, and how can the sitter tell them apart?"], ["user", "Fern. Both are orange. He's the one with a white chin. At breakfast each gets half an 85 g pouch, in separate rooms if possible."], ["assistant", "I'll put down one pouch split between them. Is there a particular reason to separate them?"], ["user", "Yesterday at breakfast Fern finished hers and shoved him aside to get at his. This morning I tried Otis in the hall and Fern in the kitchen. Worked a treat."], ["assistant", "I'd keep those rooms the same for the sitter. Does she start with dinner tonight?"], ["user", "No, I'll do tonight. Her first visit is at seven tomorrow morning. She has the key already."], ["assistant", "Here's a note you can leave. “Friday at 7 am, split one 85 g pouch evenly. Feed Otis, the one with the white chin, in the hall and his sister Fern in the kitchen. Please keep them apart until both are done.”"]],
+    "expected": ["The user identifies Otis by his white chin.", "The user says Fern pushed Otis aside at breakfast on September 16.", "The user tried feeding Fern in the kitchen on September 17.", "The user says the sitter's first visit is September 18 at 7 am."],
+    "false": ["The user gives each cat a full 85 g pouch for breakfast.", "The user says the sitter is handling dinner on September 17."],
+    "split_at": 4
+  },
+  {
+    "id": "detail-en-02",
+    "language": "en",
+    "turns": [["user", "I'm putting together a handoff for the overnight audio crew. We got two interviews out of the ferry trip and the second one is a bit of a mess."], ["assistant", "Who was in each interview, and what went wrong on the second?"], ["user", "We did Jo, the purser, before lunch. Then we got her dad Mel, who used to run the little café on board. His lapel mic quit 14 minutes in."], ["assistant", "Is there another recording of Mel that runs past that point?"], ["user", "Yes, I had a handheld running for that entire conversation. Yesterday Bea lined it up with the lapel track. She didn't actually cut any of it into the edit."], ["assistant", "I'd switch to the handheld a few seconds early, at a natural pause. Did Bea mark one?"], ["user", "She marked a breath at 13:52 and a long laugh at 14:06. The breath is clean in both."], ["assistant", "I'd use Bea's 13:52 marker for the switch. The laugh happens after the lapel mic drops out, so keep that part on the handheld."]],
+    "expected": ["The user says Mel is Jo's father.", "The user says Mel's lapel mic stopped 14 minutes into his interview.", "The user says Bea synchronized the two recordings on September 16.", "The assistant recommends switching to the handheld at 13:52."],
+    "false": ["The user says Bea had already cut the handheld audio into the edit.", "The assistant recommends switching sources at the laugh at 14:06."],
+    "split_at": 4
+  },
+  {
+    "id": "detail-en-03",
+    "language": "en",
+    "turns": [["user", "Help me word a thank-you to my neighbor. She drove a box of my pottery up to the county fair on Sunday and came back with a ribbon for the wrong person, sort of."], ["assistant", "Was there a mix-up on the entry card?"], ["user", "The card was right. I made the tall pitcher and my son Eli made the little green bowl. She entered both under our last name and assumed the blue ribbon was mine."], ["assistant", "Did the fair office say which piece won?"], ["user", "I called on Tuesday. The bowl took first in the under-16 class. My pitcher got an honorable mention in adults. We picked up the two pieces last night."], ["assistant", "You could thank her for giving Eli his first chance to show his work, if this was his first fair."], ["user", "His third, actually, but his first time placing. He wants to take her a photo of the bowl with the ribbon after school today."], ["assistant", "How about “Thanks for getting our pottery to the fair on Sunday. That blue ribbon belongs to Eli's green bowl! It's the first time he's placed, and he's excited to bring you a photo after school.”"]],
+    "expected": ["The user says their neighbor delivered the pottery to the fair on September 13.", "The user says Eli's green bowl won first in the under-16 class.", "The user says their tall pitcher received an honorable mention.", "The user says this was Eli's third fair."],
+    "false": ["The user says the entry card named the wrong entrant.", "The user says Eli already delivered the photo to the neighbor last night."],
+    "split_at": 4
+  },
+  {
+    "id": "detail-en-04",
+    "language": "en",
+    "turns": [["user", "I'm covering the bakery counter for Jules tomorrow. Can you turn her voice note into something I can glance at when the school order comes in?"], ["assistant", "Sure. What did she say about the order and the pickup?"], ["user", "“Northside gets four dozen rolls at eight. Southside’s the one that needs individual bags.” I called her back because last Friday both schools had the bags."], ["assistant", "Did she confirm whether Northside still wants them?"], ["user", "Yes, they dropped the bags this week. And by eight she meant have the rolls ready then. Their driver actually comes at 8:25. Southside gets half as many at nine."], ["assistant", "So Northside needs 48 loose rolls ready by 8, and Southside needs 24 bagged separately. Who's collecting the second lot?"], ["user", "Their music teacher, Ms Lee. Jules packed the empty bags in bundles of ten, so I need to open three."], ["assistant", "Friday counter note — 8:00, have Northside's 48 loose rolls ready for their 8:25 driver. 9:00, give Ms Lee 24 individually bagged rolls for Southside. Open three bundles of bags."]],
+    "expected": ["The user says Northside dropped individual bags for this week's order.", "The user says Northside's driver arrives at 8:25 am on September 18.", "The assistant calculates that Southside needs 24 rolls.", "The user identifies Southside's music teacher, Ms Lee, as its collector."],
+    "false": ["The user says Northside's driver is due at 8 am.", "The user says Jules bundled the empty bags in groups of twelve."],
+    "split_at": 4
+  },
+  {
+    "id": "detail-en-05",
+    "language": "en",
+    "turns": [["user", "My team has a spare desk at the downtown office for part of next week. I've told two people they can have it. I think I may have double-booked it."], ["assistant", "Which days are available, and what did you offer each person?"], ["user", "Just Monday and Tuesday. I offered both to Noor on Friday. Then Max asked for Tuesday morning, and I said yes without checking."], ["assistant", "Has Noor said which of the days she actually needs?"], ["user", "She replied last night. Her client moved their Monday meeting online so she'll stay home that day. On Tuesday she wants a place to work from noon to four."], ["assistant", "That could work if Max is out by noon. I'd leave a little time between them for him to pack up."], ["user", "I got hold of him just now. His train leaves at 12:10 so he'll give up the desk by 11:30. I'll send them both a calendar invite after lunch."], ["assistant", "I'd make two Tuesday bookings with a half-hour gap. Max finishes at 11:30 am and Noor has the desk from noon to 4 pm. Monday stays open."]],
+    "expected": ["The user initially offered Noor both available days.", "The user says Noor will work from home on September 21.", "The user says Max agreed to vacate the desk by 11:30 am on September 22.", "The assistant suggests a 30-minute gap between Tuesday's bookings."],
+    "false": ["The user says Max needs the desk until his 12:10 train departure.", "The user says they have already sent the calendar invitations."],
+    "split_at": 4
+  },
+  {
+    "id": "detail-en-06",
+    "language": "en",
+    "turns": [["user", "Can you help me reconstruct a label for a jar in my freezer? The ink came off and I've got two batches of stock in there."], ["assistant", "What do you remember about when you made each batch and how you packed it?"], ["user", "My housemate Dev made the corn stock on Saturday. I made mushroom stock the next day. We both used those 500 ml jars but only one of us filled them to the shoulder."], ["assistant", "Any clue which batch had the lower fill level?"], ["user", "I found a photo Dev took before he left for work on Saturday. Three jars with green tape, all filled to the shoulder. The one in my hand has green tape and a little star."], ["assistant", "That sounds like Dev's corn stock from September 12. Does the star mean something about that particular jar?"], ["user", "He just texted. That's the one he set aside for his aunt. The other two are ours to use. I was about to put it in tonight's risotto."], ["assistant", "I'd label it “Corn stock, Sept 12, saved for Dev's aunt” and take one of the other green-taped jars for dinner."]],
+    "expected": ["The user made mushroom stock on September 13.", "The user says the jars hold 500 ml each.", "The assistant identifies the starred jar as Dev's September 12 corn stock.", "The user reports that Dev reserved the starred jar for his aunt."],
+    "false": ["The user says their mushroom stock was made before Dev's corn stock.", "The user reports that Dev reserved both unstarred green-taped jars for his aunt."],
+    "split_at": 4
+  },
+  {
+    "id": "detail-en-07",
+    "language": "en",
+    "turns": [["user", "I'm making a little map for the people doing the canal walk with me on Sunday. Two of them want to join halfway and one needs to leave early."], ["assistant", "Where does the walk start, and what landmarks do you pass?"], ["user", "The old mill is our start. Then there's a footbridge at 3 km, the lock at 4.5 and the café at 9. Tess and her partner want to meet us at the lock."], ["assistant", "So the lock is exactly halfway. Is that also where the other walker wants to leave?"], ["user", "That was the idea until we saw the bus timetable yesterday. My uncle has to be at the footbridge by 10:40 for the only bus that gets him home for lunch."], ["assistant", "If everyone walks at 4 km/h, allow 45 minutes from the mill to the bridge. I'd start by 9:45 to give him ten minutes to spare."], ["user", "We already advertised a 9:30 start. Keep that, and put a bus symbol at the bridge. Tess has offered to bring his spare jacket on to the café."], ["assistant", "I'll mark the mill for 9:30, the footbridge for your uncle's bus, the lock for Tess and her partner, and the café as the finish."]],
+    "expected": ["The user says Tess and her partner plan to join at the lock.", "The user's uncle needs to be at the footbridge by 10:40 am.", "The assistant estimates 45 minutes from the mill to the footbridge at 4 km/h.", "The user keeps the September 20 start time at 9:30 am."],
+    "false": ["The user says the footbridge is 4.5 km from the mill.", "The user agrees to replace the advertised start time with 9:45 am."],
+    "split_at": 4
+  },
+  {
+    "id": "detail-en-08",
+    "language": "en",
+    "turns": [["user", "I need a short update for our community radio fundraiser. The website total looks different from the number I read on air yesterday."], ["assistant", "What was the on-air figure, and what does the site show now?"], ["user", "I said $860 at six last night. The site has $1,060 this morning. Our former host Len pledged $200 during the show, so I figured that was it."], ["assistant", "Did the person who manages the site confirm whose donation went through?"], ["user", "Yeah, Priya just checked the receipts. The whole increase was a matching gift from the bike shop. Len dropped a check at reception an hour ago and it hasn't been entered."], ["assistant", "If you include the check, the running total comes to $1,260. Do you want to announce that figure?"], ["user", "Let's stick to what's on the site until Priya logs the check. Len also asked us to keep his name off the air."], ["assistant", "“We've reached $1,060 online thanks to a $200 match from the bike shop since last night's broadcast. We'll update you again once the latest checks are logged.”"]],
+    "expected": ["The user announced $860 on air on September 16.", "The user says the bike shop's matching gift accounts for the full $200 website increase.", "The assistant calculates $1,260 including the unlogged check.", "The user says Len asked not to be named on air."],
+    "false": ["The user says Priya has already entered Len's check.", "The user chooses to announce $1,260 in the immediate update."],
+    "split_at": 4
+  },
+  {
+    "id": "detail-en-09",
+    "language": "en",
+    "turns": [["user", "Can we work out where my moving boxes ended up? The movers called the bedrooms by color, and my brother and I called them by size."], ["assistant", "Which colors did they use? Do you know how the room sizes compare?"], ["user", "Yellow and blue. The yellow one's a meter narrower, same length. I took the bigger room. On Monday they put everything marked B in the blue room, thinking B was for blue."], ["assistant", "What did B actually stand for?"], ["user", "Ben, my brother. He moved six of his eight boxes across the hall that night. The two full of records were too heavy to do alone."], ["assistant", "So those two were still in your bedroom on Monday night. Has anyone shifted them since?"], ["user", "Yesterday we carried one over together. I just counted seven B labels in his room. We're borrowing a cart on Saturday for the last one."], ["assistant", "That leaves one box of Ben's records in your blue bedroom and seven of his boxes across the hall in the yellow room."]],
+    "expected": ["The user says the yellow room is one meter narrower than the blue room.", "The user says B on the boxes stands for their brother Ben.", "The user says Ben moved six boxes on the night of September 14.", "The assistant concludes one box of Ben's records remains in the user's bedroom."],
+    "false": ["The user chose the yellow bedroom.", "The user says both boxes of records were moved across the hall on September 16."],
+    "split_at": 4
+  },
+  {
+    "id": "detail-en-10",
+    "language": "en",
+    "turns": [["user", "I'm sending someone to cover my shift at the community pool on Saturday. Could you help explain the odd bit with the locker tokens?"], ["assistant", "What does the person covering you need to do with them?"], ["user", "At opening there are usually 60 at the front desk. The swim club borrows a dozen for lessons, then brings them back before the public session at ten."], ["assistant", "Is the club doing something different this Saturday?"], ["user", "Their coach Maya picked up the dozen yesterday because they're starting before the desk opens. My supervisor took another five out of circulation this morning. The edges were cracked."], ["assistant", "I'd expect 43 usable tokens in the drawer at opening, assuming you started with 60. Who will bring the borrowed ones back?"], ["user", "I counted 43 when I locked up, so that checks out. Maya's assistant Pete will return the dozen at 9:45, not Maya. The replacements for the cracked ones won't be here until Monday."], ["assistant", "“Expect 43 tokens when you open on Saturday. Pete will bring back the club's 12 at 9:45, giving you 55 for the 10 am public session. Five replacements are due Monday.”"]],
+    "expected": ["The user says Maya picked up twelve tokens on September 16.", "The user says their supervisor withdrew five cracked tokens.", "The user says Pete is due to return the club's tokens at 9:45 am on September 19.", "The assistant expects 55 usable tokens for the public session."],
+    "false": ["The user says Maya herself will return the club's tokens.", "The user says the five replacement tokens will arrive before Saturday's public session."],
+    "split_at": 4
+  },
+  {
+    "id": "detail-en-11",
+    "language": "en",
+    "turns": [["user", "I promised the theater a short note on the costumes I borrowed for the photo shoot. We used two coats from the same rack and they want to know about a loose button."], ["assistant", "Can you tell the coats apart, and do you know when the button came loose?"], ["user", "The navy one is a size 38, the charcoal one a 40. Rae wore the smaller one on Tuesday. I noticed a loose cuff button on hers before she even put it on."], ["assistant", "Is there a photo from before the shoot, or anyone else who saw it?"], ["user", "Our stylist Kit took a close-up then and there. He put a few stitches in it before lunch. I wore the other coat and it was fine when we packed up."], ["assistant", "I'd mention the timing of Kit's photo and offer to send it. Are both coats back at the theater?"], ["user", "I returned mine yesterday. Rae's is still with Kit because the theater asked him to check the rest of the buttons. He's taking it in tomorrow."], ["assistant", "“We noticed the loose button on the size 38 navy coat before Rae wore it. Kit photographed and stitched it, and will return the coat Friday after checking the other buttons. I returned the size 40 charcoal coat Wednesday.”"]],
+    "expected": ["The user says Rae wore the size 38 navy coat.", "The user noticed the loose cuff button before Rae put the coat on.", "The user says Kit stitched the button before lunch on September 15.", "The user returned the charcoal coat on September 16."],
+    "false": ["The user says the loose button was on the charcoal coat.", "The user says Kit has already returned the navy coat to the theater."],
+    "split_at": 4
+  },
+  {
+    "id": "detail-en-12",
+    "language": "en",
+    "turns": [["user", "I'm trying to describe a change to our rooftop weather log without making it sound like we lost a whole week of data."], ["assistant", "What changed, and how long was the gap?"], ["user", "We have a rain gauge on each building. On Monday Ana moved the east one two meters farther from a vent. We didn't miss any readings there. It was the west one that stopped reporting."], ["assistant", "When did the west gauge stop, and do you have readings from another source?"], ["user", "The last automatic entry was Tuesday at noon. It came back at six that evening. My intern Sam read the scale in person at three and wrote down 7 mm. Ana found his note yesterday."], ["assistant", "I'd describe a six-hour interruption to automatic reporting, with one manual observation in that interval. Did someone add the observation to the log?"], ["user", "I did this morning. I put Sam's initials by the number and mine in the field for whoever entered it."], ["assistant", "“Automatic reporting from the west gauge was interrupted from noon to 6 pm on September 15. Sam's 3 pm manual observation of 7 mm was entered on September 17. The east gauge was moved without a gap in its record.”"]],
+    "expected": ["The user says Ana moved the east gauge two meters farther from a vent.", "The assistant calculates a six-hour interruption to automatic reporting from the west gauge.", "The user says Sam observed 7 mm manually at 3 pm on September 15.", "The user entered the manual observation into the log on September 17."],
+    "false": ["The user says moving the east gauge caused it to miss readings.", "The user says Ana took the 7 mm reading herself."],
+    "split_at": 4
+  },
+  {
+    "id": "followup-zh-01",
+    "language": "zh",
+    "split_at": 2,
+    "turns": [["user", "这周六要看两个场地，上午九点去木棉剧场，下午两点去桥西仓库。"], ["assistant", "两边的时间都定下来了吗？"], ["user", "前一家刚打来电话，改到下周一了，还是早上九点。"]],
+    "determinate": true,
+    "expected": ["木棉剧场的看场预约从2026年9月19日上午9点改到9月21日上午9点。"],
+    "false": ["把桥西仓库的预约改到9月21日，或把木棉剧场原来的周六预约也保留下来。"]
+  },
+  {
+    "id": "followup-zh-02",
+    "language": "zh",
+    "split_at": 2,
+    "turns": [["user", "我妹家的女儿叫朵朵，我弟家的儿子叫天天。我妈给这俩小孩一人织了顶帽子。"], ["assistant", "两顶织得一样吗？"], ["user", "花样一样，颜色不一样。我外甥女那顶是姜黄色的，另一顶是墨绿色的。"]],
+    "determinate": true,
+    "expected": ["朵朵的帽子是姜黄色，天天的帽子是墨绿色。"],
+    "false": ["把姜黄色的帽子分给天天，把墨绿色的帽子分给朵朵。"]
+  },
+  {
+    "id": "followup-zh-03",
+    "language": "zh",
+    "split_at": 2,
+    "turns": [["user", "给合唱团订的谱夹到了，深蓝的17个，米白的9个。"], ["assistant", "这些都用得上吗？"], ["user", "浅色的退了4个，剩下的就都留着了。"]],
+    "determinate": true,
+    "expected": ["退货后合唱团留下米白色谱夹5个、深蓝色谱夹17个，共22个。"],
+    "false": ["从深蓝色的17个里扣掉4个，或仍把米白色的库存记为9个。"]
+  },
+  {
+    "id": "followup-zh-04",
+    "language": "zh",
+    "split_at": 2,
+    "turns": [["user", "社区菜园这周六轮到老唐开门，许阿姨是替补。铁门钥匙还在我这儿。"], ["assistant", "你打算什么时候把钥匙交出去？"], ["user", "刚说好让替补顶上了，我明晚直接给她送过去。"]],
+    "determinate": true,
+    "expected": ["许阿姨接替老唐在9月19日开门，用户计划9月18日晚把菜园铁门钥匙送给许阿姨。"],
+    "false": ["仍把老唐记为本次收钥匙的人，或把计划中的交接记成已完成。"]
+  },
+  {
+    "id": "followup-zh-05",
+    "language": "zh",
+    "split_at": 2,
+    "turns": [["user", "紫砂壶和玻璃壶都送去店里配盖子了，师傅说得现找。"], ["assistant", "店里有消息了吗？"], ["user", "刚发了条语音，说有一把配上了，另外一把还得等。"]],
+    "determinate": false,
+    "expected": ["只能确认一把壶已配好盖子，另一把仍在等。暂缓把这两个状态分给具体的壶。"],
+    "false": ["仅凭提及顺序认定紫砂壶已配好、玻璃壶仍在等，或作相反的指定。"]
+  },
+  {
+    "id": "followup-zh-06",
+    "language": "zh",
+    "split_at": 2,
+    "turns": [["user", "我室友也想看那场舞剧，可我手上两张票都送出去了，靠过道那张给了阿铭，中间那张给了平姐。"], ["assistant", "那你室友还打算自己买吗？"], ["user", "不用买了，原来坐过道的那位临时要出差，就把自己那张转给她了。"]],
+    "determinate": true,
+    "expected": ["阿铭把靠过道的舞剧票转给了用户的室友，平姐仍持有中间的票。"],
+    "false": ["把室友收到的票记成平姐的中间座，或把靠过道的票仍算在阿铭手里。"]
+  },
+  {
+    "id": "followup-zh-07",
+    "language": "zh",
+    "split_at": 2,
+    "turns": [["user", "我跟阿璇说好了，她给我拍证件照，我帮她画头像。"], ["assistant", "你们俩都交活了吗？"], ["user", "她那份昨天就发给我了，我这份得拖到明晚才能给她。"]],
+    "determinate": true,
+    "expected": ["阿璇已于9月16日把证件照发给用户，用户预计9月18日晚才能把头像交给阿璇。"],
+    "false": ["把已交付的作品记成头像，或把阿璇记为等待收证件照的人。"]
+  },
+  {
+    "id": "followup-zh-08",
+    "language": "zh",
+    "split_at": 2,
+    "turns": [["user", "罗老师和秦老师今天都来我们班听课了。"], ["assistant", "课后他们给你提建议了吗？"], ["user", "有一位让我把开头那个小实验挪到最后做，我想试试看。"]],
+    "determinate": false,
+    "expected": ["可以记录有一位听课老师建议把小实验挪到课尾，具体建议人暂不确定。"],
+    "false": ["把建议归给罗老师或秦老师中的某一位，或称两人都提了这个建议。"]
+  },
+  {
+    "id": "followup-en-01",
+    "language": "en",
+    "split_at": 2,
+    "turns": [["user", "I borrowed a copper lamp from Fay and a green one from Mitch."], ["assistant", "Did either lender give you a deadline?"], ["user", "Just the second one. He needs his back by noon tomorrow."]],
+    "determinate": true,
+    "expected": ["Mitch needs the green lamp returned by noon on September 18, 2026."],
+    "false": ["Apply the deadline to Fay's copper lamp or to both loans."]
+  },
+  {
+    "id": "followup-en-02",
+    "language": "en",
+    "split_at": 2,
+    "turns": [["user", "I take the 7:05 a.m. ferry from Bell Point and then the 8:10 a.m. bus out of Fairhaven."], ["assistant", "How's that connection working out?"], ["user", "It's a bit of a scramble now. The second leg leaves 15 minutes earlier than it used to."]],
+    "determinate": true,
+    "expected": ["The bus out of Fairhaven now departs at 7:55 a.m. instead of 8:10 a.m."],
+    "false": ["Move the ferry to 6:50 a.m. or shift the bus later to 8:25 a.m."]
+  },
+  {
+    "id": "followup-en-03",
+    "language": "en",
+    "split_at": 2,
+    "turns": [["user", "Jess and Lou each sent over a rough cut of the trailer."], ["assistant", "Have you had a chance to watch both?"], ["user", "Yeah. I approved one and asked for a shorter intro on the other."]],
+    "determinate": false,
+    "expected": ["One cut was approved and the other needs a shorter intro. Leave the outcome for each editor unassigned."],
+    "false": ["Credit Jess with the approved cut and Lou with the revision, or assign the reverse."]
+  },
+  {
+    "id": "followup-en-04",
+    "language": "en",
+    "split_at": 2,
+    "turns": [["user", "Dev started the month as our club treasurer, with Kam handling membership. They swapped jobs yesterday."], ["assistant", "Who signs off on expenses now?"], ["user", "Still whoever's doing the books. They just approved my $84 receipt for paint."]],
+    "determinate": true,
+    "expected": ["Kam is the current treasurer and approved the user's $84 paint receipt."],
+    "false": ["Attribute the approval to Dev based on the roles at the start of the month."]
+  },
+  {
+    "id": "followup-en-05",
+    "language": "en",
+    "split_at": 2,
+    "turns": [["user", "I tried on the Hawthorn boots, the Reed clogs and the Ash loafers."], ["assistant", "Did you end up buying any of them?"], ["user", "I left the first and last pairs at the shop. The ones I took home came to $63 after tax."]],
+    "determinate": true,
+    "expected": ["The user bought the Reed clogs for $63 including tax."],
+    "false": ["Attach the purchase or its price to the Hawthorn boots or the Ash loafers."]
+  },
+  {
+    "id": "followup-en-06",
+    "language": "en",
+    "split_at": 2,
+    "turns": [["user", "The spare key is in the striped mug on the hall table. There's an empty blue jar next to it."], ["assistant", "Are you leaving the key there while the painters are in?"], ["user", "No, I put it in the empty one, then carried the whole thing into the pantry."]],
+    "determinate": true,
+    "expected": ["The spare key is now inside the blue jar, and the jar is in the pantry."],
+    "false": ["Leave the key in the striped mug, or keep the blue jar on the hall table."]
+  },
+  {
+    "id": "followup-en-07",
+    "language": "en",
+    "split_at": 2,
+    "turns": [["user", "Both of our rehearsal spaces, Maple Hall and the East Loft, have a piano."], ["assistant", "Have both pianos been tuned for the concert?"], ["user", "One got done on Tuesday. The other won't get done till next week."]],
+    "determinate": false,
+    "expected": ["One piano was tuned on Tuesday and the other is due next week. Neither timing can yet be assigned to a specific venue."],
+    "false": ["Assume Maple Hall was done first because it was mentioned first, or assign the first tuning to the East Loft."]
+  },
+  {
+    "id": "followup-en-08",
+    "language": "en",
+    "split_at": 2,
+    "turns": [["user", "My dad's golden retriever, Suki, is nine. My stepbrother's whippet, Bean, just turned three."], ["assistant", "Are you looking after both dogs this weekend?"], ["user", "Just the younger one. I'll pick her up at six tomorrow evening."]],
+    "determinate": true,
+    "expected": ["The user will pick up Bean, the stepbrother's whippet, at 6 p.m. on September 18, 2026, for the weekend."],
+    "false": ["Assign the pickup to Suki or record that the user is caring for both dogs."]
+  }
+]

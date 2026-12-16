@@ -1,0 +1,161 @@
+"""Recent derived facts for resolving references while writing a conversation.
+
+These are hints, never quotations or evidence for a new statement. Only the
+caller sees card IDs. A selected hint must be revalidated before publication.
+"""
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+
+from .grounding import validated_time
+from .input_pipeline import estimate_tokens
+from .sources import capture_horizon
+from .schema import (CARD_COLUMNS, MemoryCard, Session, canonical_predicate,
+                     card_fact_key, legacy_tombstone_match)
+from .timebase import parse_day
+
+
+# Exclude display text, which may contain an old excerpt in a migrated space.
+_FIELDS = ",".join("''" if name == "content" else "c." + name for name in CARD_COLUMNS)
+
+
+def carried_entities(atom, episode, context):
+    """Identify complete entity labels imported from old facts without a handle.
+
+    This only recovers provenance. Never copy a missing value into the claim.
+    A shared word, a numeric coincidence or an entity named anew is insufficient.
+    """
+    def tokens(value):
+        value = unicodedata.normalize("NFKC", value).casefold()
+        value = re.sub(r"([\u3400-\u9fff])", r" \1 ", value)
+        return " " + " ".join(re.findall(r"\w+", value)) + " "
+
+    claim = "\n".join(tokens(atom.get(k) or "") for k in ("subject", "object", "condition"))
+    source = "\n".join(tokens(s.text) for s in [*episode.context_spans, *episode.spans])
+    for pair in context:
+        fact = json.loads(pair[1])
+        labels = [fact["value"].partition("|")[0], fact["subject"]]
+        for label in labels:
+            name = tokens(label)
+            if (name.strip() in {"user", "assistant"} or sum(c.isalpha() for c in name) < 2
+                    or name in source or name not in claim):
+                continue
+            yield name, pair
+
+
+def _tombstoned(conn, card, observed):
+    """Mirror the write barrier without mutating its replay counters."""
+    predicate = canonical_predicate(card.predicate)
+    keys = (card_fact_key(card), card_fact_key(card, legacy=True))
+    rows = conn.execute(
+        "SELECT fact_key,forgotten_date,value FROM forget_tombstones WHERE fact_key IN (?,?)"
+        " OR (match_version=1 AND predicate=? AND subject=? AND scope=? AND assertion_type=? AND condition=?)",
+        (*keys, predicate, card.subject, card.scope, card.assertion_type, card.condition))
+    for key, day, value in rows:
+        if key in keys or legacy_tombstone_match(predicate, value, card.value):
+            cutoff = parse_day(day)
+            if cutoff is None or observed <= cutoff:
+                return True
+    return False
+
+
+def _speaker(conn, card, conversation, horizon, cutoff):
+    # Check every dependency, including supporting turns. A surviving primary
+    # offset cannot make a forgotten or amended antecedent safe to reuse.
+    refs = conn.execute(
+        "SELECT m.session_id,m.turn_index,m.role,r.rowid,r.conversation_id,r.date,"
+        " json_extract(r.message_ids,'$['||m.turn_index||']')=m.message_id"
+        " AND m.conversation_id=r.conversation_id AND m.date=r.date,"
+        " EXISTS (SELECT 1 FROM source_forget_barriers b WHERE b.message_id=s.message_id),"
+        " e.quote_start>=s.start AND e.quote_end<=s.end AND e.quote_start<e.quote_end"
+        " FROM memory_evidence e LEFT JOIN source_spans s USING(source_id)"
+        " LEFT JOIN source_messages m USING(message_id)"
+        " LEFT JOIN source_heads h ON h.session_id=m.session_id"
+        " LEFT JOIN source_revisions r ON r.revision_id=h.revision_id AND r.session_id=h.session_id"
+        " WHERE e.card_id=?", (card.id,))
+    speaker = None
+    for sid, turn, role, row, conv, day, current, blocked, valid in refs:
+        # Repetitions can add offsets to an existing card. They are valid
+        # only when those repetitions also precede the target write.
+        if (not current or not valid or blocked or conv != conversation
+                or (horizon is not None and row >= horizon)
+                or day > cutoff or role not in {"user", "assistant"}):
+            return None
+        if sid == card.session_id and turn == card.turn_start:
+            speaker = role
+    return speaker
+
+
+def _render(card, speaker, cutoff):
+    data = dict(day=card.observed_at, speaker=speaker, subject=card.subject,
+                predicate=card.predicate, value=card.value)
+    if card.scope != "personal":
+        data["scope"] = card.scope
+    if card.assertion_type != "fact":
+        data["assertion"] = card.assertion_type
+    if card.condition:
+        data["condition"] = card.condition
+    if card.event_time:
+        time, precision = validated_time(card.event_time, card.time_precision)
+        if not time or (time > cutoff[:len(time)] and card.assertion_type not in ("plan", "conditional")):
+            return ""
+        data.update(time=time, precision=precision)
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+def recent_facts(store, session: Session, *, max_tokens: int = 360) -> list[tuple[str, str]]:
+    """Return bounded (card ID, JSON line) pairs, oldest first, with no raw text.
+
+    A date alone cannot order retries on the same day. Once the target exists,
+    freeze the horizon at its first capture, even if it has since been edited.
+    """
+    cutoff = parse_day(session.date)
+    if not (session.conversation_id or "").strip() or not cutoff or max_tokens <= 0:
+        return []
+    with store.read_snapshot():
+        conn = store.conn
+        horizon = capture_horizon(conn, session)
+        # Separate bounded pools keep a long series of suggestions from
+        # pushing the user's most recent subject out of the candidate set.
+        query = (
+            f"SELECT r.date,r.rowid,c.turn_start,c.rowid,{_FIELDS} FROM source_revisions r"
+            " JOIN source_heads h USING(revision_id,session_id) JOIN cards c ON c.session_id=h.session_id"
+            " WHERE r.conversation_id=? AND r.session_id<>? AND r.date<=? AND (? IS NULL OR r.rowid<?)"
+            " AND c.kind IN ('atom','profile','fact','note') AND c.forget_request_id IS NULL"
+            " AND c.subject<>'' AND c.predicate<>'' AND c.value<>'' AND c.assertion_type<>'unresolved'"
+            " AND (c.assertion_type='assistant_statement')=?"
+            " ORDER BY r.date DESC,r.rowid DESC,c.turn_start DESC,c.rowid DESC LIMIT 16")
+        params = (session.conversation_id, session.session_id, cutoff.isoformat(), horizon, horizon)
+        candidates = [row for assistant in (False, True) for row in conn.execute(query, (*params, assistant))]
+        options = []
+        seen = set()
+        for day, _, _, _, *fields in sorted(candidates, reverse=True):
+            card = MemoryCard.from_row(fields)
+            observed = parse_day(card.observed_at)
+            if (not observed or observed > cutoff or observed != parse_day(day)
+                    or (card.valid_from and not parse_day(card.valid_from))
+                    or not card.active_at(cutoff) or card.current_status(cutoff.isoformat()) != "active"
+                    or _tombstoned(conn, card, observed)):
+                continue
+            speaker = _speaker(conn, card, session.conversation_id, horizon, cutoff.isoformat())
+            if not speaker:
+                continue
+            line = _render(card, speaker, cutoff.isoformat())
+            if not line or line in seen:
+                continue
+            cost = estimate_tokens(line + "\n")
+            if cost > max_tokens:
+                continue  # Never split an attribute or its qualifier.
+            seen.add(line)
+            options.append((card.id, line, speaker, cost))
+    # Reserve one complete user fact, then fill newest first and return
+    # chronological order. No preference is given to a particular topic.
+    first_user = next((cid for cid, _, role, _ in options if role == "user"), None)
+    chosen = set()
+    for cid, _, _, cost in sorted(options, key=lambda entry: entry[0] != first_user):
+        if cost <= max_tokens:
+            chosen.add(cid)
+            max_tokens -= cost
+    return [(cid, line) for cid, line, _, _ in reversed(options) if cid in chosen]

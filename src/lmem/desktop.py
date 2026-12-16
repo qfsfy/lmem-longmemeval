@@ -636,7 +636,7 @@ class State:
             memory = self._started_memory()
             plan = memory.forget(request, request_type, dry_run=True)
             plan.pop("request", None)
-            for item in plan.get("selected", []):
+            for item in (*plan.get("selected", []), *plan.get("dependents", [])):
                 item.pop("evidence_span", None)
                 card = memory.store.get(item["id"])
                 if card and card.kind != "source_excerpt":

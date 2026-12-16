@@ -517,8 +517,15 @@ class InteractiveMemory:
 
     def _extract_session(self, backend, config, session, capture_episode, episodes=None):
         """Use the same update and evidence policies for foreground, backup and replay."""
+        # A saved conversation may outlive every message in its source buffer.
+        # Do not supplement a live overlap with a second copy of its facts.
+        facts = ()
+        if session.conversation_id and not session.context_spans and not session.context:
+            from lmem.memory.fact_context import recent_facts
+            facts = recent_facts(self.store, session)
         return extract_atoms_with_status(
             backend, config, session, fast_fail=True, retry_empty=False,
+            fact_context=facts,
             context_lookup=self._lookup_update_history,
             update_slot_lookup=self._lookup_update_slot if self.semantic_updates else None,
             prior_states=self._prior_states if self.contrastive_updates else None,

@@ -302,13 +302,19 @@ class ForgetService:
                     "confidence": round(confidence, 3),
                     "reason_code": reason_code or "low_confidence",
                     "candidates": [c.id for c in candidates][:50]}
-        if len(selected) > self.max_plan_targets:
+        # Derived effects are disclosed separately. They have no direct quote
+        # from the forget request and cannot be approved as independent targets.
+        sel_sorted = sorted(selected, key=lambda s: s.id)
+        sel_ids = [s.id for s in sel_sorted]
+        dependencies = self.store.fact_dependents(sel_ids)
+        extra = [cid for cid in dependencies if cid not in sel_ids]
+        if len(selected) + len(extra) > self.max_plan_targets:
             rid = self.store.insert_forget_request_status(
                 request, request_type, "rejected_too_many",
                 [c.id for c in candidates], [s.id for s in selected])
             return {"status": "no_match", "request_id": rid,
                     "reason_code": "too_many_targets",
-                    "n_selected": len(selected), "confidence": round(confidence, 3)}
+                    "n_selected": len(selected) + len(extra), "confidence": round(confidence, 3)}
         # 目标全部已 forgotten → already_forgotten（幂等，卡片零状态变更，仅追加尝试审计）
         fresh = [s for s in selected
                  if (self.store.get(s.id) is not None
@@ -320,13 +326,12 @@ class ForgetService:
             return {"status": "already_forgotten", "request_id": rid,
                     "confidence": round(confidence, 3), "n_selected": len(selected)}
 
-        sel_sorted = sorted(selected, key=lambda s: s.id)
-        sel_ids = [s.id for s in sel_sorted]
         request_id = "fr-" + secrets.token_hex(8)         # 计划期即定，审计链闭合
-        plan_hash = hashlib.sha256(
-            canonical_json({"request_sha256": hashlib.sha256(
-                request.encode("utf-8")).hexdigest(),
-                "selected": sel_ids, "request_id": request_id}).encode("utf-8")).hexdigest()
+        scope = {"request_sha256": hashlib.sha256(request.encode("utf-8")).hexdigest(),
+                 "selected": sel_ids, "request_id": request_id}
+        if dependencies:
+            scope["dependencies"] = dependencies
+        plan_hash = hashlib.sha256(canonical_json(scope).encode("utf-8")).hexdigest()
         token = secrets.token_hex(16)                     # 128 位
         plan = {
             "plan_hash": plan_hash,
@@ -335,6 +340,7 @@ class ForgetService:
             "request_type": request_type,
             "candidates": [c.id for c in candidates],
             "selected": sel_ids,
+            "dependencies": dependencies,
             "spans": {s.id: s.evidence_span for s in sel_sorted},
             "confidence": confidence,
             "token_hash": hashlib.sha256(token.encode("utf-8")).hexdigest(),
@@ -355,7 +361,7 @@ class ForgetService:
         with self._plan_lock:
             self._plans[token] = plan
 
-        auto = (not dry_run and confidence >= self.scope_confidence_auto
+        auto = (not dry_run and not extra and confidence >= self.scope_confidence_auto
                 and 1 <= len(sel_ids) <= self.max_auto_targets
                 and not is_broad_request(request))
         if auto:
@@ -370,6 +376,13 @@ class ForgetService:
                "n_candidates": len(candidates),
                "approval_hash": approval_hash(plan_hash, sel_ids),
                "expires_in_s": int(self.confirm_ttl_s)}
+        if dependencies:
+            out["dependent_ids"] = extra
+            out["dependents"] = [{"id": cid, "parent_ids": list(dependencies[cid]),
+                                  "status": self._card_status(cid)} for cid in extra]
+            for item in out["selected"]:
+                if item["id"] in dependencies:
+                    item["parent_ids"] = list(dependencies[item["id"]])
         return out
 
     def _card_status(self, cid: str) -> str:
@@ -408,6 +421,10 @@ class ForgetService:
         expect = approval_hash(plan["plan_hash"], approved)
         if approval is not None and approval != expect:
             return {"status": "rejected", "reason_code": "approval_hash_mismatch"}
+        expected = {cid: sorted(set(parents).intersection(approved))
+                    for cid, parents in plan["dependencies"].items() if set(parents).intersection(approved)}
+        if set(expected).intersection(plan["selected"]).difference(approved):
+            return {"status": "rejected", "reason_code": "dependent_not_approved"}
         # 执行（软失效 + 墓碑 + items + 审计），永不动 valid_to/superseded_by。
         # 复用计划期的 request_id：更新同一审计行（planned→executed）而非另造
         # 新 id 遗留孤儿行——plan_hash↔request 逐请求可追溯（design §6.3/§6.6）。
@@ -417,6 +434,12 @@ class ForgetService:
             request = self.store.get_forget_request(request_id)
             if request is None or request["status"] != "planned":
                 return {"status": "rejected", "reason_code": "unknown_token"}
+            # Under the same write lock as apply_forget, never expand a plan
+            # to include information added after the user saw the preview.
+            if self.store.fact_dependents(approved) != expected:
+                self.store.update_forget_request(request_id, "rejected", "dependencies_changed")
+                self.store.mark_plan(plan["plan_hash"], "rejected")
+                return {"status": "rejected", "reason_code": "dependencies_changed"}
             result = self.store.apply_forget(request_id, approved, items, today_iso())
             self.store.update_forget_request(request_id, "executed")
             self.store.mark_plan(plan["plan_hash"], "executed", expect)

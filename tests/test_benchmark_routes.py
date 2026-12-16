@@ -55,6 +55,35 @@ def test_probe_uses_local_by_default_and_explicit_plan(config, tmp_path, monkeyp
     assert "secret" not in output.read_text(encoding="utf-8")
 
 
+def test_split_probe_never_sends_the_gold_or_first_transcript(config, tmp_path, monkeypatch):
+    from lmem.llm.client import Completion
+
+    seen = []
+
+    def reply(self, *, schema, user, **kwargs):
+        seen.append(user)
+        record = dict(predicate="rental", object="Cargo bike", quote="Cargo bike") if len(seen) == 1 else (
+            dict(predicate="duration", object="Cargo bike | duration=5 days",
+                 quote="five days", antecedents=["F0"]))
+        data = schema(atoms=[dict(record, kind="event", importance=0.8, date="")])
+        return Completion(data=data, text=data.model_dump_json())
+
+    monkeypatch.setattr(probe.ObservedBackend, "complete", reply)
+    source, output = tmp_path / "case.json", tmp_path / "report.json"
+    source.write_text(json.dumps([dict(id="one", split_at=1, expected=["GOLD"], false=["WRONG"],
+                                       turns=[["user", "I rented a Cargo bike."],
+                                              ["user", "I had it for five days."]])]))
+    monkeypatch.setattr(sys, "argv", ["probe", "--cases", str(source), "--output", str(output)])
+    probe.main()
+    result = json.loads(output.read_bytes())
+    assert len(seen) == 2 and all("GOLD" not in s and "WRONG" not in s for s in seen)
+    assert "I rented" not in seen[1] and "Cargo bike" in seen[1]
+    assert result["scoring"] == "manual" and "hits" not in result
+    case, = result["cases"]
+    assert case["remaining_messages"] == 0 and case["status"] == ["ok", "ok"]
+    assert {c["session"] for c in case["facts"]} == {"step-0", "step-1"}
+
+
 def _routes(**kwargs):
     params = dict(api_key_env="ZAI_CODING_KEY", url=CODING_BASE_URL + "/",
                   judge_api_key_env=None, judge_url=None, embed_api_key_env="ZHIPU_EMBED_KEY")

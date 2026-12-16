@@ -107,10 +107,11 @@ def source_span(session: Session, turn_index: int, start: int, end: int) -> Sour
     return _source_span(session, turn_index, start, end)
 
 
-def _render_span(span: SourceSpan, context: bool = False) -> str:
+def _render_span(span: SourceSpan, context: bool = False, *, turn_handle: bool = False) -> str:
     label = "context" if context else "source"
+    position = f"id=T{span.turn_index}" if turn_handle else f"chars={span.start}:{span.end}"
     return (f"[{label}={span.source_id} role={span.role} date={span.date} "
-            f"turn={span.turn_index} chars={span.start}:{span.end}]\n{span.text}")
+            f"turn={span.turn_index} {position}]\n{span.text}")
 
 
 def render_span(span: SourceSpan, context: bool = True) -> str:
@@ -170,10 +171,10 @@ def fit_span(span: SourceSpan, budget: int, *, keep: str = "tail") -> SourceSpan
     return best
 
 
-def format_episode(episode: Episode) -> str:
+def format_episode(episode: Episode, *, turn_handles: bool = False) -> str:
     """Render complete source text with explicitly marked historical context."""
     return "\n".join([*(_render_span(s, True) for s in episode.context_spans),
-                      *(_render_span(s) for s in episode.spans)])
+                      *(_render_span(s, turn_handle=turn_handles) for s in episode.spans)])
 
 
 def episode_token_count(episode: Episode) -> int:

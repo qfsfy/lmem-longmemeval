@@ -77,6 +77,24 @@ class SourceRevisionChanged(RuntimeError):
     """The session was replaced or removed while work was in flight."""
 
 
+# Only offsets inherited through explicit fact links are one-way. Ordinary
+# supporting quotations, even from another session, retain their protection.
+_NOT_INHERITED = (
+    " AND NOT EXISTS (SELECT 1 FROM fact_dependencies d JOIN memory_evidence p"
+    " ON p.card_id=d.parent_id WHERE d.child_id=e.card_id AND p.source_id=e.source_id"
+    " AND p.quote_start=e.quote_start AND p.quote_end=e.quote_end)"
+)
+
+
+def capture_horizon(conn, session: Session) -> int | None:
+    """Same-day retries and edited sessions must not see later writes."""
+    if not session.conversation_id:
+        return None
+    return conn.execute(
+        "SELECT min(rowid) FROM source_revisions WHERE conversation_id=? AND session_id=?",
+        (session.conversation_id, session.session_id)).fetchone()[0]
+
+
 def capture_forget_barrier(conn, card, request_id: str, fact_key: str) -> None:
     """Called inside the store forget transaction; no nested transaction or commit.
 
@@ -91,9 +109,10 @@ def capture_forget_barrier(conn, card, request_id: str, fact_key: str) -> None:
         return
     mids = set()
     if {"memory_evidence", "source_spans"} <= tables:
+        direct = _NOT_INHERITED if "fact_dependencies" in tables else ""
         mids.update(r[0] for r in conn.execute(
             "SELECT s.message_id FROM memory_evidence e JOIN source_spans s"
-            " ON s.source_id=e.source_id WHERE e.card_id=?", (card.id,)))
+            " ON s.source_id=e.source_id WHERE e.card_id=?" + direct, (card.id,)))
     if not mids:
         mids.update(r[0] for r in conn.execute(
             "SELECT message_id FROM source_messages WHERE session_id=?"
@@ -175,7 +194,7 @@ class _SourceMessageFilter:
         if self.conn.execute(
             "SELECT 1 FROM memory_evidence e JOIN source_spans s ON e.source_id=s.source_id"
             " JOIN cards c ON c.id=e.card_id WHERE s.message_id=?"
-            " AND c.forget_request_id IS NOT NULL LIMIT 1", (mid,)).fetchone():
+            " AND c.forget_request_id IS NOT NULL" + _NOT_INHERITED + " LIMIT 1", (mid,)).fetchone():
             return True
         if self._prefixes is None:
             self._prefixes = self._load_prefixes()
@@ -450,6 +469,8 @@ class SourceRepository:
                     self.store.conn.execute(
                         "INSERT OR IGNORE INTO memory_evidence VALUES(?,?,?,?)",
                         (card_id, ref["source_id"], ref["start"], ref["end"]))
+                    if ref.get("evidence_kind") == "antecedent":
+                        continue
                     # Only a grounded record covering the pending quote resolves it.
                     self.store.conn.execute(
                         "UPDATE pending_inputs SET status='resolved' WHERE session_id=?"
@@ -805,18 +826,22 @@ class SourceRepository:
         if self.derived_only or self.retention_minutes == 0 or not session.conversation_id:
             return []
         with self._extraction_filter(session) as blocked:
+            # Retrying an older write must not see a later same-day reply,
+            # including one that was marked pending or subsequently backdated.
+            horizon = capture_horizon(self.store.conn, session)
+            params = (session.conversation_id, session.session_id, session.date, horizon, horizon)
             rows = self.store.conn.execute(
-                "SELECT h.session_id FROM source_heads h JOIN source_revisions r"
+                "SELECT h.session_id,r.rowid FROM source_heads h JOIN source_revisions r"
                 " ON r.revision_id=h.revision_id"
                 " WHERE r.conversation_id=? AND h.session_id<>? AND r.date<=?"
-                " ORDER BY r.date DESC,r.rowid DESC",
-                (session.conversation_id, session.session_id, session.date)).fetchall()
+                " AND (? IS NULL OR r.rowid<?)"
+                " ORDER BY r.date DESC,r.rowid DESC", params).fetchall()
             pending = self.store.conn.execute(
                 "SELECT DISTINCT p.session_id FROM pending_inputs p JOIN source_heads h"
                 " ON h.session_id=p.session_id JOIN source_revisions r ON r.revision_id=h.revision_id"
                 " WHERE r.conversation_id=? AND p.status='pending' AND p.session_id<>? AND r.date<=?"
-                " ORDER BY r.date DESC,p.rowid DESC LIMIT 2",
-                (session.conversation_id, session.session_id, session.date)).fetchall()
+                " AND (? IS NULL OR r.rowid<?)"
+                " ORDER BY r.date DESC,p.rowid DESC LIMIT 2", params).fetchall()
             ids = list(dict.fromkeys([r[0] for r in pending] + [r[0] for r in rows]))
             spans, used, count = [], 0, 0
             for sid in ids:
@@ -829,7 +854,8 @@ class SourceRepository:
                 count += 1
                 if count >= 3 or used >= 12000:
                     break
-            return sorted(spans, key=lambda s: (s.date, s.session_id, s.turn_index, s.start))
+            order = dict(rows)
+            return sorted(spans, key=lambda s: (s.date, order[s.session_id], s.turn_index, s.start))
 
     @staticmethod
     def _lookup_visible(card, day: str, cutoff) -> bool:
@@ -887,6 +913,7 @@ class SourceRepository:
                                      index_revision=index_revision))
         out, used, selected = [], 0, set()
         with self._extraction_filter(session) as blocked:
+            horizon = capture_horizon(self.store.conn, session)
             for cid in ids:
                 card = self.store.get(cid)
                 if card is None or not self._lookup_visible(card, session.date, cutoff):
@@ -905,7 +932,8 @@ class SourceRepository:
                     for sid, message_ranges in required.items():
                         revisions = self.store.conn.execute(
                             "SELECT revision_id,message_ids FROM source_revisions"
-                            " WHERE session_id=? ORDER BY rowid DESC", (sid,)).fetchall()
+                            " WHERE session_id=? AND (? IS NULL OR rowid<?)"
+                            " ORDER BY rowid DESC", (sid, horizon, horizon)).fetchall()
                         for revision_id, encoded_ids in revisions:
                             if not set(message_ranges).issubset(set(json.loads(encoded_ids))):
                                 continue
@@ -918,7 +946,8 @@ class SourceRepository:
                     needle = card.content.strip()
                     rows = self.store.conn.execute(
                         "SELECT r.revision_id,r.message_ids FROM source_heads h JOIN source_revisions r"
-                        " ON r.revision_id=h.revision_id WHERE h.session_id=?", (card.session_id,)).fetchone()
+                        " ON r.revision_id=h.revision_id WHERE h.session_id=?"
+                        " AND (? IS NULL OR r.rowid<?)", (card.session_id, horizon, horizon)).fetchone()
                     if rows and needle:
                         ranges = {}
                         for mid in json.loads(rows[1]):

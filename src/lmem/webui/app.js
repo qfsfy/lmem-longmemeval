@@ -1314,6 +1314,17 @@ function renderForgetPreview(out) {
         el('span', '', s.content || '该记忆已不可用'));
       list.append(row);
     });
+    for (const s of out.dependents || []) {
+      const row = el('div');
+      row.append(el('span', 'ef-tag', s.id), el('span', 'ef-state', '随来源一同遗忘'),
+        el('span', '', s.content || '该记忆已不可用'));
+      const update = () => {
+        row.hidden = ![...list.querySelectorAll('input[data-fid]:checked')]
+          .some(cb => s.parent_ids.includes(cb.dataset.fid));
+      };
+      list.addEventListener('change', update);
+      list.append(row);
+    }
     const acts = el('p', 'ef-actions');
     const btnC = el('button', 'ef-btn go', `确认遗忘（token 5 分钟内有效）`);
     btnC.dataset.act = 'forget-confirm';
@@ -1332,6 +1343,17 @@ function renderForgetPreview(out) {
   loadForgetAudit();
 }
 
+async function forgetApprovalHash(plan, ids) {
+  if (ids.length === plan.selected.length) return plan.approval_hash;
+  // Mirror approval_hash in memory/forget.py when only a subset is checked.
+  const encoder = new TextEncoder();
+  const digest = plan.plan_hash.match(/../g).map(byte => parseInt(byte, 16));
+  const bytes = new Uint8Array([...encoder.encode('lmem-approval-v1'), 0, ...digest,
+    ...encoder.encode(JSON.stringify([...ids].sort()))]);
+  const hash = await crypto.subtle.digest('SHA-256', bytes);
+  return [...new Uint8Array(hash)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
 async function confirmForget() {
   if (!forgetPlan) return;
   const plan = forgetPlan;
@@ -1339,10 +1361,17 @@ async function confirmForget() {
   const ids = [...document.querySelectorAll('#forget-preview input[data-fid]')]
     .filter(cb => cb.checked).map(cb => cb.dataset.fid);
   if (!ids.length) { notice('#records-notice', '请至少勾选一张卡。'); return; }
-  if (!(await uiConfirm(`在空间 ${currentSpace()} 中软失效 ${ids.length} 张记忆卡？（可从记忆库列表恢复）`, { danger: true }))) return;
+  const linked = s => s.parent_ids?.some(id => ids.includes(id));
+  if (plan.selected.some(s => !ids.includes(s.id) && linked(s))) {
+    notice('#records-notice', '请同时勾选依赖该来源的记忆卡，或取消勾选对应来源。');
+    return;
+  }
+  const extra = (plan.dependents || []).filter(linked).length;
+  const detail = extra ? `，其中 ${extra} 张依赖所选事实` : '';
+  if (!(await uiConfirm(`在空间 ${currentSpace()} 中软失效 ${ids.length + extra} 张记忆卡${detail}？（可从记忆库列表恢复）`, { danger: true }))) return;
   try {
     const out = await api('/api/forget/confirm',
-      { token: plan.token, approved_ids: ids, approval_hash: plan.approval_hash }, undefined, view);
+      { token: plan.token, approved_ids: ids, approval_hash: await forgetApprovalHash(plan, ids) }, undefined, view);
     const box = $('#forget-preview');
     box.hidden = false;
     box.replaceChildren(el('div', '',

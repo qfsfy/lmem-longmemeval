@@ -1,7 +1,7 @@
 """Probe co-occurrence in grounded fact cards locally or on an explicit Coding Plan route.
 
-Only the speaker and the co-occurrence of the supplied values are scored. This
-cannot evaluate entailment or the correctness of a generated answer.
+Only speaker and value co-occurrence can be scored mechanically. Fixtures with
+split_at produce two consecutive writes and derived cards for semantic review.
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
 
 from lmem.llm.client import OpenAICompatBackend
 from lmem.memory.schema import Session, Turn
-from lmem.runtime import FallbackConfig
+from lmem.runtime import FallbackConfig, ResilienceConfig
 from systems.config import coding_plan_config, load_env
 from systems.interactive import InteractiveMemory, LLMChoice
 
@@ -65,9 +65,26 @@ def evaluate(case, llm):
     # The expected terms are not available to the memory or its model.
     session = Session(case["id"], "2026-09-17", [Turn(*pair) for pair in case["turns"]])
     backend = ObservedBackend()
+    split = case.get("split_at")
+    options = {}
+    if split is not None:
+        options["resilience"] = ResilienceConfig(llm_timeout_s=90, operation_timeout_s=210)
     with InteractiveMemory(llm=llm, backend=backend, owns_backend=True, store_path=":memory:",
                            fallback=FallbackConfig(enabled=False), verify=False, source_recall=False,
-                           source_excerpts=False, source_retention_minutes=0) as memory:
+                           source_excerpts=False, source_retention_minutes=0, **options) as memory:
+        if split is not None:
+            statuses = []
+            for i, turns in enumerate((session.turns[:split], session.turns[split:])):
+                result = memory.ingest_session(Session(f"step-{i}", session.date, turns,
+                                                       conversation_id="test"))
+                statuses.append(result["extract_status"])
+                if memory.store.conn.execute(
+                        "SELECT 1 FROM source_messages WHERE content<>'' LIMIT 1").fetchone():
+                    raise RuntimeError("Source text survived a write")
+            facts = [{"session": c.session_id, "fact": c.content} for c in memory.store.all_cards()
+                     if memory.sources.reference_locations(c.id)]
+            return dict(id=case["id"], status=statuses, facts=facts, remaining_messages=0,
+                        usage=dict(backend.usage), protocol_sha256=sorted(backend.protocols))
         result = memory.ingest_session(session)
         cards = memory.store.all_cards()
         linked = [c for c in cards if memory.sources.reference_locations(c.id)]
@@ -99,6 +116,10 @@ def main():
     cases = json.loads(data)
     if len(set(c["id"] for c in cases)) != len(cases) or not cases:
         p.error("Cases must be non-empty and have unique IDs.")
+    split = any("split_at" in c for c in cases)
+    if split and not all(type(c.get("split_at")) is int and 0 < c["split_at"] < len(c["turns"])
+                         for c in cases):
+        p.error("Every case in a split suite must specify two non-empty groups of turns.")
     if args.coding_plan:
         load_env(ROOT / ".env")
         try:
@@ -116,14 +137,20 @@ def main():
         for result in pool.map(lambda case: evaluate(case, llm), cases):
             report["cases"].append(result)
             print(len(report["cases"]), result["id"], result["status"], flush=True)
-    checks = [hit for case in report["cases"] for hit in case["checks"]]
-    conflicts = [hit for case in report["cases"] for hit in case["conflicts"]]
-    report.update(total=len(checks), hits=sum(checks),
-                  negative_total=len(conflicts), negative_hits=sum(conflicts))
+    if split:
+        report["scoring"] = "manual"
+    else:
+        checks = [hit for case in report["cases"] for hit in case["checks"]]
+        conflicts = [hit for case in report["cases"] for hit in case["conflicts"]]
+        report.update(total=len(checks), hits=sum(checks),
+                      negative_total=len(conflicts), negative_hits=sum(conflicts))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("x", encoding="utf-8") as f:
         json.dump(report, f, indent=2, ensure_ascii=False)
         f.write("\n")
+    if split:
+        print("Review the derived facts against the separate fixture file.")
+        return
     print(f"{sum(checks)}/{len(checks)} values found together")
     if conflicts:
         print(f"{sum(conflicts)}/{len(conflicts)} negative pairs found together (review for false positives)")
