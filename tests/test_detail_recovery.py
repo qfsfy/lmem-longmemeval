@@ -110,6 +110,14 @@ def test_dense_turns_get_more_room_without_unbounded_output():
     assert budget(1, "Hello", 5000) == 5000
 
 
+def test_rich_reply_allowance_does_not_increase_compact_requests():
+    session = Session("budget", "2026-01-01", [Turn("user", "Small fact.") for _ in range(8)])
+    ep, = contextual_episodes(session)
+    dialogue = format_episode(ep, turn_handles=True)
+    assert _extraction_budget(ep, dialogue, 800) == 8 * 144
+    assert _extraction_budget(ep, dialogue, 800, detailed_events=True) == 8 * 208
+
+
 def test_retry_orders_by_capture_and_excludes_subsequent_replies():
     with MemoryStore(":memory:") as db:
         repo = SourceRepository(db)

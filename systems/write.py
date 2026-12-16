@@ -542,14 +542,17 @@ def _extract_call_once(backend, model_cfg: ModelConfig, session: Session,
     return "schema", lenient, finish, latency, len(text), True
 
 
-def _extraction_budget(episode, dialogue, configured):
+def _extraction_budget(episode, dialogue, configured, *, detailed_events: bool = False):
     """A few short, number-heavy turns can expand into many independent atoms."""
     # Allow roughly one record per turn, plus room for distinct measurements.
     # Do not charge overlap or repeated table rows as unbounded new records.
+    # Only the detailed protocol requests separate role and reply arrays.
+    # Retain the compact protocol's original allowance, even for long sessions.
+    per_span = 208 if detailed_events else 144
     allowance = 0
     for span in episode.spans:
         values = set(re.findall(r"\d+(?:[.:,]\d+)*", span.text))
-        allowance += 208 + 80 * min(5, len(values))
+        allowance += per_span + 80 * min(5, len(values))
     return max(configured, min(4096, max(800, estimate_tokens(dialogue), allowance)))
 
 
@@ -584,7 +587,8 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
         dialogue = format_episode(ep, turn_handles=True)
         spans = [*ep.context_spans, *ep.spans]
         turns_extra = [{"role": span.role, "content": span.text} for span in spans]
-        budget = _extraction_budget(ep, dialogue, getattr(model_cfg, "max_tokens", 800))
+        budget = _extraction_budget(ep, dialogue, getattr(model_cfg, "max_tokens", 800),
+                                    detailed_events=detailed_events)
         cfg = replace(model_cfg, max_tokens=budget) if model_cfg is not None else model_cfg
         try:
             stage, raw, finish, latency, length, none = _extract_call_once(
