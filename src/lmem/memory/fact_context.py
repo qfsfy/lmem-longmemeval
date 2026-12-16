@@ -116,11 +116,21 @@ def _render(card, speaker, cutoff):
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
-def recent_facts(store, session: Session, *, max_tokens: int = 360) -> list[tuple[str, str]]:
+def followup_facts(store, session: Session) -> list[tuple[str, str]]:
+    """Give a short user follow-up room for the *whole* immediately preceding reply."""
+    if (len(session.turns) == 1 and session.turns[0].role == "user"
+            and estimate_tokens(session.turns[0].content) <= 120):
+        return recent_facts(store, session, max_tokens=640, reply_reserve=280)
+    return recent_facts(store, session)
+
+
+def recent_facts(store, session: Session, *, max_tokens: int = 360,
+                 reply_reserve: int = 0) -> list[tuple[str, str]]:
     """Return bounded (card ID, JSON line) pairs, oldest first, with no raw text.
 
     A date alone cannot order retries on the same day. Once the target exists,
     freeze the horizon at its first capture, even if it has since been edited.
+    The optional reserve is inside max_tokens. Older hints cannot spend it.
     """
     cutoff = parse_day(session.date)
     if not (session.conversation_id or "").strip() or not cutoff or max_tokens <= 0:
@@ -140,9 +150,21 @@ def recent_facts(store, session: Session, *, max_tokens: int = 360) -> list[tupl
             " ORDER BY r.date DESC,r.rowid DESC,c.turn_start DESC,c.rowid DESC LIMIT 16")
         params = (session.conversation_id, session.session_id, cutoff.isoformat(), horizon, horizon)
         candidates = [row for assistant in (False, True) for row in conn.execute(query, (*params, assistant))]
+        reserve = min(max_tokens, max(0, reply_reserve))
+        ordinary = max_tokens - reserve
+        previous = None
+        if reserve:
+            # Find the actual previous turn, even if the last write produced
+            # no cards. Revision metadata has no conversation body.
+            previous = conn.execute(
+                "SELECT r.rowid,json_array_length(r.message_ids)-1 FROM source_revisions r"
+                " JOIN source_heads h USING(revision_id,session_id)"
+                " WHERE r.conversation_id=? AND r.session_id<>? AND r.date<=? AND (? IS NULL OR r.rowid<?)"
+                " ORDER BY r.date DESC,r.rowid DESC LIMIT 1", params).fetchone()
+        adjacent = set()
         options = []
         seen = set()
-        for day, _, _, _, *fields in sorted(candidates, reverse=True):
+        for day, revision, turn, _, *fields in sorted(candidates, reverse=True):
             card = MemoryCard.from_row(fields)
             observed = parse_day(card.observed_at)
             if (not observed or observed > cutoff or observed != parse_day(day)
@@ -157,16 +179,29 @@ def recent_facts(store, session: Session, *, max_tokens: int = 360) -> list[tupl
             if not line or line in seen:
                 continue
             cost = estimate_tokens(line + "\n")
-            if cost > max_tokens:
+            if (previous == (revision, turn) and speaker == "assistant"
+                    and card.event and card.event.items):
+                adjacent.add(card.id)
+            elif cost > ordinary:
                 continue  # Never split an attribute or its qualifier.
             seen.add(line)
             options.append((card.id, line, speaker, cost))
-    # Reserve one complete user fact, then fill newest first and return
-    # chronological order. No preference is given to a particular topic.
-    first_user = next((cid for cid, _, role, _ in options if role == "user"), None)
-    chosen = set()
-    for cid, _, _, cost in sorted(options, key=lambda entry: entry[0] != first_user):
-        if cost <= max_tokens:
+    # Preserve one user fact. An oversized reply must not cause an older
+    # list to occupy its place when the user refers to a choice by position.
+    first = next(((cid, cost) for cid, _, role, cost in options if role == "user"), None)
+    chosen = {first[0]} if first else set()
+    remaining = ordinary - (first[1] if first else 0)
+    reply_cost = sum(cost for cid, _, _, cost in options if cid in adjacent)
+    # Two separately extracted lists cannot be combined into one ordinal
+    # sequence. The model cannot reliably reconstruct which one came first.
+    withheld = len(adjacent) > 1 or reply_cost > remaining + reserve
+    if not withheld:
+        chosen.update(adjacent)
+        remaining = max(0, remaining - reply_cost)
+    for cid, _, role, cost in options:
+        if cid in chosen or (adjacent and role == "assistant"):
+            continue
+        if cost <= remaining:
             chosen.add(cid)
-            max_tokens -= cost
+            remaining -= cost
     return [(cid, line) for cid, line, _, _ in reversed(options) if cid in chosen]

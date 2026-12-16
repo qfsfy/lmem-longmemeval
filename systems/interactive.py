@@ -521,8 +521,8 @@ class InteractiveMemory:
         # Do not supplement a live overlap with a second copy of its facts.
         facts = ()
         if session.conversation_id and not session.context_spans and not session.context:
-            from lmem.memory.fact_context import recent_facts
-            facts = recent_facts(self.store, session)
+            from lmem.memory.fact_context import followup_facts
+            facts = followup_facts(self.store, session)
         return extract_atoms_with_status(
             backend, config, session, fast_fail=True, retry_empty=False,
             fact_context=facts,

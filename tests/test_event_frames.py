@@ -8,7 +8,8 @@ import pytest
 from lmem.config import ModelConfig
 from lmem.llm.client import Completion, MockBackend, _schema_instructions
 from lmem.memory.events import EventFrame, anchored_time, event_time
-from lmem.memory.fact_context import recent_facts
+from lmem.memory.fact_context import followup_facts, recent_facts
+from lmem.memory.input_pipeline import estimate_tokens
 from lmem.memory.schema import MemoryCard, Session, Turn, CARD_COLUMNS
 from lmem.memory.source_copy import SourceCopyGuard
 from lmem.memory.store import MemoryStore
@@ -125,20 +126,43 @@ def test_fresh_reader_can_answer_after_source_expiry_and_restart(tmp_path):
     assert "You could collect" not in prompt and "lent the North crane" not in prompt
 
 
-def test_followup_preserves_reply_boundaries_and_links_a_named_choice_after_erasure():
-    data = dict(atoms=[_event()], replies=[_reply()])
+def _pickup_options(count):
+    h = _history()
+    choices = [f"Pier {i} | opens 09:{i:02} | limit {i*3} kg | fee £{i+5}"
+               for i in range(1, count + 1)]
+    names = " ".join(f"Pier {i} opens at 09:{i:02} for parcels up to {i*3} kilograms and costs £{i+5}."
+                     for i in range(1, count + 1))
+    first = replace(h, conversation_id="desk", turns=[
+        h.turns[0], Turn("assistant", h.turns[1].content + " " + names)])
+    follow = Session("arrival", "2024-03-02", [Turn("user", "We tried the second site today.")],
+                     conversation_id="desk")
+    return first, _reply(items=_reply()["items"] + choices), follow
+
+
+@pytest.mark.parametrize("count", [0, 16])
+def test_followup_preserves_reply_boundaries_and_links_a_named_choice_after_erasure(count):
+    first, offer, follow = _pickup_options(count)
+    data = dict(atoms=[_event()], replies=[offer])
     backend = _Backend(data)
     with InteractiveMemory(LLMChoice("mock"), backend=backend, source_retention_minutes=0,
                            store_path=":memory:", source_recall=False, source_excerpts=False) as m:
-        assert m.ingest_session(replace(_history(), conversation_id="desk"))["extract_status"] == "ok"
-        follow = Session("arrival", "2024-03-02", [Turn("user", "We tried the second site today.")],
-                         conversation_id="desk")
-        facts = {cid: json.loads(line) for cid, line in recent_facts(m.store, follow)}
+        assert m.ingest_session(first)["extract_status"] == "ok"
+        hints = followup_facts(m.store, follow)
+        assert sum(estimate_tokens(line + "\n") for _, line in hints) <= 640
+        facts = {cid: json.loads(line) for cid, line in hints}
         offer_id, = [cid for cid, obj in facts.items() if obj.get("items")]
         event, = [obj for obj in facts.values() if obj.get("fields")]
         assert event["value"] == "North crane" and "duration=3 days" in event["fields"]
         assert facts[offer_id]["speaker"] == "assistant"
-        assert facts[offer_id]["items"] == _reply()["items"]
+        assert facts[offer_id]["items"] == offer["items"]
+        if count:
+            assert estimate_tokens(dict(hints)[offer_id]) > 360
+            assert offer_id not in dict(recent_facts(m.store, follow))
+            for other in (replace(follow, conversation_id="other"),
+                          replace(follow, turns=[Turn("user", "An unrelated long message. " * 60)]),
+                          replace(follow, turns=[Turn("assistant", "More options?")]),
+                          replace(follow, turns=follow.turns * 2)):
+                assert offer_id not in dict(followup_facts(m.store, other))
         assert m.store.conn.execute("SELECT count(*) FROM source_messages WHERE content<>''").fetchone()[0] == 0
         # The model carried the complete option name but omitted its F label.
         data.update(atoms=[_event(subject="user", predicate="visited", object="Hove",
@@ -149,6 +173,37 @@ def test_followup_preserves_reply_boundaries_and_links_a_named_choice_after_eras
         assert m.store.fact_dependents([offer_id]) == {child.id: [offer_id]}
         m.store.apply_forget("remove-offer", [offer_id], [], "2024-03-03")
         assert m.store.get(child.id).forgotten
+
+
+@pytest.mark.parametrize("multiple", [False, True])
+def test_oversize_or_ambiguous_lists_do_not_get_replaced_by_stale_options(multiple):
+    first, offer, follow = _pickup_options(0 if multiple else 26)
+    data = dict(atoms=[], replies=[_reply(turn=0, quote="Rye", items=["Rye", "York"])])
+    with InteractiveMemory(LLMChoice("mock"), backend=_Backend(data), source_retention_minutes=0,
+                           store_path=":memory:", source_recall=False, source_excerpts=False) as m:
+        m.ingest_session(Session("older", "2024-02-19", [Turn("assistant", "I suggest Rye or York.")],
+                                 conversation_id="desk"))
+        assert len(followup_facts(m.store, follow)) == 1
+        replies = [offer]
+        if multiple:
+            replies.append(_reply(topic="Opening hours", quote="Hove", items=["07:30", "after 11:00"]))
+        data.update(atoms=[_event()], replies=replies)
+        assert m.ingest_session(first)["extract_status"] == "ok"
+        assert len(recent_facts(m.store, follow, max_tokens=2000)) == len(replies) + 2
+        (_, line), = followup_facts(m.store, follow)
+        assert json.loads(line)["speaker"] == "user"
+
+
+def test_empty_intervening_turn_does_not_unlock_the_budget_for_an_older_reply():
+    first, offer, follow = _pickup_options(16)
+    data = dict(atoms=[_event()], replies=[offer])
+    with InteractiveMemory(LLMChoice("mock"), backend=_Backend(data), source_retention_minutes=0,
+                           store_path=":memory:", source_recall=False, source_excerpts=False) as m:
+        m.ingest_session(first)
+        assert len(followup_facts(m.store, follow)) == 2
+        data.update(atoms=[], replies=[])
+        m.ingest_session(Session("next", first.date, [Turn("user", "Thanks!")], conversation_id="desk"))
+        assert followup_facts(m.store, follow) == recent_facts(m.store, follow)
 
 
 def test_old_table_and_snapshot_remain_readable(tmp_path):

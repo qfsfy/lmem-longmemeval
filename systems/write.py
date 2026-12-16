@@ -1261,8 +1261,8 @@ class AtomStore:
         if any(a.get("_fact_dependencies") for a in atom_dicts):
             # The model ran outside the transaction. Recheck each antecedent
             # under the publish lock, including validity, revision and erasure.
-            from lmem.memory.fact_context import recent_facts
-            current = set(recent_facts(self.store, session))
+            from lmem.memory.fact_context import followup_facts
+            current = set(followup_facts(self.store, session))
             checked = []
             for atom in atom_dicts:
                 deps = atom.get("_fact_dependencies", ())
