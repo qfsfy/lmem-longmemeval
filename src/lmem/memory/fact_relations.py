@@ -77,16 +77,6 @@ def _event_date(raw, observed):
     return date(*nums)
 
 
-def calendar_day(expression: str) -> str:
-    """Allow a complete calendar date only, using the offline writer's grammar."""
-    if not re.search(r"\d{4}", expression) or not DATE_PREFIX.fullmatch(expression):
-        return ""
-    try:
-        return _event_date(expression.lower().removeprefix("on "), "").isoformat()
-    except (ValueError, OverflowError, KeyError):
-        return ""
-
-
 def event_relation(text: str, observed: str):
     """Preserve the stated date independently of the observation date."""
     match = _START.fullmatch(text)

@@ -400,7 +400,7 @@ def test_copy_check_never_removes_an_event_condition_or_a_copied_reply_topic():
     ("2020年2月29日", "2020-02-29"), ("February 28th, 2025", "2025-02-28"),
     ("2024/02/28", "2024-02-28"), ("2025-02-29", ""),
     ("2 days after graduation", ""), ("大约四天前", ""), ("每周二", ""),
-    ("two weeks", ""), ("1 month ago", ""), ("7:30", ""),
+    ("two weeks", ""), ("1 month ago", "2024-02"), ("7:30", ""),
 ])
 def test_direct_relative_dates_only(when, expected):
     frame = EventFrame.from_fields("show", [f"when={when}"])
@@ -441,6 +441,20 @@ def test_no_borrowed_temporal_anchor_from_neighboring_sentence():
 def test_proposed_date_cannot_bypass_local_evidence(when, text, quote, proposed, expected):
     frame = EventFrame.from_fields("invoice", ["when=" + when] if when else [])
     assert event_time(frame, "2024-03-01", text, quote, proposed) == expected
+
+
+def test_missing_week_recovers_a_qualifier_without_inventing_a_day_or_copying_prose():
+    history = Session("week", "2026-01-01", [
+        Turn("user", "Last week, I rented a wagon with my sister.")])
+    raw = dict(predicate="rented", object="wagon | companion=sister", kind="event",
+               importance=0.7, date="2025-12-27", quote="rented a wagon")
+    item, = _extract([raw], session=history).atoms
+    card = atom_to_card(item, history)
+    assert not card.event_time and card.time_precision == "unknown"
+    assert card.event.when == "last week" and card.event.focus == "wagon"
+    assert card.value == card.event.render() == "wagon | companion=sister | when=last week"
+    assert "I rented" not in json.dumps(asdict(card))
+    assert card.valid_from == card.observed_at == "2026-01-01"
 
 
 def test_event_date_is_not_implied_by_duration_and_observation_date():
