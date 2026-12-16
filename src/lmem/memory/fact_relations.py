@@ -54,8 +54,8 @@ _EVENTS = {
 }
 EVENT_KEYS = frozenset(_EVENTS)
 _VERBS = {word: key for key, forms in _EVENTS.items() for word in forms.split("|")}
-_MONTHS = {m.lower(): i + 1 for i, m in enumerate(
-    "January February March April May June July August September October November December".split())}
+MONTH_NAMES = tuple("january february march april may june july august september october november december".split())
+_MONTHS = {m: i + 1 for i, m in enumerate(MONTH_NAMES)}
 _DATE = (r"(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{4}年\d{1,2}月\d{1,2}[日号]|"
          r"(?:" + "|".join(_MONTHS) + r") \d{1,2}(?:st|nd|rd|th)?,? \d{4}|yesterday|today|昨天|今天|前天)")
 _START = re.compile(rf"(?:(?:on )?(?P<day>{_DATE})[,，]?\s*)?(?P<who>我们?|(?:i|we)(?= |['’]ve ))"
