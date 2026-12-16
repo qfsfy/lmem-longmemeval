@@ -275,8 +275,9 @@ def _local_time(clause: str, quote: str, reported: str) -> str:
     gap = re.sub(r"^\s*and\s+", "", clause[:m.start()] + " " + clause[m.end():])
     between = clause[clause.index(quote) + len(quote):m.start()]
     if (_INDIRECT.search(gap)
-            or re.search(r"\b(?:between|from|and|or|not)\b|n['’]t\b|或者|并非|不|没", gap)
-            or re.search(r"\b(?:for|to|by|that|which|scheduled|due)\b|计划于|的|至", between)
+            or re.search(r"\b(?:between|and|or|not)\b|n['’]t\b|或者|并非|不|没", gap)
+            or re.search(r"\b(?:from|to|by|until|for)\s*$", clause[:m.start()])
+            or re.search(r"\bfor\s+(?![£€$¥]?\s*\d)|\b(?:that|which|scheduled|due)\b|计划于|的|至", between)
             or re.match(r"(?:'s|’s|那|这)", clause[m.end():])):
         return ""
     return anchored_time(EventFrame.from_fields("event", [], m[0]), reported, clause, quote)
@@ -322,10 +323,9 @@ def event_time(frame: EventFrame, reported: str, evidence: str, quote: str, prop
             return ""
         if _INDIRECT.search(phrase):
             return ""
-    else:
-        local = _local_time(clause, unicodedata.normalize("NFKC", quote).casefold(), reported)
-        if local:
-            return local
+    local = _local_time(clause, unicodedata.normalize("NFKC", quote).casefold(), reported)
+    if local and (not phrase or local == proposed):
+        return local
     if proposed and _supports_precision(clause, proposed) and (
             not _INDIRECT.search(clause) or phrase and phrase in clause and _supports_precision(phrase, proposed)):
         return proposed
