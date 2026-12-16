@@ -378,7 +378,11 @@ def migrate_legacy_cards(store, *, archive_only: bool):
     for cid in cards.keys() | audits.keys():
         card = cards.get(cid)
         sid = card.session_id if card else ""
-        payload = json.dumps([asdict(card) if card else None, audits.get(cid, [])], ensure_ascii=False)
+        record = asdict(card) if card else None
+        if record is not None and record["event"] is None:
+            # Preserve the checksummed shape of interrupted pre-frame migrations.
+            record.pop("event")
+        payload = json.dumps([record, audits.get(cid, [])], ensure_ascii=False)
         if archive_only:
             conn.execute("INSERT OR IGNORE INTO archive.legacy_cards VALUES (?,?,?)", (cid, sid, payload))
             continue

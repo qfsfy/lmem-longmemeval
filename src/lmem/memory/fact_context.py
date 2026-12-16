@@ -37,6 +37,11 @@ def carried_entities(atom, episode, context):
     for pair in context:
         fact = json.loads(pair[1])
         labels = [fact["value"].partition("|")[0], fact["subject"]]
+        # A reply's topic is not its only entity. Keep list entries distinct
+        # when the next turn refers to one of the alternatives by position.
+        for item in fact.get("items", ()):
+            if item:
+                labels.append(re.split(r"\s+\|\s+|\s+[—–]\s+|[:：]\s*", item, maxsplit=1)[0])
         for label in labels:
             name = tokens(label)
             if (name.strip() in {"user", "assistant"} or sum(c.isalpha() for c in name) < 2
@@ -91,6 +96,12 @@ def _speaker(conn, card, conversation, horizon, cutoff):
 def _render(card, speaker, cutoff):
     data = dict(day=card.observed_at, speaker=speaker, subject=card.subject,
                 predicate=card.predicate, value=card.value)
+    if card.event:
+        data["value"] = card.event.focus
+        if card.event.items:
+            data["items"] = card.event.items
+        if card.event.arguments:
+            data["fields"] = [arg.render() for arg in card.event.arguments]
     if card.scope != "personal":
         data["scope"] = card.scope
     if card.assertion_type != "fact":

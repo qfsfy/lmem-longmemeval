@@ -960,6 +960,10 @@ class InteractiveMemory:
             warning = "；".join(filter(None, [warning,
                 f"跳过 {stats.atoms_skipped_source_copy} 条含原文的候选"]))
             level = "warning"
+        if stats.reply_items_withheld:
+            warning = "；".join(filter(None, [warning,
+                f"助手清单中有 {stats.reply_items_withheld} 项含原文，已标记为未收录"]))
+            level = "warning"
         update_info = []
         if stats.updates_pending:
             update_info.append(f"{stats.updates_pending} 条状态更新待确认，当前记忆保持原值")
@@ -1005,6 +1009,7 @@ class InteractiveMemory:
             "atoms_deduped": stats.atoms_deduped,
             "atoms_skipped_tombstone": stats.atoms_skipped_tombstone,
             "atoms_skipped_source_copy": stats.atoms_skipped_source_copy,
+            "reply_items_withheld": stats.reply_items_withheld,
             "atoms_held_for_review": stats.atoms_held_for_review,
             "atoms_withdrawn": stats.atoms_withdrawn,
             "rule_cards_added": stats.rule_cards_added,

@@ -21,6 +21,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from .events import EventFrame
+
 if TYPE_CHECKING:
     from .input_pipeline import SourceSpan
 
@@ -33,7 +35,7 @@ CARD_COLUMNS = (
     "turn_start", "turn_end", "confidence", "version", "superseded_by",
     "last_accessed", "access_count", "utility", "forget_request_id", "forgotten_at",
     "scope", "assertion_type", "time_precision", "event_time", "condition", "corrected_by",
-    "retrieval_count", "use_count", "atom_kind",
+    "retrieval_count", "use_count", "atom_kind", "event_data",
 )
 
 
@@ -213,6 +215,12 @@ class MemoryCard:
     use_count: int = 0
     # Extractor subtype. Keep kind stable for storage, deduplication and visibility.
     atom_kind: str = ""
+    event: EventFrame | None = None
+
+    def __post_init__(self):
+        # JSON exports (including asdict snapshots) contain ordinary mappings.
+        if isinstance(self.event, dict):
+            self.event = EventFrame.restore(self.event, self.value)
 
     # ------------------------------------------------------------ 状态派生
     @property
@@ -282,6 +290,7 @@ class MemoryCard:
             self.utility, self.forget_request_id, self.forgotten_at,
             self.scope, self.assertion_type, self.time_precision, self.event_time, self.condition,
             self.corrected_by, self.retrieval_count, self.use_count, self.atom_kind,
+            self.event.serialize(self.value) if self.event else "",
         )
 
     @classmethod
@@ -303,6 +312,7 @@ class MemoryCard:
             retrieval_count=(r[26] or 0) if len(r) > 26 else 0,
             use_count=(r[27] or 0) if len(r) > 27 else 0,
             atom_kind=(r[28] or "") if len(r) > 28 else "",
+            event=EventFrame.restore(r[29], r[5]) if len(r) > 29 and r[29] else None,
         )
 
     def brief(self, cite: int | None = None) -> dict:
@@ -316,6 +326,8 @@ class MemoryCard:
             "time_precision": self.time_precision, "event_time": self.event_time,
             "condition": self.condition,
         }
+        if self.event:
+            d["event"] = self.event.as_dict()
         if cite is not None:
             d["cite"] = cite
         return d

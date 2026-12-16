@@ -46,9 +46,23 @@ class SourceCopyGuard:
                         len(words) >= (12 if _CJK.search(clause) else 7) or _CLAUSE.match(clause)):
                     self.turns[len(words)].add(words)
 
-    def matches(self, atom):
+    @staticmethod
+    def _published_values(atom):
         for field in ("predicate", "object", "subject", "scope", "condition", "date", "assertion_type", "time_precision"):
-            value = _normal(atom.get(field) or "")
+            yield atom.get(field) or ""
+        # Also check short self-contained clauses after a field label. The
+        # assembled value alone can hide the beginning of a quoted sentence.
+        frame = atom.get("_event")
+        if frame:
+            yield frame["focus"]
+            for arg in frame["arguments"]:
+                yield arg["role"]
+                yield arg["value"]
+            yield from (v for v in frame["items"] if v is not None)
+
+    def matches(self, atom):
+        for part in self._published_values(atom):
+            value = _normal(part)
             words = _tokens(value)
             if _CLAUSE.match(value) and value.rstrip("。.!?！？") in self.source:
                 return True
@@ -66,3 +80,28 @@ class SourceCopyGuard:
             if any(value[i:i + _CHAR_WINDOW] in self.source for i in range(len(value) - _CHAR_WINDOW + 1)):
                 return True
         return False
+
+    def admissible_reply(self, atom):
+        """Salvage only independent list items still supported by the original anchor.
+
+        A qualifier on an event is never optional. Neither a blocked topic nor
+        a passage copied across several fields can be repaired by splitting it.
+        """
+        from .events import EventFrame
+
+        data = atom.get("_event")
+        if (atom.get("assertion_type") != "assistant_statement" or not data
+                or len(data["items"]) < 2 or not atom.get("quote")):
+            return None
+        frame = EventFrame.restore(data, atom["object"])
+        kept = tuple(v if v and not self.matches({"object": v}) else None for v in frame.items)
+        if not any(kept) or kept == frame.items:
+            return None
+        anchor = _normal(atom["quote"])
+        if not any(anchor in _normal(v) for v in (frame.focus, *kept) if v):
+            return None
+        safe = EventFrame(frame.focus, items=kept)
+        candidate = dict(atom, object=safe.render(), _event=safe.as_dict())
+        if self.matches(candidate):
+            return None
+        return candidate

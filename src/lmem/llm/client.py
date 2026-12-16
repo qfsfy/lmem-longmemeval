@@ -283,7 +283,7 @@ class OpenAICompatBackend(BaseBackend):
         client = self._client(model_cfg)
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         if schema is not None:
-            messages[0]["content"] += _schema_instructions(schema)
+            messages[0]["content"] += _schema_instructions(schema, task, system)
         kwargs: dict[str, Any] = dict(
             model=model_cfg.name,
             messages=messages,
@@ -447,7 +447,7 @@ class AnthropicMessagesBackend(BaseBackend):
         t0 = time.time()
         sys_text = system
         if schema is not None:
-            sys_text += _schema_instructions(schema)
+            sys_text += _schema_instructions(schema, task, system)
         payload = {
             "model": model,
             "max_tokens": model_cfg.max_tokens if max_tokens is None else max_tokens,
@@ -584,7 +584,7 @@ class NativeAPIBackend(BaseBackend):
         key = model_cfg.api_key() or ""
         headers = protocol_headers(self.protocol, key)
         if schema is not None:
-            system += _schema_instructions(schema)
+            system += _schema_instructions(schema, task, system)
         temp = model_cfg.temperature if temperature is None else temperature
         tokens = model_cfg.max_tokens if max_tokens is None else max_tokens
         url, payload = self._request(model_cfg, system, user, temp, tokens, schema is not None)
@@ -723,9 +723,14 @@ def _mock_forget_rewrite(schema, extra: dict):
 
 # ---------------------------------------------------------------- 工具函数
 
-def _schema_instructions(schema: Type[BaseModel]) -> str:
+def _schema_instructions(schema: Type[BaseModel], task: str = "", system: str = "") -> str:
     """Keep nested definitions so each local JSON Schema reference resolves."""
     schema_json = json.dumps(schema.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
+    # Keep the extraction instruction and its suffix in the same language.
+    # Switching languages just before a reply can translate literal evidence.
+    if task == "extract" and system.lstrip()[:1].isascii():
+        return ("\n\nReturn a JSON object conforming to this schema, without other text. "
+                "Keep all source languages unchanged.\n" + schema_json)
     return "\n\n输出要求：只输出一个符合以下 JSON Schema 的 JSON 对象，不要输出任何其他文字。\n" + schema_json
 
 

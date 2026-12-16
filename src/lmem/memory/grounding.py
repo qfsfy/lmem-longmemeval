@@ -13,7 +13,7 @@ from .schema import UPDATE_PREDICATES, canonical_predicate
 
 ASSERTIONS = {"fact", "plan", "conditional", "negated", "opinion",
               "assistant_statement", "unresolved"}
-GROUNDING_VERSION = "source-bound-turn-refs-v7"
+GROUNDING_VERSION = "source-bound-event-frames-v8"
 MAX_ATOM_OBJECT_CHARS = 2000
 MAX_ATOM_QUOTE_CHARS = 1000
 UPDATE_INTENTS = {"statement", "change", "correction", "confirmation", "uncertain"}
@@ -69,7 +69,8 @@ def validated_time(raw: str, precision: str) -> tuple[str, str]:
 def ground_atom(raw: dict, episode) -> tuple[dict | None, str]:
     """Validate offsets/role and retain semantic qualifiers, without guessing them."""
     if str(raw.get("predicate", "")).strip().lower() in {
-        "update_intent", "intent_quote", "previous_value", "previous_source_id", "source_ids", "supporting_quotes"
+        "update_intent", "intent_quote", "previous_value", "previous_source_id", "source_ids", "supporting_quotes",
+        "antecedents", "fields", "replies"
     }:
         return None, "protocol_field_as_predicate"
     obj = str(raw.get("object") or "").strip()
@@ -122,6 +123,10 @@ def ground_atom(raw: dict, episode) -> tuple[dict | None, str]:
         if roles != {"assistant"}:
             return None, "non_conversational_source"
         subject, assertion = "assistant", "assistant_statement"
+    elif assertion == "assistant_statement":
+        # A user can describe prior advice. That is not a direct observation
+        # of an assistant turn, even via the legacy atoms-only protocol.
+        return None, "wrong_reply_speaker"
     # Extra context must have its own literal quote. It may resolve a reference,
     # but can never satisfy the active-quote requirement or change its speaker.
     support = raw.get("supporting_quotes") or []

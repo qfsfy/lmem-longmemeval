@@ -102,13 +102,16 @@ def test_extractor_subtypes_survive_reopen_and_temporal_reads(tmp_path):
 def test_previous_card_schema_gains_empty_subtype_without_changing_identity(tmp_path):
     path = str(tmp_path / "previous.sqlite3")
     old = MemoryCard("atom", "visited: Seoul", predicate="visited", value="Seoul")
-    cols = CARD_COLUMNS[:-1]
-    assert CARD_COLUMNS[-1] == "atom_kind"
+    # Freeze the pre-subtype boundary even as new optional columns are appended.
+    assert CARD_COLUMNS[28:30] == ("atom_kind", "event_data")
+    cols = CARD_COLUMNS[:28]
+    row = old.to_row()[:len(cols)]
     with sqlite3.connect(path) as db:
         db.execute("CREATE TABLE cards(id TEXT PRIMARY KEY," + ",".join(cols[1:]) + ")")
-        db.execute("INSERT INTO cards VALUES(" + ",".join("?" * len(cols)) + ")", old.to_row()[:-1])
+        db.execute("INSERT INTO cards VALUES(" + ",".join("?" * len(cols)) + ")", row)
     db.close()
-    assert MemoryCard.from_row(old.to_row()[:-1]).atom_kind == ""
+    assert MemoryCard.from_row(row).atom_kind == ""
+    assert MemoryCard.from_row(row).event is None
     for _ in range(2):
         with MemoryStore(path) as store:
             restored = store.get(old.id)

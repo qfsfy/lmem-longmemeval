@@ -17,13 +17,14 @@ from dataclasses import asdict, dataclass, replace, field
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from lmem.config import ModelConfig
 from lmem.listener.paths import data_root
 from lmem.memory.schema import (UPDATE_PREDICATES, MemoryCard, Session, canonical_predicate,
                                fact_tokens, fact_value_identity, same_fact)
 from lmem.memory.store import MemoryStore
+from lmem.memory.events import EventFrame, event_time
 from lmem.memory.input_pipeline import (PIPELINE_VERSION, InputConfig, build_episodes,
                                         format_episode, estimate_tokens)
 from lmem.memory.grounding import contextual_episodes, ground_atom
@@ -136,7 +137,9 @@ class Atom(BaseModel):
     predicate: str = Field(description="normalized predicate, e.g. lives_in / traveled_to / bought / job / likes")
     object: str = Field(max_length=2000, description="object or value of the fact, e.g. Japan / Austin / software engineer")
     kind: str = Field(description="profile | event | preference | opinion | other")
-    date: str = Field(description="YYYY-MM-DD, YYYY-MM or YYYY according to evidence precision; empty if unknown")
+    when: str = ""
+    date: str = Field(description="YYYY-MM-DD, YYYY-MM or YYYY at the stated precision; empty if unknown")
+    fields: list[str] = Field(default_factory=list)
     quote: str = Field(max_length=1000, description="short verbatim quote from a NEW active span supporting this fact")
     importance: float = Field(description="0-1: how important to remember long-term")
     subject: str = Field(default="user", description="user, assistant, or a specific named related entity")
@@ -157,8 +160,27 @@ class Atom(BaseModel):
                                    description="Source ID of the old statement, also cited in supporting_quotes")
 
 
+class AnswerDigest(BaseModel):
+    """One assistant turn. Neither the role nor the assertion type is model-controlled."""
+
+    turn: int
+    topic: str
+    items: list[str]
+    quote: str
+
+    @field_validator("turn", mode="before")
+    @classmethod
+    def turn_id(cls, value):
+        if isinstance(value, str) and re.fullmatch(r"T?[0-9]{1,9}", value):
+            return int(value.removeprefix("T"))
+        if type(value) is not int or value < 0:
+            raise ValueError("Expected a turn number")
+        return value
+
+
 class AtomOut(BaseModel):
     atoms: list[Atom]
+    replies: list[AnswerDigest] = Field(default_factory=list)
 
     @classmethod
     def model_json_schema(cls, *args, **kwargs):
@@ -181,8 +203,40 @@ class ReferencedAtom(Atom):
     antecedents: list[str] = Field(default_factory=list, max_length=8)
 
 
+class ReferencedReply(AnswerDigest):
+    antecedents: list[str] = Field(default_factory=list, max_length=8)
+
+
 class ReferencedAtomOut(AtomOut):
     atoms: list[ReferencedAtom]
+    replies: list[ReferencedReply] = Field(default_factory=list)
+
+
+def _event_fields(item: dict) -> dict:
+    """Project the structured value before grounding, duplicate and copy checks."""
+    fields = item.pop("fields", [])
+    when = item.pop("when", "")
+    if (not isinstance(when, str) or not isinstance(fields, list)
+            or any(not isinstance(x, str) for x in fields)):
+        return dict(item, object="")  # Do not stringify a nested model response.
+    if (not item.get("object", "").strip()
+            or (not fields and not when.strip() and item.get("kind") != "event")
+            or item.get("kind") == "profile"
+            or canonical_predicate(item.get("predicate", "")) in UPDATE_PREDICATES):
+        return item
+    frame = EventFrame.from_fields(item["object"], fields, when)
+    return dict(item, object=frame.render(), _event=frame.as_dict())
+
+
+def _reply_atom(reply: AnswerDigest) -> dict:
+    # Use a typed turn identifier, then require an exact quote and an actual
+    # assistant span in _ground_with_context. Do not give this path state intent.
+    frame = EventFrame(reply.topic.strip(), items=tuple(x.strip() or None for x in reply.items))
+    return dict(kind="other", predicate="assistant_reply", source_ids=[f"T{reply.turn}"],
+                subject="assistant", assertion_type="assistant_statement", importance=0.6,
+                object=frame.render() if frame.focus and any(frame.items) else "",
+                quote=reply.quote, date="", antecedents=getattr(reply, "antecedents", []),
+                _event=frame.as_dict())
 
 
 def _complete_prefix(text: str) -> list[dict]:
@@ -222,8 +276,10 @@ def _complete_prefix(text: str) -> list[dict]:
                 and atom.predicate.strip() and 0 <= atom.importance <= 1
                 and canonical_predicate(atom.predicate) not in {*UPDATE_PREDICATES, "name", "birthday", "cancelled_move"}
                 and not any((atom.update_intent, atom.intent_quote, atom.previous_value, atom.previous_source_id))
-                and _literal_value(atom.object, atom.quote)):
-            recovered.append(atom.model_dump())
+                and _literal_value(atom.object, atom.quote)
+                and all(_literal_value(arg.value, atom.quote)
+                        for arg in EventFrame.from_fields(atom.object, atom.fields, atom.when).arguments)):
+            recovered.append(_event_fields(atom.model_dump()))
         if not delimiter.group().strip().startswith(","):
             break
     return recovered
@@ -238,6 +294,8 @@ def _lenient_atoms(text: str) -> list[dict] | None:
         data = json.loads(m.group(0))
     except json.JSONDecodeError:
         return None
+    if not isinstance(data, dict):
+        return None
     raw = data.get("atoms")
     if not isinstance(raw, list):
         return None
@@ -251,9 +309,11 @@ def _lenient_atoms(text: str) -> list[dict] | None:
             imp = 0.5
         # 字段别名容错：模型常见把 object 写成 value（EXTRACT_SYSTEM 语义引导所致）
         obj = a.get("object") or a.get("value") or ""
-        out.append({
+        out.append(_event_fields({
             "predicate": re.sub(r"\s+", "_", str(a.get("predicate", "")).strip().lower())[:40],
-            "object": str(obj).strip(),
+            "object": str(obj).strip() if isinstance(obj, (str, float, int)) else "",
+            "when": a.get("when", ""),
+            "fields": a.get("fields", []),
             "kind": a.get("kind", "other"),
             "date": str(a.get("date", "")).strip(),
             "quote": str(a.get("quote", "")).strip(),
@@ -271,7 +331,14 @@ def _lenient_atoms(text: str) -> list[dict] | None:
             "previous_value": a.get("previous_value", ""),
             "previous_source_id": a.get("previous_source_id", ""),
             "importance": max(0.0, min(1.0, imp)),
-        })
+        }))
+    replies = data.get("replies")
+    if isinstance(replies, list):
+        for reply in replies:
+            try:
+                out.append(_reply_atom(ReferencedReply.model_validate(reply)))
+            except ValueError:
+                continue
     return out
 
 
@@ -338,6 +405,23 @@ def _reference_instructions(chinese):
         "Quote only the NEW turn. Defer ambiguous references. Keep plans distinct from actual events.")
 
 
+def _ground_event(item, ep):
+    atom, reason = ground_atom(item, ep)
+    if atom is None or not atom.get("_event"):
+        return atom, reason
+    frame = EventFrame.restore(atom["_event"], atom["object"])
+    if frame.items:
+        return atom, reason
+    primary = [r for r in atom["source_refs"] if r["evidence_kind"] == "primary"]
+    if (len(primary) == 1 and atom["kind"] == "event" and atom["assertion_type"] != "assistant_statement"
+            and not atom.get("antecedents") and not atom.get("supporting_quotes")):
+        span = next(s for s in ep.spans if s.source_id == primary[0]["source_id"])
+        when = event_time(frame, span.date, span.text, primary[0]["quote"], atom["date"])
+        if when != atom["date"]:
+            atom.update(date=when, time_precision={0: "unknown", 4: "year", 7: "month", 10: "day"}[len(when)])
+    return atom, reason
+
+
 def _ground_with_context(item, ep, context):
     """Keep fact handles separate from literal evidence and from database IDs."""
     ids = item.get("source_ids") or []
@@ -346,7 +430,7 @@ def _ground_with_context(item, ep, context):
             or any(not isinstance(label, str) for label in labels)):
         return None, "invalid_antecedents"
     if not context and not labels:
-        return ground_atom(item, ep)
+        return _ground_event(item, ep)
     if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
         return None, "invalid_source_ids"
     handles = {f"F{i}": fact for i, fact in enumerate(context)}
@@ -356,7 +440,7 @@ def _ground_with_context(item, ep, context):
     active = [k for k in ids if k not in handles]
     if ids and not active:
         return None, "missing_active_source"
-    atom, reason = ground_atom(dict(item, source_ids=active), ep)
+    atom, reason = _ground_event(dict(item, source_ids=active), ep)
     if atom is not None:
         from lmem.memory.fact_context import carried_entities
         inferred = {}
@@ -400,8 +484,9 @@ def _extract_call_once(backend, model_cfg: ModelConfig, session: Session,
     if finish == "length":
         return "truncated", _complete_prefix(text), finish, latency, len(text), comp.data is None
     if comp.data is not None:
-        return "schema", [a.model_dump() for a in comp.data.atoms], \
-            finish, latency, len(text), False
+        records = [_event_fields(a.model_dump()) for a in comp.data.atoms]
+        records.extend(_reply_atom(r) for r in getattr(comp.data, "replies", ()))
+        return "schema", records, finish, latency, len(text), False
     if not text:
         return ("truncated" if finish == "length" else "empty_completion"), \
             [], finish, latency, 0, True
@@ -419,7 +504,7 @@ def _extraction_budget(episode, dialogue, configured):
     allowance = 0
     for span in episode.spans:
         values = set(re.findall(r"\d+(?:[.:,]\d+)*", span.text))
-        allowance += 144 + 80 * min(5, len(values))
+        allowance += 208 + 80 * min(5, len(values))
     return max(configured, min(4096, max(800, estimate_tokens(dialogue), allowance)))
 
 
@@ -680,7 +765,7 @@ def atom_to_card(a: dict, session: Session) -> MemoryCard:
         kind="profile" if a["kind"] == "profile" else "atom",
         atom_kind=a.get("kind") if a.get("kind") in ("profile", "event", "preference", "opinion", "other") else "",
         content=atom_text(a), subject=a.get("subject", "user"),
-        predicate=a["predicate"], value=a["object"],
+        predicate=a["predicate"], value=a["object"], event=a.get("_event"),
         # Knowledge availability uses observation time when event time is
         # coarse/unknown. The exact event precision remains separate.
         valid_from=_fact_start(a, session),
@@ -777,6 +862,7 @@ class AtomApplyStats:
     atoms_deduped: int = 0
     atoms_skipped_tombstone: int = 0
     atoms_skipped_source_copy: int = 0
+    reply_items_withheld: int = 0
     atoms_held_for_review: int = 0
     atoms_withdrawn: int = 0
     rule_cards_added: int = 0
@@ -1161,7 +1247,15 @@ class AtomStore:
 
         if atom_dicts:
             guard = SourceCopyGuard(session)
-            admissible = [a for a in atom_dicts if not guard.matches(a)]
+            admissible = []
+            for atom in atom_dicts:
+                if guard.matches(atom):
+                    gaps = (atom.get("_event") or {}).get("items", []).count(None)
+                    atom = guard.admissible_reply(atom)
+                    if atom is None:
+                        continue
+                    stats.reply_items_withheld += atom["_event"]["items"].count(None) - gaps
+                admissible.append(atom)
             stats.atoms_skipped_source_copy = len(atom_dicts) - len(admissible)
             atom_dicts = admissible
         if any(a.get("_fact_dependencies") for a in atom_dicts):

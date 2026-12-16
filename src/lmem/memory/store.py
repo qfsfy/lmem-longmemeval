@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS cards(
   turn_start INTEGER, turn_end INTEGER, confidence REAL, version INTEGER, superseded_by TEXT,
   last_accessed TEXT DEFAULT '', access_count INTEGER DEFAULT 0, utility REAL,
   forget_request_id TEXT, forgotten_at TEXT, corrected_by TEXT NOT NULL DEFAULT '',
-  atom_kind TEXT NOT NULL DEFAULT ''
+  atom_kind TEXT NOT NULL DEFAULT '', event_data TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS sessions(
   session_id TEXT PRIMARY KEY, date TEXT, n_turns INTEGER
@@ -133,6 +133,7 @@ _ADDED_COLUMNS = {
     "condition": "TEXT DEFAULT ''",
     "corrected_by": "TEXT NOT NULL DEFAULT ''",
     "atom_kind": "TEXT NOT NULL DEFAULT ''",
+    "event_data": "TEXT NOT NULL DEFAULT ''",
 }
 
 _SELECT_COLS = ", ".join(CARD_COLUMNS)
