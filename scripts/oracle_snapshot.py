@@ -130,6 +130,8 @@ def capture(memory, row):
             calls, atoms = [], []
             start = time.perf_counter()
             status = memory.ingest_session(session)
+            if memory.store.conn.execute("SELECT 1 FROM source_messages WHERE content<>'' LIMIT 1").fetchone():
+                raise ValueError("Source text survived snapshot ingestion")
             if status["extract_status"] == "extract_exception" or len(atoms) != status["atoms_extracted"]:
                 raise ValueError("Extraction failed or incomplete trace")
             stages.append(dict(session=session.session_id, date=session.date, turns=len(session.turns),
@@ -183,7 +185,12 @@ def restore(memory, data, cards):
             raise ValueError("Could not restore card")
     memory.store.conn.executemany("INSERT INTO atom_meta VALUES(?,?,?)", data["atom_meta"])
     memory.store.conn.commit()
-    if [asdict(c) for c in memory.store.all_cards()] != data["cards"]:
+    # JSON arrays represent both tuple and list fields. Compare the canonical
+    # wire representation, permitting only the absent event key of old cards.
+    expected = data["cards"]
+    if hasattr(MemoryCard, "event"):
+        expected = [{"event": None, **row} for row in expected]
+    if digest([asdict(c) for c in memory.store.all_cards()]) != digest(expected):
         raise ValueError("Restored store differs from checkpoint")
 
 
@@ -467,7 +474,8 @@ def _config(args, old):
             embedding.update(model=args.embed_model, endpoint_sha256=digest(normalize_base_url("openai", args.embed_url)))
         elif embedding["kind"] == "hash":
             embedding.update(model="offline-bow-sha256-v1", dimensions=128)
-        settings = dict(writer=dict(connection, capacity=400, derived_only=False, archive="memory"),
+        settings = dict(writer=dict(connection, capacity=400, derived_only=False, archive="memory",
+                                    source_retention_minutes=0, detailed_events=args.detailed_events),
                         reader=dict(connection, **READER, reasoning_effort=args.reader_effort),
                         source_excerpts=False, typed_memory=False, adaptive_retrieval=False,
                         judge=_grader(args) if live else None,
@@ -509,8 +517,11 @@ def _memory(args, config):
         choice = interactive.LLMChoice(protocol="openai", model=args.model, base_url=args.url,
                                        api_key=args.api_key or "local")
     extra = {"adaptive_retrieval": True} if config["adaptive_retrieval"] else {}
+    if config["writer"].get("detailed_events"):
+        extra["detailed_events"] = True
     return interactive.InteractiveMemory(
         store_path=":memory:", llm=choice, embed=interactive.EmbedChoice("none"),
+        source_retention_minutes=0, source_recall=False, source_excerpts=False,
         capacity=400, verify=False, touch_on_answer=False, decay_cfg=DecayConfig(),
         fallback=FallbackConfig(enabled=False), typed_memory=config["typed_memory"],
         evidence_tokens=config["evidence_tokens"], answer_max_tokens=READER["max_tokens"],

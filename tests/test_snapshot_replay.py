@@ -2,7 +2,7 @@
 import json
 import socket
 import sys
-from dataclasses import fields
+from dataclasses import asdict, fields
 from types import SimpleNamespace
 
 import httpx
@@ -227,3 +227,45 @@ def test_refuse_echoed_credentials(tmp_path):
     with pytest.raises(ValueError, match="Credential"):
         snap._save(dst, {"result": key}, SimpleNamespace(api_key=key))
     assert not dst.exists()
+
+
+def test_event_checkpoint_round_trip_and_pre_frame_snapshot():
+    from lmem.memory.events import EventFrame
+    from lmem.memory.store import MemoryStore
+
+    reply = EventFrame("places", items=("garden", None, "museum"))
+    event = EventFrame.from_fields("class", ["with=Kai", "with=Rae"], "yesterday")
+    with MemoryStore(":memory:") as store:
+        for value in (event, reply):
+            store.add_card(MemoryCard("atom", value.render(), value=value.render(), event=value))
+        store.add_card(MemoryCard("profile", "city", value="Paris"))
+        cards = store.all_cards()
+    packet = json.loads(json.dumps(dict(cards=[asdict(c) for c in cards], atom_meta=[])))
+    packet["cards"][-1].pop("event")
+    with snap.interactive.InteractiveMemory(store_path=":memory:") as memory:
+        snap.restore(memory, packet, [MemoryCard(**c) for c in packet["cards"]])
+        assert [c.event for c in memory.store.all_cards()] == [event, reply, None]
+    packet["cards"][0]["content"] = "changed since validation"
+    with snap.interactive.InteractiveMemory(store_path=":memory:") as memory:
+        with pytest.raises(ValueError, match="differs from checkpoint"):
+            snap.restore(memory, packet, cards)
+
+
+def test_checkpoint_erases_source_before_retrieval(sample, monkeypatch):
+    retrieve = snap.retrieve
+    seen = []
+
+    def inspect(memory, row, embedder):
+        assert memory.detailed_events
+        assert not memory.source_recall and memory.source_retention_minutes == 0
+        assert not memory.store.conn.execute(
+            "SELECT 1 FROM source_messages WHERE content<>''").fetchone()
+        seen.append(row["question_id"])
+        return retrieve(memory, row, embedder)
+
+    monkeypatch.setattr(snap, "retrieve", inspect)
+    root = sample("--detailed-events")
+    config = read(root / "manifest.json")["config"]["writer"]
+    assert config["detailed_events"] and config["source_retention_minutes"] == 0
+    sample(result="replay")
+    assert len(seen) == 4
