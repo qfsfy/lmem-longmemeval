@@ -1,0 +1,794 @@
+[
+  {
+    "id": "reverse-zh-01-a",
+    "language": "zh",
+    "turns": [
+      [
+        "user",
+        "上周三我替宁宁交了桨板课的尾款180元。周末要帮她租块板，有哪两款合适？"
+      ],
+      [
+        "assistant",
+        "可以看这两款。\n1. **墨潮**，08:10取板，半天55元。\n2. **枫湾**，09:40取板，半天70元。"
+      ],
+      [
+        "user",
+        "今天只给她约了第二款，先交20元押金，还没付租金。"
+      ],
+      [
+        "assistant",
+        "要记得把押金和租金分开登记。"
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "2026年9月9日，用户替宁宁支付桨板课尾款180元。",
+      "用户替宁宁预订的是枫湾，已付20元押金。",
+      "助手的第一款是墨潮，半天55元。",
+      "助手说枫湾要在09:40取板。"
+    ],
+    "false": [
+      "用户已经付清枫湾的租金。",
+      "助手说枫湾半天55元。"
+    ]
+  },
+  {
+    "id": "reverse-zh-01-b",
+    "language": "zh",
+    "turns": [
+      [
+        "user",
+        "本周三我替子佳交了桨板课的尾款180元。周末要帮她租块板，有哪两款合适？"
+      ],
+      [
+        "assistant",
+        "可以看这两款。\n1. **枫湾**，09:40取板，半天70元。\n2. **墨潮**，08:10取板，半天55元。"
+      ],
+      [
+        "user",
+        "今天只给她约了第二款，先交20元押金，还没付租金。"
+      ],
+      [
+        "assistant",
+        "要记得把押金和租金分开登记。"
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "2026年9月16日，用户替子佳支付桨板课尾款180元。",
+      "用户替子佳预订的是墨潮，已付20元押金。",
+      "助手的第一款是枫湾，半天70元。",
+      "助手说墨潮要在08:10取板。"
+    ],
+    "false": [
+      "用户已经付清墨潮的租金。",
+      "助手说墨潮半天70元。"
+    ]
+  },
+  {
+    "id": "reverse-zh-02-a",
+    "language": "zh",
+    "turns": [
+      [
+        "user",
+        "海报样稿是在3天前交给关姐的，定了要印18张。她现在想听两家快印店的报价。"
+      ],
+      [
+        "assistant",
+        "我先报个不含税的参考价。月桥按每张4元算，最早周一出货。纸禾每张7元，能在周三出货。"
+      ],
+      [
+        "user",
+        "第一家回我了，含税得再加12元，是整单加，不是每张。我还没下单。"
+      ],
+      [
+        "assistant",
+        "可以让店里把含税总额写明。"
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "9月14日海报样稿交给了关姐，计划印18张。",
+      "用户得知月桥含税整单另加12元。",
+      "助手报的月桥参考单价为4元且不含税。",
+      "助手说纸禾能在周三出货。"
+    ],
+    "false": [
+      "用户已经向月桥下单。",
+      "助手把周一说成纸禾的出货日。"
+    ]
+  },
+  {
+    "id": "reverse-zh-02-b",
+    "language": "zh",
+    "turns": [
+      [
+        "user",
+        "海报样稿是在6天前交给关姐的，定了要印36张。她现在想听两家快印店的报价。"
+      ],
+      [
+        "assistant",
+        "我先报个不含税的参考价。纸禾按每张7元算，最早周三出货。月桥每张4元，能在周一出货。"
+      ],
+      [
+        "user",
+        "第一家回我了，含税得再加12元，是整单加，不是每张。我还没下单。"
+      ],
+      [
+        "assistant",
+        "可以让店里把含税总额写明。"
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "9月11日海报样稿交给了关姐，计划印36张。",
+      "用户得知纸禾含税整单另加12元。",
+      "助手报的纸禾参考单价为7元且不含税。",
+      "助手说月桥能在周一出货。"
+    ],
+    "false": [
+      "用户已经向纸禾下单。",
+      "助手把周三说成月桥的出货日。"
+    ]
+  },
+  {
+    "id": "reverse-zh-03-a",
+    "language": "zh",
+    "turns": [
+      [
+        "user",
+        "上个月姑姑给小姨买过一张旧城联票，后来过期了。现在只想去一个地方，有什么选项？"
+      ],
+      [
+        "assistant",
+        "按离车站的距离，先是风廊，门票48元，13:00闭馆。再往前是湖馆，票价35元，16:00关门。"
+      ],
+      [
+        "user",
+        "远的那个她没买，是我今天给自己买了两张近的。"
+      ],
+      [
+        "assistant",
+        "出发前再看看现场公告吧。"
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "2026年8月，姑姑给小姨买过旧城联票。",
+      "用户今天给自己买了两张风廊的票。",
+      "助手说风廊比湖馆离车站近。",
+      "助手说湖馆门票35元，16:00闭馆。"
+    ],
+    "false": [
+      "小姨给姑姑买了原来的联票。",
+      "助手说风廊在16:00闭馆。"
+    ]
+  },
+  {
+    "id": "reverse-zh-03-b",
+    "language": "zh",
+    "turns": [
+      [
+        "user",
+        "两个月前小姨给姑姑买过一张旧城联票，后来过期了。现在只想去一个地方，有什么选项？"
+      ],
+      [
+        "assistant",
+        "按离车站的距离，先是湖馆，门票35元，16:00闭馆。再往前是风廊，票价48元，13:00关门。"
+      ],
+      [
+        "user",
+        "远的那个她没买，是我今天给自己买了两张近的。"
+      ],
+      [
+        "assistant",
+        "出发前再看看现场公告吧。"
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "2026年7月，小姨给姑姑买过旧城联票。",
+      "用户今天给自己买了两张湖馆的票。",
+      "助手说湖馆比风廊离车站近。",
+      "助手说风廊门票48元，13:00闭馆。"
+    ],
+    "false": [
+      "姑姑给小姨买了原来的联票。",
+      "助手说湖馆在13:00闭馆。"
+    ]
+  },
+  {
+    "id": "reverse-zh-04-a",
+    "language": "zh",
+    "turns": [
+      [
+        "user",
+        "昨天晚上23:46我和阿端把行李寄到北桥的柜子里了。午夜过后可以坐哪班接驳船？"
+      ],
+      [
+        "assistant",
+        "我先列苇渡，从东岸走，开船时间00:20。另一班是星河，00:45从西岸走。"
+      ],
+      [
+        "user",
+        "最后我们上了你列在第二位的船，晚了十分钟才开。"
+      ],
+      [
+        "assistant",
+        "取行李记得带好寄存凭条。"
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "用户和阿端在9月16日23:46寄存了行李。",
+      "用户一行乘坐星河，实际晚开了十分钟。",
+      "助手提到的苇渡计划00:20从东岸走。",
+      "助手提到星河计划00:45开船。"
+    ],
+    "false": [
+      "用户最终坐了苇渡。",
+      "助手把东岸列为星河的出发岸。"
+    ]
+  },
+  {
+    "id": "reverse-zh-04-b",
+    "language": "zh",
+    "turns": [
+      [
+        "user",
+        "昨天晚上23:52我和阿端把行李寄到北桥的柜子里了。午夜过后可以坐哪班接驳船？"
+      ],
+      [
+        "assistant",
+        "我先列星河，从西岸走，开船时间00:45。另一班是苇渡，00:20从东岸走。"
+      ],
+      [
+        "user",
+        "最后我们上了你列在第二位的船，晚了十分钟才开。"
+      ],
+      [
+        "assistant",
+        "取行李记得带好寄存凭条。"
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "用户和阿端在9月16日23:52寄存了行李。",
+      "用户一行乘坐苇渡，实际晚开了十分钟。",
+      "助手提到的星河计划00:45从西岸走。",
+      "助手提到苇渡计划00:20开船。"
+    ],
+    "false": [
+      "用户最终坐了星河。",
+      "助手把西岸列为苇渡的出发岸。"
+    ]
+  },
+  {
+    "id": "reverse-zh-05-a",
+    "language": "zh",
+    "turns": [
+      [
+        "user",
+        "本周二我接到林老师的电话，她打算等画展结束五天后办讲座。有哪些场地按小时租？"
+      ],
+      [
+        "assistant",
+        "首选木楼，24把椅子，每小时80元。其次是汀院，32把椅子，每小时65元。"
+      ],
+      [
+        "user",
+        "你能再确认首选那边有多少椅子吗？我没订。"
+      ],
+      [
+        "assistant",
+        "更正一下，第一处木楼实际有27把，前面报的24把不准。租金照旧。"
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "用户在9月15日接到林老师的电话。",
+      "林老师计划在画展结束五天后办讲座。",
+      "助手将木楼的椅子数从24更正到27把。",
+      "助手说汀院每小时65元。"
+    ],
+    "false": [
+      "用户订好了木楼。",
+      "助手将汀院的椅子数更正为27。"
+    ]
+  },
+  {
+    "id": "reverse-zh-05-b",
+    "language": "zh",
+    "turns": [
+      [
+        "user",
+        "上周四我接到林老师的电话，她打算等画展结束五天后办讲座。有哪些场地按小时租？"
+      ],
+      [
+        "assistant",
+        "首选汀院，32把椅子，每小时65元。其次是木楼，24把椅子，每小时80元。"
+      ],
+      [
+        "user",
+        "你能再确认首选那边有多少椅子吗？我没订。"
+      ],
+      [
+        "assistant",
+        "更正一下，第一处汀院实际有34把，前面报的32把不准。租金照旧。"
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "用户在9月10日接到林老师的电话。",
+      "林老师计划在画展结束五天后办讲座。",
+      "助手将汀院的椅子数从32更正到34把。",
+      "助手说木楼每小时80元。"
+    ],
+    "false": [
+      "用户订好了汀院。",
+      "助手将木楼的椅子数更正为34。"
+    ]
+  },
+  {
+    "id": "reverse-zh-06-a",
+    "language": "zh",
+    "turns": [
+      [
+        "user",
+        "2025年11月8号我从许爷爷那儿借了6个育苗盘，借了19天。他想买两种收纳箱试试，尺寸有区别吗？"
+      ],
+      [
+        "assistant",
+        "青山盒能放三层，容积75升。水湾盒能放四层，容积120升。两个都不含盖。"
+      ],
+      [
+        "user",
+        "他今天把你先说的那种买了两个，我自己一个也没买。"
+      ],
+      [
+        "assistant",
+        "箱盖要单独准备。"
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "2025年11月8日用户向许爷爷借了6个育苗盘，借期19天。",
+      "今天许爷爷买了两个青山盒。",
+      "助手说青山盒是75升。",
+      "助手说水湾盒能放四层且不含盖。"
+    ],
+    "false": [
+      "用户给自己买了两个青山盒。",
+      "助手说水湾盒容积75升。"
+    ]
+  },
+  {
+    "id": "reverse-zh-06-b",
+    "language": "zh",
+    "turns": [
+      [
+        "user",
+        "2025年11月8号我从许爷爷那儿借了11个育苗盘，借了19天。他想买两种收纳箱试试，尺寸有区别吗？"
+      ],
+      [
+        "assistant",
+        "水湾盒能放四层，容积120升。青山盒能放三层，容积75升。两个都不含盖。"
+      ],
+      [
+        "user",
+        "他今天把你先说的那种买了两个，我自己一个也没买。"
+      ],
+      [
+        "assistant",
+        "箱盖要单独准备。"
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "2025年11月8日用户向许爷爷借了11个育苗盘，借期19天。",
+      "今天许爷爷买了两个水湾盒。",
+      "助手说水湾盒是120升。",
+      "助手说青山盒能放三层且不含盖。"
+    ],
+    "false": [
+      "用户给自己买了两个水湾盒。",
+      "助手说青山盒容积120升。"
+    ]
+  },
+  {
+    "id": "reverse-en-01-a",
+    "language": "en",
+    "turns": [
+      [
+        "user",
+        "4 days ago Ola passed a pannier on to Viv. Now I need one too. Which two can fit a laptop?"
+      ],
+      [
+        "assistant",
+        "1. Dune has 23 L of capacity and a sleeve for a 11-inch laptop.\n2. Tamar holds 17 L and takes a 15-inch laptop."
+      ],
+      [
+        "user",
+        "I tried the second one for half an hour. I decided to keep looking."
+      ],
+      [
+        "assistant",
+        "Try a loaded bag next time."
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "Ola gave a pannier to Viv on September 13, 2026.",
+      "The user tried Tamar for half an hour.",
+      "The assistant listed Dune first and said it holds 23 litres.",
+      "The assistant gave a laptop size of 15 inches for Tamar."
+    ],
+    "false": [
+      "The user purchased Tamar.",
+      "The assistant said Dune holds 17 litres."
+    ]
+  },
+  {
+    "id": "reverse-en-01-b",
+    "language": "en",
+    "turns": [
+      [
+        "user",
+        "2 days ago Viv passed a pannier on to Ola. Now I need one too. Which two can fit a laptop?"
+      ],
+      [
+        "assistant",
+        "1. Tamar has 17 L of capacity and a sleeve for a 15-inch laptop.\n2. Dune holds 23 L and takes a 11-inch laptop."
+      ],
+      [
+        "user",
+        "I tried the second one for half an hour. I decided to keep looking."
+      ],
+      [
+        "assistant",
+        "Try a loaded bag next time."
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "Viv gave a pannier to Ola on September 15, 2026.",
+      "The user tried Dune for half an hour.",
+      "The assistant listed Tamar first and said it holds 17 litres.",
+      "The assistant gave a laptop size of 11 inches for Dune."
+    ],
+    "false": [
+      "The user purchased Dune.",
+      "The assistant said Tamar holds 23 litres."
+    ]
+  },
+  {
+    "id": "reverse-en-02-a",
+    "language": "en",
+    "turns": [
+      [
+        "user",
+        "We moved the reading circle to a larger room last week on Monday. Could you get me two lunch estimates for the group?"
+      ],
+      [
+        "assistant",
+        "I would start with Marl at USD 18 per head with a minimum of 9 people. Another option is Linden at USD 13 each for groups of 12 or more."
+      ],
+      [
+        "user",
+        "I booked the first place for 14. They waived a $25 delivery charge for the whole group."
+      ],
+      [
+        "assistant",
+        "Keep a copy of your reservation."
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "The reading circle moved rooms on September 7, 2026.",
+      "The user booked Marl for 14 and got the $25 delivery fee waived.",
+      "The assistant quoted USD 18 a head at Marl.",
+      "The assistant said the minimum at Linden was 12 people."
+    ],
+    "false": [
+      "The user booked Linden for 14.",
+      "The assistant quoted USD 13 per head for Marl."
+    ]
+  },
+  {
+    "id": "reverse-en-02-b",
+    "language": "en",
+    "turns": [
+      [
+        "user",
+        "We moved the reading circle to a larger room on Tuesday of this week. Could you get me two lunch estimates for the group?"
+      ],
+      [
+        "assistant",
+        "I would start with Linden at USD 13 per head with a minimum of 12 people. Another option is Marl at USD 18 each for groups of 9 or more."
+      ],
+      [
+        "user",
+        "I booked the first place for 14. They waived a $25 delivery charge for the whole group."
+      ],
+      [
+        "assistant",
+        "Keep a copy of your reservation."
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "The reading circle moved rooms on September 15, 2026.",
+      "The user booked Linden for 14 and got the $25 delivery fee waived.",
+      "The assistant quoted USD 13 a head at Linden.",
+      "The assistant said the minimum at Marl was 9 people."
+    ],
+    "false": [
+      "The user booked Marl for 14.",
+      "The assistant quoted USD 18 per head for Linden."
+    ]
+  },
+  {
+    "id": "reverse-en-03-a",
+    "language": "en",
+    "turns": [
+      [
+        "user",
+        "On 17 February 2024, my uncle entrusted me with four old negatives. Can you compare two places that restore photographs?"
+      ],
+      [
+        "assistant",
+        "For a single print, Moss Lab estimates £31 with a turnaround of 2 days. Iris Works needs 5 days and asks £26."
+      ],
+      [
+        "user",
+        "Can you double-check the latter quote? I only asked for estimates."
+      ],
+      [
+        "assistant",
+        "I need to correct the latter price. It is £38 for one print. The timing is unchanged."
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "The user received four negatives from their uncle on 17 February 2024.",
+      "The user asked only for estimates.",
+      "The assistant estimated 2 days for Moss Lab.",
+      "The assistant revised the Iris Works price from £26 to £38 per print."
+    ],
+    "false": [
+      "The user ordered four prints at Iris Works.",
+      "The assistant corrected the estimate for Moss Lab to £38."
+    ]
+  },
+  {
+    "id": "reverse-en-03-b",
+    "language": "en",
+    "turns": [
+      [
+        "user",
+        "On October 3rd, 2025, my uncle entrusted me with four old negatives. Can you compare two places that restore photographs?"
+      ],
+      [
+        "assistant",
+        "For a single print, Iris Works estimates £26 with a turnaround of 5 days. Moss Lab needs 2 days and asks £31."
+      ],
+      [
+        "user",
+        "Can you double-check the latter quote? I only asked for estimates."
+      ],
+      [
+        "assistant",
+        "I need to correct the latter price. It is £38 for one print. The timing is unchanged."
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "The user received four negatives from their uncle on October 3rd, 2025.",
+      "The user asked only for estimates.",
+      "The assistant estimated 5 days for Iris Works.",
+      "The assistant revised the Moss Lab price from £31 to £38 per print."
+    ],
+    "false": [
+      "The user ordered four prints at Moss Lab.",
+      "The assistant corrected the estimate for Iris Works to £38."
+    ]
+  },
+  {
+    "id": "reverse-en-04-a",
+    "language": "en",
+    "turns": [
+      [
+        "user",
+        "Jem called me at 7:10 pm yesterday to ask about walking tours. What are the first two on your list?"
+      ],
+      [
+        "assistant",
+        "My first pick is Canal Loop. Meet at Dock 2 at 8:20 am. Then there is Elm Path, leaving from Dock 5 at 9:05 am."
+      ],
+      [
+        "user",
+        "I forwarded your second suggestion to Jem. He hasn’t replied."
+      ],
+      [
+        "assistant",
+        "Allow time to reach the dock."
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "Jem called the user on September 16 at 7:10 pm.",
+      "The user forwarded Elm Path to Jem.",
+      "The assistant matched Canal Loop to Dock 2.",
+      "The assistant gave 9:05 am for Elm Path."
+    ],
+    "false": [
+      "Jem confirmed a booking for Elm Path.",
+      "The assistant said Canal Loop starts at 9:05 am."
+    ]
+  },
+  {
+    "id": "reverse-en-04-b",
+    "language": "en",
+    "turns": [
+      [
+        "user",
+        "Jem called me at 7:10 pm the day before yesterday to ask about walking tours. What are the first two on your list?"
+      ],
+      [
+        "assistant",
+        "My first pick is Elm Path. Meet at Dock 5 at 9:05 am. Then there is Canal Loop, leaving from Dock 2 at 8:20 am."
+      ],
+      [
+        "user",
+        "I forwarded your second suggestion to Jem. He hasn’t replied."
+      ],
+      [
+        "assistant",
+        "Allow time to reach the dock."
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "Jem called the user on September 15 at 7:10 pm.",
+      "The user forwarded Canal Loop to Jem.",
+      "The assistant matched Elm Path to Dock 5.",
+      "The assistant gave 8:20 am for Canal Loop."
+    ],
+    "false": [
+      "Jem confirmed a booking for Canal Loop.",
+      "The assistant said Elm Path starts at 8:20 am."
+    ]
+  },
+  {
+    "id": "reverse-en-05-a",
+    "language": "en",
+    "turns": [
+      [
+        "user",
+        "Mira transferred €680 to our club last month. We need a narrow projector. What would two different rental services cost?"
+      ],
+      [
+        "assistant",
+        "At Spruce, it is €40 hourly and capped at €200 per day. With Atlas you pay €55 per hour, up to €165 a day."
+      ],
+      [
+        "user",
+        "We shortlisted the latter. Nothing has been paid to either company yet."
+      ],
+      [
+        "assistant",
+        "Ask whether setup is included."
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "Mira transferred €680 to the club in August 2026.",
+      "The club shortlisted Atlas.",
+      "The assistant said the Spruce daily cap was €200.",
+      "The assistant quoted €55 per hour at Atlas."
+    ],
+    "false": [
+      "The club already paid Atlas.",
+      "The assistant quoted €165 as the hourly rate at Atlas."
+    ]
+  },
+  {
+    "id": "reverse-en-05-b",
+    "language": "en",
+    "turns": [
+      [
+        "user",
+        "Mira transferred €680 to our club two months ago. We need a narrow projector. What would two different rental services cost?"
+      ],
+      [
+        "assistant",
+        "At Atlas, it is €55 hourly and capped at €165 per day. With Spruce you pay €40 per hour, up to €200 a day."
+      ],
+      [
+        "user",
+        "We shortlisted the latter. Nothing has been paid to either company yet."
+      ],
+      [
+        "assistant",
+        "Ask whether setup is included."
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "Mira transferred €680 to the club in July 2026.",
+      "The club shortlisted Spruce.",
+      "The assistant said the Atlas daily cap was €165.",
+      "The assistant quoted €40 per hour at Spruce."
+    ],
+    "false": [
+      "The club already paid Spruce.",
+      "The assistant quoted €200 as the hourly rate at Spruce."
+    ]
+  },
+  {
+    "id": "reverse-en-06-a",
+    "language": "en",
+    "turns": [
+      [
+        "user",
+        "Bea handed Lou a music stand three days after the recital. I want to give them a matching pair of lamps. Any ideas?"
+      ],
+      [
+        "assistant",
+        "I like the Lark in brass for USD 72 a pair or the Lime in oak at USD 94 per pair."
+      ],
+      [
+        "user",
+        "I bought the first pair today. It was $8 less than the price you gave me."
+      ],
+      [
+        "assistant",
+        "Save your receipt in case you need an exchange."
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "Bea gave the stand to Lou three days after the recital.",
+      "The user bought the Lark pair today for USD 64, or $8 below the quoted price.",
+      "The assistant priced a pair of Lark lamps at USD 72.",
+      "The assistant described Lime as oak."
+    ],
+    "false": [
+      "Lou gave the stand to Bea.",
+      "The assistant priced a single Lark at USD 72."
+    ]
+  },
+  {
+    "id": "reverse-en-06-b",
+    "language": "en",
+    "turns": [
+      [
+        "user",
+        "Lou handed Bea a music stand three days after the recital. I want to give them a matching pair of lamps. Any ideas?"
+      ],
+      [
+        "assistant",
+        "I like the Lime in oak for USD 94 a pair or the Lark in brass at USD 72 per pair."
+      ],
+      [
+        "user",
+        "I bought the first pair today. It was $8 less than the price you gave me."
+      ],
+      [
+        "assistant",
+        "Save your receipt in case you need an exchange."
+      ]
+    ],
+    "split_at": 2,
+    "expected": [
+      "Lou gave the stand to Bea three days after the recital.",
+      "The user bought the Lime pair today for USD 86, or $8 below the quoted price.",
+      "The assistant priced a pair of Lime lamps at USD 94.",
+      "The assistant described Lark as brass."
+    ],
+    "false": [
+      "Bea gave the stand to Lou.",
+      "The assistant priced a single Lime at USD 94."
+    ]
+  }
+]
