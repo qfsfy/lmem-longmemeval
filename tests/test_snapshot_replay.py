@@ -262,23 +262,45 @@ def test_event_checkpoint_round_trip_and_pre_frame_snapshot():
 
 @pytest.mark.parametrize("option", ["detailed_events", "repair_replies"])
 def test_checkpoint_erases_source_before_retrieval(sample, monkeypatch, option):
+    capture = snap.capture
     retrieve = snap.retrieve
     seen = []
 
+    def write(memory, row):
+        assert set(row) <= {"haystack_session_ids", "haystack_dates", "haystack_sessions"}
+        assert all(set(turn) <= {"role", "content"} for turns in row["haystack_sessions"] for turn in turns)
+        return capture(memory, row)
+
     def inspect(memory, row, embedder):
+        assert set(row) == {"question", "question_date"}
         assert getattr(memory, option)
         assert not memory.source_recall and memory.source_retention_minutes == 0
-        assert not memory.store.conn.execute(
-            "SELECT 1 FROM source_messages WHERE content<>''").fetchone()
-        seen.append(row["question_id"])
+        for table in ("source_messages", "source_spans", "source_revisions", "memory_evidence"):
+            assert not memory.store.conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+        seen.append(row["question"])
         return retrieve(memory, row, embedder)
 
+    monkeypatch.setattr(snap, "capture", write)
     monkeypatch.setattr(snap, "retrieve", inspect)
     root = sample("--" + option.replace("_", "-"))
+    assert read(root / "report.json")["profile"]["cold_reader"]
     config = read(root / "manifest.json")["config"]["writer"]
     assert config[option] and config["source_retention_minutes"] == 0
     sample(result="replay")
     assert len(seen) == 4
+
+
+def test_initial_snapshot_rejects_a_contaminated_reader_before_vectorization(sample, monkeypatch):
+    restore = snap.restore
+
+    def contaminate(memory, data, cards):
+        restore(memory, data, cards)
+        memory.store.conn.execute("INSERT INTO source_spans VALUES('unexpected', 'm', 0, 1)")
+
+    monkeypatch.setattr(snap, "restore", contaminate)
+    monkeypatch.setattr(snap, "vectors", blocked)
+    with pytest.raises(ValueError, match="source records"):
+        sample("--snapshot-embedding", "hash")
 
 
 def test_recoverable_failure_is_counted_without_losing_primary_facts(sample, tmp_path, monkeypatch):

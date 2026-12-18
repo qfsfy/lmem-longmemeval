@@ -596,20 +596,35 @@ def run(args):
         row = by_id[qid]
         name = f"{i:04d}"
         prior = packets[i] if replay else None
+        if replay:
+            data = prior.copy()
+        else:
+            history = {k: row[k] for k in ("haystack_session_ids", "haystack_dates") if k in row}
+            history["haystack_sessions"] = [
+                [{k: turn[k] for k in ("role", "content") if k in turn} for turn in turns]
+                for turns in row["haystack_sessions"]
+            ]
+            with _memory(args, config) as writer:
+                data = dict(id=qid, row_sha256=digest(row), **capture(writer, history))
+        cards = validate(data, row)
+        # The initial reader, like replay, starts cold. The writer's source
+        # archive, evidence locations and in-process caches stay behind.
+        query = {k: row[k] for k in ("question", "question_date")}
         with _memory(args, config) as memory:
-            data = prior.copy() if replay else dict(id=qid, row_sha256=digest(row), **capture(memory, row))
-            cards = validate(data, row)
-            if replay:
-                restore(memory, data, cards)
+            restore(memory, {k: data[k] for k in ("cards", "atom_meta")}, cards)
+            for table in ("source_messages", "source_spans", "source_revisions", "memory_evidence"):
+                if memory.store.conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                    raise ValueError("Unexpected source records in snapshot reader")
             embedder, info = vectors(args.out / "private" / (name + ".f32"), cards, row["question"],
                                      config["embedding"], args, data["vectors"] if replay else None)
             if info:
                 dimensions.add(info["dimensions"])
                 if len(dimensions) > 1:
                     raise ValueError("Embedding dimensions changed between questions")
-            trace, final = retrieve(memory, row, embedder)
-            result = answer(memory, row, final, trace, config, args, prior and prior["reader"])
-            verdict = judge(row, result, config, args, prior and prior["judge"])
+            trace, final = retrieve(memory, query, embedder)
+            result = answer(memory, query, final, trace, config, args, prior and prior["reader"])
+            grading = {k: row[k] for k in ("question", "question_id", "question_type", "answer") if k in row}
+            verdict = judge(grading, result, config, args, prior and prior["judge"])
             data.update(vectors=info, retrieval=trace, reader=result, judge=verdict)
             data["metrics"] = _metrics(row, data)
             sha = _save(target / (name + ".json"), data, args)
@@ -618,7 +633,8 @@ def run(args):
     stats = report(records, replay)
     stats["wall_ms"] = elapsed(start)
     manifest["dimensions"] = next(iter(dimensions), None)
-    stats["profile"] = dict(version=VERSION, replay=replay, mock=config["reader"]["protocol"] == "mock",
+    stats["profile"] = dict(version=VERSION, replay=replay, cold_reader=True,
+                            mock=config["reader"]["protocol"] == "mock",
                             typed_memory=config["typed_memory"], adaptive_retrieval=config["adaptive_retrieval"],
                             evidence_tokens=config["evidence_tokens"], dimensions=manifest["dimensions"],
                             test_vectors=config["embedding"]["kind"] == "hash")
