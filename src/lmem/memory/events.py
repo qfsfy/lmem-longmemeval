@@ -74,19 +74,60 @@ class EventFrame:
     # items use the canonical field projection. Never reparse legacy prose.
     group: tuple[int, int] | tuple[()] = ()
 
+    # One row per group. Each position points into a generated item using
+    # (item index, start, end); a gap cannot be replaced by a later entry.
+    layout: tuple[tuple[tuple[int, int, int] | None, ...], ...] = ()
+
+    @property
+    def section_labels(self) -> tuple[tuple[str | None, ...], ...]:
+        """Return verified titles only. No words from the original list are stored here."""
+        def label(ref):
+            if ref is None:
+                return None
+            index, start, end = ref
+            return self.items[index][start:end]
+        return tuple(tuple(label(ref) for ref in group) for group in self.layout)
+
+    def with_items(self, items) -> EventFrame:
+        """Redact items and references together without changing any source position."""
+        items = tuple(items)
+        if len(items) != len(self.items) or any(
+                value is not None and value != old for value, old in zip(items, self.items)):
+            raise ValueError("Only whole reply items may be removed")
+        layout = tuple(tuple(ref if ref and items[ref[0]] else None for ref in row)
+                       for row in self.layout)
+        return replace(self, items=items, layout=layout)
+
+    def _check_layout(self) -> None:
+        if not isinstance(self.layout, tuple):
+            raise ValueError("Expected numbered sections")
+        if not self.layout:
+            return
+        if (not self.items or self.group or not 2 <= len(self.layout) <= 12
+                or any(not isinstance(row, tuple) or len(row) < 2 for row in self.layout)
+                or sum(map(len, self.layout)) > 24):
+            raise ValueError("Invalid list shape")
+        seen = set()
+        for row in self.layout:
+            for ref in row:
+                if ref is None:
+                    continue
+                if (not isinstance(ref, tuple) or len(ref) != 3 or any(type(n) is not int for n in ref)):
+                    raise ValueError("Invalid item reference")
+                i, start, end = ref
+                if (not 0 <= i < len(self.items) or not self.items[i] or not 0 <= start < end <= len(self.items[i])
+                        or not 2 <= end - start <= 60 or not self.items[i][start:end].strip()):
+                    raise ValueError("Unresolvable item title")
+                indices = {(i, j) for j in range(start, end)}
+                if seen.intersection(indices):
+                    raise ValueError("Overlapping item references")
+                seen.update(indices)
+
     @property
     def options(self) -> tuple[ReplyOption | None, ...]:
         if not self.group:
             return ()
         return tuple(ReplyOption.parse(v) if v is not None else None for v in self.items)
-
-    def with_items(self, items) -> EventFrame:
-        """Redact complete entries without changing any list position."""
-        items = tuple(items)
-        if len(items) != len(self.items) or any(
-                value is not None and value != old for value, old in zip(items, self.items)):
-            raise ValueError("Only whole reply items may be removed")
-        return replace(self, items=items)
 
     @property
     def display_focus(self) -> str:
@@ -167,6 +208,8 @@ class EventFrame:
                   "items": list(self.items)}
         if self.group:
             result["group"] = list(self.group)
+        if self.layout:
+            result["layout"] = [[list(v) if v else None for v in row] for row in self.layout]
         return result
 
     def serialize(self, projection: str) -> str:
@@ -190,6 +233,7 @@ class EventFrame:
                 raise ValueError("Invalid reply group")
             if tuple(option.render() if option else None for option in self.options) != self.items:
                 raise ValueError("Invalid reply projection")
+        self._check_layout()
         if self.render() != projection:
             raise ValueError("Event no longer matches its projected value")
 
@@ -204,9 +248,38 @@ class EventFrame:
                 or any(not isinstance(a, dict) or set(a) != {"role", "value"} for a in data["arguments"])):
             raise ValueError("Invalid event shape")
         args = tuple(Argument(**entry) for entry in data["arguments"])
-        result = cls(data["focus"], args, tuple(data["items"]), tuple(data.get("group", ())))
+        sections = data.get("layout", ())
+        if not isinstance(sections, (list, tuple)) or any(not isinstance(r, (list, tuple)) for r in sections):
+            raise ValueError("Invalid section list")
+        layout = tuple(tuple(tuple(ref) if isinstance(ref, (list, tuple)) else ref for ref in row)
+                       for row in sections)
+        result = cls(data["focus"], args, tuple(data["items"]), tuple(data.get("group", ())), layout)
         result._validate(projection)
         return result
+
+
+_ORDINALS = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh",
+             "eighth", "ninth", "tenth")
+_POSITION = re.compile(
+    r"\b(" + "|".join(_ORDINALS) + r"|last|\d{1,3}(?:st|nd|rd|th))\s+"
+    r"(?:option|item|entry|one|choice|suggestion|recommendation|alternative)\b"
+    r"|(?:第([一二三四五六七八九十]|\d{1,3})|最后一)[项条个种款]", re.I)
+
+
+def requested_items(question: str, count: int) -> set[int]:
+    """Only use ordinals that explicitly refer to a list entry."""
+    wanted = set()
+    for match in _POSITION.finditer(question.casefold()):
+        en, zh = match.groups()
+        if en in _ORDINALS:
+            wanted.add(1 + _ORDINALS.index(en))
+        elif zh and not zh.isdecimal():
+            wanted.add(1 + "一二三四五六七八九十".index(zh))
+        elif zh or (en and en[0].isdigit()):
+            wanted.add(int(zh or en[:-2]))
+        else:
+            wanted.add(count)
+    return wanted
 
 
 def option_label(item: str, position: int) -> str:

@@ -5,6 +5,7 @@ import re
 from dataclasses import replace
 
 from lmem.memory.input_pipeline import _token_units, estimate_tokens
+from lmem.memory.events import requested_items as _requested_items
 from lmem.textutils import tokenize
 
 EVIDENCE_VERSION = "bounded-evidence-v2"
@@ -33,30 +34,6 @@ def bounded_text(text: str, budget: int, question: str = "") -> str:
         else:
             hi = end - 1
     return (("[excerpt] " if start else "") + text[start:lo] + " [excerpt ends]") if lo > start else ""
-
-
-_ORDINALS = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh",
-             "eighth", "ninth", "tenth")
-_POSITION = re.compile(
-    r"\b(" + "|".join(_ORDINALS) + r"|last|\d{1,3}(?:st|nd|rd|th))\s+"
-    r"(?:option|item|entry|one|choice|suggestion|recommendation|alternative)\b"
-    r"|(?:第([一二三四五六七八九十]|\d{1,3})|最后一)[项条个种款]", re.I)
-
-
-def _requested_items(question: str, count: int) -> set[int]:
-    """Only use ordinals that explicitly refer to a list entry."""
-    wanted = set()
-    for match in _POSITION.finditer(question.casefold()):
-        en, zh = match.groups()
-        if en in _ORDINALS:
-            wanted.add(1 + _ORDINALS.index(en))
-        elif zh and not zh.isdecimal():
-            wanted.add(1 + "一二三四五六七八九十".index(zh))
-        elif zh or (en and en[0].isdigit()):
-            wanted.add(int(zh or en[:-2]))
-        else:
-            wanted.add(count)
-    return wanted
 
 
 def _fit_event(card, budget: int, question: str):

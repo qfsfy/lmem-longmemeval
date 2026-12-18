@@ -481,11 +481,14 @@ def _project_grounded_event(atom, reason, ep):
             if not _whole_reply(ep, atom["source_refs"]):
                 frame = _partial_reply(frame)
             elif not frame.group:
-                from systems.reply_repair import assign_group, _link_options
-                group = assign_group(frame, ep.source_session.turns[atom["turn_start"]].content)
+                from systems.reply_repair import assign_group, index_sections, _link_options
+                turn_text = ep.source_session.turns[atom["turn_start"]].content
+                group = assign_group(frame, turn_text)
                 if group is not None:
                     frame, anchors = group
                     _link_options(atom, anchors)
+                else:
+                    frame = index_sections(frame, turn_text)
             if len(frame.render()) > grounding_protocol.MAX_ATOM_OBJECT_CHARS:
                 return None, "object_too_long"
             atom.update(object=frame.render(), _event=frame.as_dict())

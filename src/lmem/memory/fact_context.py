@@ -9,7 +9,7 @@ import json
 import re
 import unicodedata
 
-from .events import option_label
+from .events import option_label, requested_items
 from .grounding import validated_time
 from .input_pipeline import estimate_tokens
 from .sources import capture_horizon
@@ -149,7 +149,7 @@ def _speaker(conn, card, conversation, horizon, cutoff):
     return speaker
 
 
-def _render(card, speaker, cutoff):
+def _render(card, speaker, cutoff, *, section=None, followup=""):
     data = dict(day=card.observed_at, speaker=speaker, subject=card.subject,
                 predicate=card.predicate, value=card.value)
     if card.event:
@@ -159,6 +159,18 @@ def _render(card, speaker, cutoff):
         if card.event.group:
             position, total = card.event.group
             data["group"] = {"position": position, "total": total}
+        if section is not None:
+            position, total = section
+            names = card.event.section_labels[position - 1]
+            if not any(names):
+                return ""
+            data.update(group={"position": position, "total": total}, items=names)
+            mentioned = requested_items(followup, len(names))
+            if any(not 1 <= i <= len(names) or not names[i - 1] for i in mentioned):
+                return ""
+            if len(mentioned) == 1:
+                i, = mentioned
+                data["mentioned_item"] = dict(position=i, label=names[i - 1])
         if card.event.arguments:
             data["fields"] = [arg.render() for arg in card.event.arguments]
     if card.scope != "personal":
@@ -222,6 +234,7 @@ def recent_facts(store, session: Session, *, max_tokens: int = 360,
         params = (session.conversation_id, session.session_id, cutoff.isoformat(), horizon, horizon)
         candidates = [row for assistant in (False, True) for row in conn.execute(query, (*params, assistant))]
         reserve = min(max_tokens, max(0, reply_reserve))
+        group = _referenced_group(session) if reserve else None
         ordinary = max_tokens - reserve
         previous = None
         if reserve:
@@ -251,7 +264,16 @@ def recent_facts(store, session: Session, *, max_tokens: int = 360,
             speaker = _speaker(conn, card, session.conversation_id, horizon, cutoff.isoformat())
             if not speaker:
                 continue
-            line = _render(card, speaker, cutoff.isoformat())
+            if reserve and speaker == "assistant" and card.event and card.event.layout:
+                total = len(card.event.layout)
+                if not group or not 1 <= group <= total:
+                    continue
+                section = (group, total)
+                line = _render(card, speaker, cutoff.isoformat(), section=section,
+                               followup=session.turns[0].content)
+            else:
+                section = None
+                line = _render(card, speaker, cutoff.isoformat())
             if not line or line in seen:
                 continue
             cost = estimate_tokens(line + "\n")
@@ -262,8 +284,8 @@ def recent_facts(store, session: Session, *, max_tokens: int = 360,
                 if latest_reply != (revision, turn):
                     continue
                 positional.add(card.id)
-                if card.event.group:
-                    grouped[card.id] = card.event.group
+                if section or card.event.group:
+                    grouped[card.id] = section or card.event.group
             elif cost > ordinary:
                 continue  # Never split an attribute or its qualifier.
             seen.add(line)
@@ -275,7 +297,6 @@ def recent_facts(store, session: Session, *, max_tokens: int = 360,
     remaining = ordinary - (first[1] if first else 0)
     target = positional
     if positional:
-        group = _referenced_group(session)
         if group is not None:
             target = {cid for cid, (pos, _) in grouped.items() if pos == group}
         elif any(total > 1 for _, total in grouped.values()):

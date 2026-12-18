@@ -360,3 +360,65 @@ def recover(backend, config, session, episodes, atoms):
             _link_options(grounded, anchors)
             extra.append(grounded)
     return extra, dict(info, recovered_replies=len(extra), repair_status="ok")
+
+
+_TITLE = re.compile(r"^(?:\*\*([^*\n]+?)\*\*|__([^_\n]+?)__|\[([^\]\n]+)]\(|《([^》\n]+)》)")
+_DELIMITER = re.compile(r"[：:]|\s+[-–—]\s+|\s+[(（]")
+
+
+def _title(text):
+    match = _TITLE.match(text)
+    name = (match[match.lastindex] if match else _DELIMITER.split(text, maxsplit=1)[0]).strip(" \t:：")
+    if (not 2 <= len(name) <= 60 or not any(c.isalpha() for c in name)
+            or len(name.split()) > 7 or _PROSE.search(name) or _BANNED.search(name)
+            or name.endswith((".", ",", "、", "，"))):
+        return ""
+    return name
+
+
+def _locate(name, items):
+    found = None
+    for i, value in enumerate(items):
+        if not value:
+            continue
+        for match in re.finditer(re.escape(name), value):
+            a, b = match.span()
+            if (a and value[a - 1].isalnum()) or (b < len(value) and value[b].isalnum()):
+                continue
+            if found:
+                return None
+            found = (i, a, b)
+    return found
+
+
+def index_sections(frame, text):
+    """Bind numbered titles already in the model digest without changing its text.
+
+    A model may combine several options in one item, rearrange them or omit
+    an entire section. Only an unambiguous source and destination can link.
+    """
+    from dataclasses import replace
+
+    if frame.group or not frame.items or _BANNED.search(text):
+        return frame
+    rows = _rows(text)
+    if not rows or rows[-1].group < 2:
+        return frame
+    marks = list(_ENTRY_START.finditer(text))
+    depth = min(len(m[1]) for m in marks)
+    if not all(m[2] for m in marks if len(m[1]) == depth):
+        return frame
+    titles = [_title(row.text) for row in rows]
+    keys = [_normal(t) for t in titles]
+    groups = [[] for _ in range(rows[-1].group)]
+    for row, name, key in zip(rows, titles, keys):
+        unique = key and sum(key in other for other in keys) == 1
+        groups[row.group - 1].append(_locate(name, frame.items) if unique else None)
+    if min(map(len, groups)) < 2 or not any(sum(map(bool, group)) >= 2 for group in groups):
+        return frame
+    candidate = replace(frame, layout=tuple(map(tuple, groups)))
+    try:
+        candidate._check_layout()
+    except ValueError:
+        return frame
+    return candidate
