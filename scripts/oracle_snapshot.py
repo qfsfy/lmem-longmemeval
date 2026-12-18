@@ -475,7 +475,8 @@ def _config(args, old):
         elif embedding["kind"] == "hash":
             embedding.update(model="offline-bow-sha256-v1", dimensions=128)
         settings = dict(writer=dict(connection, capacity=400, derived_only=False, archive="memory",
-                                    source_retention_minutes=0, detailed_events=args.detailed_events),
+                                    source_retention_minutes=0, detailed_events=args.detailed_events,
+                                    repair_replies=args.repair_replies),
                         reader=dict(connection, **READER, reasoning_effort=args.reader_effort),
                         source_excerpts=False, typed_memory=False, adaptive_retrieval=False,
                         judge=_grader(args) if live else None,
@@ -519,6 +520,8 @@ def _memory(args, config):
     extra = {"adaptive_retrieval": True} if config["adaptive_retrieval"] else {}
     if config["writer"].get("detailed_events"):
         extra["detailed_events"] = True
+    if config["writer"].get("repair_replies"):
+        extra["repair_replies"] = True
     return interactive.InteractiveMemory(
         store_path=":memory:", llm=choice, embed=interactive.EmbedChoice("none"),
         source_retention_minutes=0, source_recall=False, source_excerpts=False,

@@ -27,6 +27,39 @@ class Argument:
         return f"{self.role}={self.value}" if self.role else self.value
 
 
+REPLY_FIELDS = frozenset({
+    "price", "time", "date", "duration", "location", "size", "quantity",
+    "limit", "condition", "reason", "contact", "feature",
+})
+
+
+@dataclass(frozen=True)
+class ReplyOption:
+    """One entity and its own measurements, terms and exceptions."""
+
+    name: str
+    fields: tuple[Argument, ...] = ()
+
+    def render(self) -> str:
+        return " / ".join((self.name, *(a.render() for a in self.fields)))
+
+    @classmethod
+    def parse(cls, value: str) -> ReplyOption:
+        name, *parts = value.split(" / ")
+        if not name.strip() or " | " in value or "\n" in value or "\r" in value:
+            raise ValueError("Invalid option name or separator")
+        fields = []
+        for part in parts:
+            key, _, val = part.partition("=")
+            if key not in REPLY_FIELDS or not val.strip():
+                raise ValueError("Invalid option field")
+            fields.append(Argument(key, val))
+        return cls(name, tuple(fields))
+
+    def as_dict(self) -> dict:
+        return {"name": self.name, "fields": [{"role": a.role, "value": a.value} for a in self.fields]}
+
+
 @dataclass(frozen=True)
 class EventFrame:
     """Arguments are ordered and repeatable. Reply items retain list boundaries."""
@@ -36,6 +69,24 @@ class EventFrame:
     # An explicit gap preserves the order of a list when a copied item must
     # be withheld. It is never filled with a snippet or a shortened sentence.
     items: tuple[str | None, ...] = ()
+    # Only indexed replies have a (one-based position, group count). Their
+    # items use the canonical field projection. Never reparse legacy prose.
+    group: tuple[int, int] | tuple[()] = ()
+
+    @property
+    def options(self) -> tuple[ReplyOption | None, ...]:
+        if not self.group:
+            return ()
+        return tuple(ReplyOption.parse(v) if v is not None else None for v in self.items)
+
+    @property
+    def display_focus(self) -> str:
+        if not self.group or self.group[1] == 1:
+            return self.focus
+        number, count = self.group
+        if re.search(r"[\u3400-\u9fff]", self.focus):
+            return f"{self.focus}（第{number}组，共{count}组）"
+        return f"{self.focus} (group {number} of {count})"
 
     @classmethod
     def from_compact(cls, value: str, *, assistant: bool = False) -> EventFrame | None:
@@ -94,13 +145,16 @@ class EventFrame:
 
     def render(self) -> str:
         missing = self.omission_marker
-        return " | ".join((self.focus, *(a.render() for a in self.arguments),
+        return " | ".join((self.display_focus, *(a.render() for a in self.arguments),
                            *(v or missing for v in self.items)))
 
     def as_dict(self) -> dict:
-        return {"focus": self.focus,
-                "arguments": [{"role": a.role, "value": a.value} for a in self.arguments],
-                "items": list(self.items)}
+        result = {"focus": self.focus,
+                  "arguments": [{"role": a.role, "value": a.value} for a in self.arguments],
+                  "items": list(self.items)}
+        if self.group:
+            result["group"] = list(self.group)
+        return result
 
     def serialize(self, projection: str) -> str:
         self._validate(projection)
@@ -115,6 +169,14 @@ class EventFrame:
                 or (self.items and not any(self.items))
                 or any(not isinstance(v, str) or not v.strip() for v in self.items if v is not None)):
             raise ValueError("Invalid event projection")
+        if not isinstance(self.group, tuple):
+            raise ValueError("Invalid reply group")
+        if self.group:
+            if (len(self.group) != 2 or any(type(n) is not int for n in self.group)
+                    or not 1 <= self.group[0] <= self.group[1] <= 24 or not 1 <= len(self.items) <= 24):
+                raise ValueError("Invalid reply group")
+            if tuple(option.render() if option else None for option in self.options) != self.items:
+                raise ValueError("Invalid reply projection")
         if self.render() != projection:
             raise ValueError("Event no longer matches its projected value")
 
@@ -124,11 +186,12 @@ class EventFrame:
             data = json.loads(data)
         if (not isinstance(data, dict) or not {"focus", "arguments", "items"} <= data.keys()
                 or not isinstance(data["items"], (list, tuple))
+                or not isinstance(data.get("group", ()), (list, tuple))
                 or not isinstance(data["arguments"], (list, tuple))
                 or any(not isinstance(a, dict) or set(a) != {"role", "value"} for a in data["arguments"])):
             raise ValueError("Invalid event shape")
         args = tuple(Argument(**entry) for entry in data["arguments"])
-        result = cls(data["focus"], args, tuple(data["items"]))
+        result = cls(data["focus"], args, tuple(data["items"]), tuple(data.get("group", ())))
         result._validate(projection)
         return result
 

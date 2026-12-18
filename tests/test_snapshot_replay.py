@@ -251,12 +251,13 @@ def test_event_checkpoint_round_trip_and_pre_frame_snapshot():
             snap.restore(memory, packet, cards)
 
 
-def test_checkpoint_erases_source_before_retrieval(sample, monkeypatch):
+@pytest.mark.parametrize("option", ["detailed_events", "repair_replies"])
+def test_checkpoint_erases_source_before_retrieval(sample, monkeypatch, option):
     retrieve = snap.retrieve
     seen = []
 
     def inspect(memory, row, embedder):
-        assert memory.detailed_events
+        assert getattr(memory, option)
         assert not memory.source_recall and memory.source_retention_minutes == 0
         assert not memory.store.conn.execute(
             "SELECT 1 FROM source_messages WHERE content<>''").fetchone()
@@ -264,8 +265,8 @@ def test_checkpoint_erases_source_before_retrieval(sample, monkeypatch):
         return retrieve(memory, row, embedder)
 
     monkeypatch.setattr(snap, "retrieve", inspect)
-    root = sample("--detailed-events")
+    root = sample("--" + option.replace("_", "-"))
     config = read(root / "manifest.json")["config"]["writer"]
-    assert config["detailed_events"] and config["source_retention_minutes"] == 0
+    assert config[option] and config["source_retention_minutes"] == 0
     sample(result="replay")
     assert len(seen) == 4

@@ -37,9 +37,19 @@ def matches(check, card):
         def compact(value):
             return "".join(unicodedata.normalize("NFKC", value).casefold().split()).replace(",", "")
 
-        text = compact(card.content)
+        event = getattr(card, "event", None)
+        # An amount next to a different option in the same group does not
+        # support this pairing. Do not match item ordinals as quantities.
+        if event and event.items:
+            from lmem.memory.events import option_label
+            values = (v if event.group else (option_label(v, i) or v)
+                      for i, v in enumerate(event.items, 1) if v)
+        else:
+            values = (card.content,)
+        item = compact(check["item"])
         number = re.escape(compact(check["number"]))
-        return compact(check["item"]) in text and bool(re.search(rf"(?<![\d.]){number}(?!\d|\.\d)", text))
+        return any(item in text and re.search(rf"(?<![\d.]){number}(?!\d|\.\d)", text)
+                   for text in map(compact, values))
     text = unicodedata.normalize("NFKC", card.content)
     return all(re.search(term, text, re.IGNORECASE) for term in check["terms"])
 
@@ -62,7 +72,7 @@ class ObservedBackend(OpenAICompatBackend):
         return reply
 
 
-def evaluate(case, llm, *, detailed_events=False):
+def evaluate(case, llm, *, detailed_events=False, repair_replies=False):
     # The expected terms are not available to the memory or its model.
     session = Session(case["id"], "2026-09-17", [Turn(*pair) for pair in case["turns"]])
     backend = ObservedBackend()
@@ -73,7 +83,7 @@ def evaluate(case, llm, *, detailed_events=False):
     with InteractiveMemory(llm=llm, backend=backend, owns_backend=True, store_path=":memory:",
                            fallback=FallbackConfig(enabled=False), verify=False, source_recall=False,
                            source_excerpts=False, source_retention_minutes=0,
-                           detailed_events=detailed_events, **options) as memory:
+                           detailed_events=detailed_events, repair_replies=repair_replies, **options) as memory:
         if split is not None:
             statuses = []
             for i, turns in enumerate((session.turns[:split], session.turns[split:])):
@@ -112,7 +122,10 @@ def main():
     p.add_argument("--model")
     p.add_argument("--coding-plan", action="store_true",
                    help="Send these fixtures to GLM-5.3-Flash with the dedicated ZAI_CODING_KEY")
-    p.add_argument("--detailed-events", action="store_true",
+    writers = p.add_mutually_exclusive_group()
+    writers.add_argument("--repair-replies", action="store_true",
+                         help="Enable one bounded extra call for missing structured assistant lists")
+    writers.add_argument("--detailed-events", action="store_true",
                    help="Request separate event arguments and ordered assistant replies")
     p.add_argument("--workers", type=int, choices=(1, 2, 3, 4), default=1)
     p.add_argument("--output", required=True, type=Path)
@@ -141,8 +154,9 @@ def main():
         llm = LLMChoice("openai", args.model or "qwen3-4b-instruct-2507",
                         f"http://127.0.0.1:{args.port or 8321}/v1", "local")
     report = dict(fixtures_sha256=hashlib.sha256(data).hexdigest(), model=llm.model,
-                  endpoint=llm.base_url, embedding="none", detailed_events=args.detailed_events, cases=[])
-    probe = partial(evaluate, llm=llm, detailed_events=args.detailed_events)
+                  endpoint=llm.base_url, embedding="none", detailed_events=args.detailed_events,
+                  repair_replies=args.repair_replies, cases=[])
+    probe = partial(evaluate, llm=llm, detailed_events=args.detailed_events, repair_replies=args.repair_replies)
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         for result in pool.map(probe, cases):
             report["cases"].append(result)

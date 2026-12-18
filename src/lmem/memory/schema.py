@@ -338,6 +338,8 @@ class MemoryCard:
         }
         if self.event:
             d["event"] = self.event.as_dict()
+            if self.event.group:
+                d["event"]["options"] = [opt.as_dict() if opt else None for opt in self.event.options]
             d["value"] = self.value
         if cite is not None:
             d["cite"] = cite

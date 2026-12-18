@@ -21,6 +21,27 @@ from .timebase import parse_day
 # Exclude display text, which may contain an old excerpt in a migrated space.
 _FIELDS = ",".join("''" if name == "content" else "c." + name for name in CARD_COLUMNS)
 
+_GROUP_WORDS = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth")
+_GROUP = re.compile(
+    r"\b(" + "|".join(_GROUP_WORDS) + r"|\d{1,2}(?:st|nd|rd|th))\s+(?:group|section)\b"
+    r"|\b(?:group|section)\s*#?(\d{1,2})\b|第\s*([一二三四五六七八九十]|\d{1,2})\s*[组組]", re.I)
+
+
+def _referenced_group(session: Session) -> int | None:
+    """Only a single explicit group reference can select among sibling lists."""
+    if len(session.turns) != 1 or session.turns[0].role != "user":
+        return None
+    text = unicodedata.normalize("NFKC", session.turns[0].content).casefold()
+    hits = _GROUP.findall(text)
+    if len(hits) != 1:
+        return None
+    english, number, chinese = hits[0]
+    if english in _GROUP_WORDS:
+        return 1 + _GROUP_WORDS.index(english)
+    if chinese and not chinese.isdecimal():
+        return 1 + "一二三四五六七八九十".index(chinese)
+    return int(number or chinese or english[:-2])
+
 
 def carried_entities(atom, episode, context):
     """Identify complete entity labels imported from old facts without a handle.
@@ -42,6 +63,9 @@ def carried_entities(atom, episode, context):
         # when the next turn refers to one of the alternatives by position.
         for position, item in enumerate(fact.get("items", ()), 1):
             if item:
+                if "group" in fact:
+                    labels.append(item.partition(" / ")[0])
+                    continue
                 entry = option_label(item, position) or item
                 labels.append(re.split(r"\s+\|\s+|\s+[—–=]\s+|[:：]\s*", entry, maxsplit=1)[0])
         for label in labels:
@@ -102,6 +126,9 @@ def _render(card, speaker, cutoff):
         data["value"] = card.event.focus
         if card.event.items:
             data["items"] = card.event.items
+        if card.event.group:
+            position, total = card.event.group
+            data["group"] = {"position": position, "total": total}
         if card.event.arguments:
             data["fields"] = [arg.render() for arg in card.event.arguments]
     if card.scope != "personal":
@@ -164,6 +191,7 @@ def recent_facts(store, session: Session, *, max_tokens: int = 360,
                 " WHERE r.conversation_id=? AND r.session_id<>? AND r.date<=? AND (? IS NULL OR r.rowid<?)"
                 " ORDER BY r.date DESC,r.rowid DESC LIMIT 1", params).fetchone()
         adjacent = set()
+        grouped = {}
         options = []
         seen = set()
         for day, revision, turn, _, *fields in sorted(candidates, reverse=True):
@@ -184,6 +212,8 @@ def recent_facts(store, session: Session, *, max_tokens: int = 360,
             if (previous == (revision, turn) and speaker == "assistant"
                     and card.event and card.event.items):
                 adjacent.add(card.id)
+                if card.event.group:
+                    grouped[card.id] = card.event.group
             elif cost > ordinary:
                 continue  # Never split an attribute or its qualifier.
             seen.add(line)
@@ -193,12 +223,19 @@ def recent_facts(store, session: Session, *, max_tokens: int = 360,
     first = next(((cid, cost) for cid, _, role, cost in options if role == "user"), None)
     chosen = {first[0]} if first else set()
     remaining = ordinary - (first[1] if first else 0)
-    reply_cost = sum(cost for cid, _, _, cost in options if cid in adjacent)
+    target = adjacent
+    if grouped:
+        group = _referenced_group(session)
+        if group is not None:
+            target = {cid for cid, (pos, _) in grouped.items() if pos == group}
+        elif any(total > 1 for _, total in grouped.values()):
+            target = set()  # The other group may already have expired or been forgotten.
+    reply_cost = sum(cost for cid, _, _, cost in options if cid in target)
     # Two separately extracted lists cannot be combined into one ordinal
     # sequence. The model cannot reliably reconstruct which one came first.
-    withheld = len(adjacent) > 1 or reply_cost > remaining + reserve
+    withheld = len(target) > 1 or reply_cost > remaining + reserve
     if not withheld:
-        chosen.update(adjacent)
+        chosen.update(target)
         remaining = max(0, remaining - reply_cost)
     for cid, _, role, cost in options:
         if cid in chosen or (adjacent and role == "assistant"):

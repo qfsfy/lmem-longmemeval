@@ -171,6 +171,8 @@ def open_memory(args, *, path=None, derived=False):
     mode = {"derived_only": True} if derived else {}
     if args.detailed_events:
         mode["detailed_events"] = True
+    if args.repair_replies:
+        mode["repair_replies"] = True
     llm = (LLMChoice(protocol="mock") if args.mode == "structure" else
            LLMChoice(protocol="openai", model=args.model, base_url=args.url, api_key=args.api_key or "local"))
     return InteractiveMemory(
@@ -398,7 +400,10 @@ def main():
     parser.add_argument("--judge-api-key-env")
     parser.add_argument("--snapshot-sha256", help="Trusted manifest SHA-256 to pin on snapshot-replay")
     parser.add_argument("--typed-memory", action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument("--detailed-events", action="store_true",
+    writers = parser.add_mutually_exclusive_group()
+    writers.add_argument("--repair-replies", action="store_true",
+                         help="Enable one bounded extra call for missing structured assistant lists")
+    writers.add_argument("--detailed-events", action="store_true",
                         help="Request explicit event arguments and ordered replies during extraction")
     parser.add_argument("--adaptive-retrieval", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--reader-effort", choices=("low", "medium", "high"),
@@ -407,6 +412,8 @@ def main():
     args = parser.parse_args()
     if args.detailed_events and args.mode not in ("ingest", "structure", "snapshot"):
         parser.error("--detailed-events selects a writer. Replay uses the existing cards.")
+    if args.repair_replies and args.mode not in ("ingest", "structure", "snapshot"):
+        parser.error("--repair-replies selects a writer. Replay uses the existing cards.")
     check_benchmark_routes(parser, args)
     root = args.source_root.resolve()
     sys.path[:0] = [str(root / "src"), str(root), str(ROOT)]
@@ -455,7 +462,7 @@ def main():
               "local_model": "mock" if args.mode == "structure" else args.model,
               "request_timeout_s": args.request_timeout, "operation_timeout_s": args.operation_timeout,
               "embedding": "none", "workers": args.workers, "mode": args.mode,
-              "detailed_events": args.detailed_events}
+              "detailed_events": args.detailed_events, "repair_replies": args.repair_replies}
     result_dir = args.results or args.out
     result_dir.mkdir(parents=True, exist_ok=True)
     manifest = result_dir / (args.mode + ".json")

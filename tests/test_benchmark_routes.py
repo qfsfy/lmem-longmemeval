@@ -42,8 +42,9 @@ def test_probe_uses_local_by_default_and_explicit_plan(config, tmp_path, monkeyp
         argv.append("--coding-plan")
     monkeypatch.setattr(sys, "argv", argv)
 
-    def offline(case, llm, *, detailed_events):
+    def offline(case, llm, *, detailed_events, repair_replies):
         assert not detailed_events
+        assert not repair_replies
         assert llm.api_key == ("ENV:ZAI_CODING_KEY" if use_plan else "local")
         return dict(id=case["id"], status="ok", checks=[True], conflicts=[])
 
@@ -54,6 +55,19 @@ def test_probe_uses_local_by_default_and_explicit_plan(config, tmp_path, monkeyp
     assert report["model"] == ("glm-5.3-flash" if use_plan else "qwen3-4b-instruct-2507")
     assert report["embedding"] == "none"
     assert "secret" not in output.read_text(encoding="utf-8")
+
+
+def test_quantity_probe_cannot_borrow_from_another_option():
+    from lmem.memory.events import EventFrame
+    from lmem.memory.schema import MemoryCard
+
+    event = EventFrame("ports", items=("1 Major €59", None, "3 Minor €62"))
+    card = MemoryCard(kind="atom", content=event.render(), value=event.render(), event=event,
+                      assertion_type="assistant_statement")
+    claim = {"speaker": "assistant", "item": "Major", "number": "59"}
+    assert probe.matches(claim, card)
+    assert not probe.matches(dict(claim, number="62"), card)
+    assert not probe.matches(dict(claim, number="1"), card)
 
 
 def test_split_probe_never_sends_the_gold_or_first_transcript(config, tmp_path, monkeypatch):

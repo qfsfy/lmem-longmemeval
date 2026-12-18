@@ -3,6 +3,7 @@
 import re
 import unicodedata
 from collections import defaultdict
+from dataclasses import replace
 
 
 _CJK = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
@@ -59,6 +60,13 @@ class SourceCopyGuard:
                 yield arg["role"]
                 yield arg["value"]
             yield from (v for v in frame["items"] if v is not None)
+            if frame.get("group"):
+                from .events import ReplyOption
+                for item in frame["items"]:
+                    if item:
+                        option = ReplyOption.parse(item)
+                        yield option.name
+                        yield from (a.value for a in option.fields)
 
     def matches(self, atom):
         for part in self._published_values(atom):
@@ -100,7 +108,7 @@ class SourceCopyGuard:
         anchor = _normal(atom["quote"])
         if not any(anchor in _normal(v) for v in (frame.focus, *kept) if v):
             return None
-        safe = EventFrame(frame.focus, items=kept)
+        safe = replace(frame, items=kept)
         candidate = dict(atom, object=safe.render(), _event=safe.as_dict())
         if self.matches(candidate):
             return None

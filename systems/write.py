@@ -259,10 +259,14 @@ def _reply_atom(reply: AnswerDigest) -> dict:
     # Use a typed turn identifier, then require an exact quote and an actual
     # assistant span in _ground_with_context. Do not give this path state intent.
     frame = EventFrame(reply.topic.strip(), items=tuple(x.strip() or None for x in reply.items))
-    return dict(kind="other", predicate="assistant_reply", source_ids=[f"T{reply.turn}"],
+    return _assistant_atom(reply.turn, frame, reply.quote, getattr(reply, "antecedents", []))
+
+
+def _assistant_atom(turn: int, frame: EventFrame, quote: str, antecedents=()) -> dict:
+    return dict(kind="other", predicate="assistant_reply", source_ids=[f"T{turn}"],
                 subject="assistant", assertion_type="assistant_statement", importance=0.6,
                 object=frame.render() if frame.focus and any(frame.items) else "",
-                quote=reply.quote, date="", antecedents=getattr(reply, "antecedents", []),
+                quote=quote, date="", antecedents=list(antecedents),
                 _event=frame.as_dict())
 
 
@@ -592,11 +596,12 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
                               retry_empty: bool = False,
                               context_lookup=None, update_slot_lookup=None, prior_states=None,
                               on_episode=None, episodes=None, fact_context=(),
-                              detailed_events: bool = False) -> ExtractionResult:
+                              detailed_events: bool = False, repair_replies: bool = False) -> ExtractionResult:
     """Shared, complete-coverage extraction for product interfaces and Oracle.
 
     One call per bounded episode; source roles and offsets survive extraction.
-    At most one history lookup retry per session. Diagnostics never contain text.
+    At most one history lookup and one optional list recovery per session.
+    Diagnostics never contain text.
     """
     if not any((t.content or "").strip() for t in session.turns):
         return ExtractionResult([], "empty_input", {"schema": "", "raw_count": 0,
@@ -765,6 +770,13 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
                 atoms.extend(reviewed)
         if stage != "schema":
             failures.append(stage)
+    repair = {}
+    if (repair_replies and not detailed_events and not failures
+            and not (raw_count and rejected and not atoms)):
+        from systems.reply_repair import recover
+        extra, repair = recover(backend, model_cfg, session, episodes, atoms)
+        calls += repair["repair_calls"]
+        atoms.extend(extra)
     if failures:
         reason = "partial" if atoms or pending else failures[0]
     elif atoms:
@@ -788,6 +800,7 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
               "budget_exhausted": "operation_budget_exhausted" in failures,
               "source_chars": sum(len(t.content) for t in session.turns),
               "pipeline_version": PIPELINE_VERSION}
+    detail.update(repair)
     return ExtractionResult(atoms, reason, detail, retried, pending, retained_slots)
 
 
