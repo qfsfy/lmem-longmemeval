@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from dataclasses import replace
 import json
 from pathlib import Path
 import sys
@@ -96,6 +97,58 @@ def paired_scores(pairs):
     )
 
 
+def _visible_view(card, brief, legacy):
+    """Allow older readers to choose other excerpts, but never add evidence."""
+    content = brief.get("content")
+    if content == card.content:
+        return card
+    if not isinstance(content, str):
+        return None
+    if legacy or not card.event:
+        start, end = "[excerpt] ", " [excerpt ends]"
+        if not content.endswith(end):
+            return None
+        piece = content.removesuffix(end)
+        if piece.startswith(start):
+            piece = piece.removeprefix(start)
+            valid = piece in card.content
+        else:
+            valid = card.content.startswith(piece)
+        return replace(card, content=content) if piece and valid else None
+    event = brief.get("event")
+    if (not card.is_assistant_statement or not isinstance(event, dict)
+            or not card.value or card.content.count(card.value) != 1):
+        return None
+    items = event.get("items")
+    if not isinstance(items, list) or not any(items):
+        return None
+    try:
+        view = card.event.with_items(items)
+    except ValueError:
+        return None
+    value = view.render()
+    return replace(card, event=view, value=value, content=card.content.replace(card.value, value))
+
+
+def _check_evidence(cards, final, budget_version=None):
+    """Check the actual text, speaker, dates, item positions and citation order."""
+    if not isinstance(final, list):
+        raise ValueError("Unbound evidence in first answer")
+    legacy = budget_version == "bounded-evidence-v1"
+    remaining = {c.id: c for c in cards}
+    for pos, brief in enumerate(final, 1):
+        key = brief.get("id") if isinstance(brief, dict) else None
+        card = remaining.pop(key, None) if isinstance(key, str) else None
+        view = _visible_view(card, brief, legacy) if card else None
+        if not view or view.kind == "source_excerpt":
+            raise ValueError("Unbound evidence in first answer")
+        expected = view.brief(pos)
+        if legacy and "value" not in brief:
+            expected.pop("value", None)
+        if snap.digest(expected) != snap.digest(brief):
+            raise ValueError("Unbound evidence in first answer")
+
+
 def _read(path, rows, data_sha256, pin):
     seal = (path / "manifest.sha256").read_text(encoding="ascii").strip()
     if pin and seal != pin:
@@ -119,11 +172,8 @@ def _read(path, rows, data_sha256, pin):
             raise ValueError("Snapshot row mismatch")
         row = rows[key]
         cards = snap.validate(packet, row)
-        allowed = {c.id for c in cards}
-        if any(
-            c["id"] not in allowed or c.get("kind") == "source_excerpt" for c in packet["retrieval"]["final"]
-        ):
-            raise ValueError("Unbound evidence in first answer")
+        trace = packet["retrieval"]
+        _check_evidence(cards, trace["final"], trace["budget"].get("evidence_budget_version"))
         verdict = packet["judge"]["verdict"]
         hypothesis = packet["reader"]["hypothesis"]
         if verdict not in ("yes", "no") or not isinstance(hypothesis, str):

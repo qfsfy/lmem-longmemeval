@@ -6,7 +6,7 @@ must also be present in the plain projection used for indexing and recall.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 import json
 import re
@@ -79,6 +79,14 @@ class EventFrame:
         if not self.group:
             return ()
         return tuple(ReplyOption.parse(v) if v is not None else None for v in self.items)
+
+    def with_items(self, items) -> EventFrame:
+        """Redact complete entries without changing any list position."""
+        items = tuple(items)
+        if len(items) != len(self.items) or any(
+                value is not None and value != old for value, old in zip(items, self.items)):
+            raise ValueError("Only whole reply items may be removed")
+        return replace(self, items=items)
 
     @property
     def display_focus(self) -> str:

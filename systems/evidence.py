@@ -91,7 +91,7 @@ def _fit_event(card, budget: int, question: str):
             break
     if units > budget * 6 or not any(shown):
         return None
-    view = replace(frame, items=tuple(shown))
+    view = frame.with_items(shown)
     value = view.render()
     return replace(card, event=view, value=value, content=left + value + right)
 

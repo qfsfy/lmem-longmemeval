@@ -376,6 +376,52 @@ def test_compare_excludes_mock_answers_and_rejects_corruption(sample):
         compare_events.compare(data, base, base)
 
 
+def test_compare_binds_final_briefs_to_checkpoint_even_when_content_is_clipped():
+    from lmem.memory.events import EventFrame
+    from systems.evidence import budget_evidence
+
+    reply = EventFrame("routes", items=("a " * 2500 + "park", None, "museum", "bridge"))
+    card = MemoryCard("atom", f"tips: {reply.render()} (may change)", value=reply.render(),
+                      event=reply, assertion_type="assistant_statement")
+    note = MemoryCard("note", "sunset " * 3000 + "harbour " * 700)
+    cards = [card, note]
+    visible, stats = budget_evidence(cards, "harbour")
+    assert stats["evidence_clipped_cards"] == 2
+    briefs = [c.brief(i) for i, c in enumerate(visible, 1)]
+    assert briefs[0]["event"]["items"] == [None, None, "museum", "bridge"]
+    assert briefs[1]["content"].startswith("[excerpt] ")
+    compare_events._check_evidence(cards, briefs)
+    compare_events._check_evidence(cards, [card.brief(1), note.brief(2)])
+    for bad in (dict(briefs[0], id="unregistered"), dict(briefs[0], cite=True),
+                dict(briefs[0], content="a forged transcript"), dict(briefs[0], condition="extra"),
+                dict(briefs[0], value="a different projection"), dict(briefs[0], event=reply.as_dict()),
+                dict(briefs[0], turn_start=12), dict(briefs[0], kind="source_excerpt"),
+                dict(briefs[0], extra="hidden")):
+        with pytest.raises(ValueError, match="Unbound evidence"):
+            compare_events._check_evidence(cards, [bad])
+    for items in ((None, "new", "museum", "bridge"), (None, None, "bridge", "museum"),
+                  ("museum", "bridge"), (None, None, None, None)):
+        forged = EventFrame("routes", items=items)
+        brief = dict(briefs[0], event=forged.as_dict(), value=forged.render(),
+                     content=f"tips: {forged.render()} (may change)")
+        with pytest.raises(ValueError, match="Unbound evidence"):
+            compare_events._check_evidence(cards, [brief])
+    for tail in (dict(briefs[0], cite=2), dict(briefs[1], content="[excerpt] forged [excerpt ends]"),
+                 dict(briefs[1], content="harbour [excerpt ends]")):
+        with pytest.raises(ValueError, match="Unbound evidence"):
+            compare_events._check_evidence(cards, [briefs[0], tail])
+    # Historical v1 diagnostics included the full event and a clipped text
+    # projection. They did not yet carry a separate value field.
+    old = card.brief(1)
+    old.pop("value")
+    old["content"] = "[excerpt] park | [item omitted] | muse [excerpt ends]"
+    compare_events._check_evidence(cards, [old], "bounded-evidence-v1")
+    with pytest.raises(ValueError, match="Unbound evidence"):
+        compare_events._check_evidence(cards, [old], "bounded-evidence-v2")
+    with pytest.raises(ValueError, match="Unbound evidence"):
+        compare_events._check_evidence(cards, [dict(old, value="injected")], "bounded-evidence-v1")
+
+
 def test_shared_session_components_include_aliases_and_transitive_overlap():
     rows = [dict(haystack_session_ids=[key], haystack_sessions=[[dict(role=speaker, content=text)]])
             for key, speaker, text in [("a", "user", "Old"), ("a", "user", "Ｆern   trees"),
