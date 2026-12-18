@@ -33,6 +33,7 @@ from lmem.evals.longmemeval import _to_sessions, load_questions
 from lmem.llm.client import _schema_instructions
 from lmem.memory.schema import MemoryCard
 from lmem.memory.source_copy import SourceCopyGuard
+from lmem.memory.sources import SOURCE_TABLES
 from lmem.memory.strength import DecayConfig
 from lmem.memory.timebase import normalize_day
 from lmem.network import normalize_base_url
@@ -135,7 +136,9 @@ def capture(memory, row):
             calls, atoms = [], []
             start = time.perf_counter()
             status = memory.ingest_session(session)
-            if memory.store.conn.execute("SELECT 1 FROM source_messages WHERE content<>'' LIMIT 1").fetchone():
+            conn = memory.store.conn
+            if (conn.execute("SELECT 1 FROM source_messages WHERE content<>'' LIMIT 1").fetchone()
+                    or conn.execute("SELECT 1 FROM pending_inputs WHERE quote<>'' OR reason<>'' LIMIT 1").fetchone()):
                 raise ValueError("Source text survived snapshot ingestion")
             if status["extract_status"] == "extract_exception" or len(atoms) != status["atoms_extracted"]:
                 raise ValueError("Extraction failed or incomplete trace")
@@ -184,6 +187,19 @@ def validate(data, row):
     return cards
 
 
+def _checkpoint_card(row):
+    """Only supply empty fields introduced after the checkpoint's schema."""
+    if not hasattr(MemoryCard, "event"):
+        return row
+    result = {"event": None, **row}
+    if isinstance(result["event"], dict):
+        from lmem.memory.events import EventFrame
+
+        defaults = {k: [] for k in ("group", "layout") if hasattr(EventFrame, k)}
+        result["event"] = {**defaults, **result["event"]}
+    return result
+
+
 def restore(memory, data, cards):
     for card in cards:
         if memory.store.add_card(card) != "inserted":
@@ -191,10 +207,8 @@ def restore(memory, data, cards):
     memory.store.conn.executemany("INSERT INTO atom_meta VALUES(?,?,?)", data["atom_meta"])
     memory.store.conn.commit()
     # JSON arrays represent both tuple and list fields. Compare the canonical
-    # wire representation, permitting only the absent event key of old cards.
-    expected = data["cards"]
-    if hasattr(MemoryCard, "event"):
-        expected = [{"event": None, **row} for row in expected]
+    # wire representation without mutating the original checkpoint.
+    expected = [_checkpoint_card(row) for row in data["cards"]]
     if digest([asdict(c) for c in memory.store.all_cards()]) != digest(expected):
         raise ValueError("Restored store differs from checkpoint")
 
@@ -612,7 +626,7 @@ def run(args):
         query = {k: row[k] for k in ("question", "question_date")}
         with _memory(args, config) as memory:
             restore(memory, {k: data[k] for k in ("cards", "atom_meta")}, cards)
-            for table in ("source_messages", "source_spans", "source_revisions", "memory_evidence"):
+            for table in SOURCE_TABLES:
                 if memory.store.conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
                     raise ValueError("Unexpected source records in snapshot reader")
             embedder, info = vectors(args.out / "private" / (name + ".f32"), cards, row["question"],

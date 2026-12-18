@@ -250,10 +250,20 @@ def test_event_checkpoint_round_trip_and_pre_frame_snapshot():
         store.add_card(MemoryCard("profile", "city", value="Paris"))
         cards = store.all_cards()
     packet = json.loads(json.dumps(dict(cards=[asdict(c) for c in cards], atom_meta=[])))
+    # Early event checkpoints predate the optional list position metadata.
+    for row in packet["cards"][:2]:
+        row["event"].pop("group", None)
+        row["event"].pop("layout", None)
     packet["cards"][-1].pop("event")
     with snap.interactive.InteractiveMemory(store_path=":memory:") as memory:
         snap.restore(memory, packet, [MemoryCard(**c) for c in packet["cards"]])
         assert [c.event for c in memory.store.all_cards()] == [event, reply, None]
+    assert "group" not in packet["cards"][0]["event"]
+    packet["cards"][1]["event"]["group"] = [1, 2]
+    with snap.interactive.InteractiveMemory(store_path=":memory:") as memory:
+        with pytest.raises(ValueError, match="differs from checkpoint"):
+            snap.restore(memory, packet, cards)
+    packet["cards"][1]["event"].pop("group")
     packet["cards"][0]["content"] = "changed since validation"
     with snap.interactive.InteractiveMemory(store_path=":memory:") as memory:
         with pytest.raises(ValueError, match="differs from checkpoint"):
@@ -290,16 +300,38 @@ def test_checkpoint_erases_source_before_retrieval(sample, monkeypatch, option):
     assert len(seen) == 4
 
 
-def test_initial_snapshot_rejects_a_contaminated_reader_before_vectorization(sample, monkeypatch):
+@pytest.mark.parametrize("insert", [
+    "INSERT INTO source_spans VALUES('unexpected', 'm', 0, 1)",
+    "INSERT INTO pending_inputs(pending_id, quote) VALUES('unexpected', 'unresolved note')",
+    "INSERT INTO source_heads(session_id, revision_id) VALUES('unexpected', 'head')",
+])
+def test_initial_snapshot_rejects_a_contaminated_reader_before_vectorization(sample, monkeypatch, insert):
     restore = snap.restore
 
     def contaminate(memory, data, cards):
         restore(memory, data, cards)
-        memory.store.conn.execute("INSERT INTO source_spans VALUES('unexpected', 'm', 0, 1)")
+        memory.store.conn.execute(insert)
 
     monkeypatch.setattr(snap, "restore", contaminate)
     monkeypatch.setattr(snap, "vectors", blocked)
     with pytest.raises(ValueError, match="source records"):
+        sample("--snapshot-embedding", "hash")
+
+
+@pytest.mark.parametrize("entry", [("unresolved note", ""), ("", "source-bearing explanation")])
+def test_snapshot_capture_refuses_unexpired_pending_text(sample, monkeypatch, entry):
+    ingest = snap.interactive.InteractiveMemory.ingest_session
+
+    def contaminate(memory, session):
+        status = ingest(memory, session)
+        memory.store.conn.execute(
+            "INSERT INTO pending_inputs(pending_id, quote, reason) VALUES('unexpected', ?, ?)", entry
+        )
+        return status
+
+    monkeypatch.setattr(snap.interactive.InteractiveMemory, "ingest_session", contaminate)
+    monkeypatch.setattr(snap, "vectors", blocked)
+    with pytest.raises(ValueError, match="Source text"):
         sample("--snapshot-embedding", "hash")
 
 
