@@ -23,6 +23,7 @@ WEEK_PHRASE = re.compile(
     r"|(?:上上|下下|上|本|这|下)个?(?:周末|周|星期|礼拜)(?![一二三四五六日天])", re.I)
 _MONTH_ALIASES = {word: i for i, name in enumerate(MONTH_NAMES, 1) for word in (name, name[:3])}
 _MONTH_ALIASES["sept"] = 9
+MONTH_END = re.compile(r"\b(?:" + "|".join(_MONTH_ALIASES) + r")$", re.I)
 _MONTH = "(?:" + "|".join(_MONTH_ALIASES) + r")\.?"
 _DAY = r"[0-9]{1,2}(?:st|nd|rd|th)?"
 _NAMED = re.compile(
@@ -30,13 +31,31 @@ _NAMED = re.compile(
 _NUMERALS = str.maketrans("零〇一二三四五六七八九", "00123456789")
 _NUM = r"(?:[0-9]{1,2}|[一二三四五六七八九十]{1,3})"
 _NAMED_ZH = re.compile(rf"([0-9零〇一二三四五六七八九]{{4}})年({_NUM})月({_NUM})[日号]")
+_NAMED_MONTH = re.compile(rf"(?:in )?({_MONTH}),? ([0-9]{{4}})")
+_NAMED_MONTH_ZH = re.compile(rf"([0-9零〇一二三四五六七八九]{{4}})年({_NUM})月(?![0-9一二三四五六七八九十])")
 _YEAR_FIRST = re.compile(r"([0-9]{4})([-/.])([0-9]{1,2})\2([0-9]{1,2})")
 _YEAR_LAST = re.compile(r"([0-9]{1,2})([-/])([0-9]{1,2})\2([0-9]{4})")
+
+# Calendar labels missing a year or a date convention remain literal. Do
+# not turn bare ratios, sports scores or clock ranges into timestamps.
+PARTIAL_DAY = re.compile(
+    rf"\bon (?:{_MONTH} (?:the )?{_DAY}|{_DAY} (?:of )?{_MONTH}|"
+    rf"(?:0?[1-9]|1[0-2])/(?:0?[1-9]|[12]\d|3[01]))(?![\d/]|,?\s+\d{{4}}|\s+of\b)"
+    r"|(?<![\d年])(?:0?[1-9]|1[0-2])月(?:0?[1-9]|[12]\d|3[01])[日号]", re.I)
+_CLOCK_HM = r"(?:[01]?\d|2[0-3]):[0-5]\d"
+_MERIDIEM = r"(?:0?[1-9]|1[012])(?::[0-5]\d)?\s*(?:am|pm)"
+_HOUR_ZH = r"(?:0?\d|1[0-2]|零|一|二|两|三|四|五|六|七|八|九|十[一二]?)"
+_MINUTE_ZH = r"(?:[0-5]?\d|[零一二三四五]?[一二三四五六七八九]|[一二三四五]?十[一二三四五六七八九]?)"
+CLOCK = re.compile(
+    rf"\bat (?P<en>{_MERIDIEM}|{_CLOCK_HM})(?![\w:]|\s*(?:am|pm)\b)"
+    rf"|(?P<zh>(?:上午|下午|早上|晚上|中午|凌晨)(?:{_CLOCK_HM}|"
+    rf"{_HOUR_ZH}点(?:半|{_MINUTE_ZH}分)?))(?![\d:一二三四五六七八九十零多刻])", re.I)
 
 # The same grammar is used to find potential anchors and to resolve a selected
 # phrase. More than one anchor in the local clause usually means abstention.
 DAY_PATTERNS = (_WEEK_EN, _WEEK_ZH, _NAMED, _NAMED_ZH,
                 re.compile(r"(?:on )?[0-9]{1,2}[-/][0-9]{1,2}[-/][0-9]{4}"))
+MONTH_PATTERNS = (_NAMED_MONTH, _NAMED_MONTH_ZH)
 
 
 def _number(value: str) -> int:
@@ -46,6 +65,19 @@ def _number(value: str) -> int:
         raise ValueError("Invalid day or month")
     tens, sep, units = value.translate(_NUMERALS).partition("十")
     return int(tens or "1") * 10 + int(units or "0") if sep else int(tens)
+
+
+def absolute_month(phrase: str) -> str:
+    """Keep the stated year and month, including the month in a past report."""
+    try:
+        if m := _NAMED_MONTH.fullmatch(phrase):
+            month = _MONTH_ALIASES[m[1].rstrip(".")]
+            return date(int(m[2]), month, 1).isoformat()[:7]
+        if m := _NAMED_MONTH_ZH.fullmatch(phrase):
+            return date(int(m[1].translate(_NUMERALS)), _number(m[2]), 1).isoformat()[:7]
+    except ValueError:
+        return ""
+    return ""
 
 
 def absolute_day(phrase: str) -> str:

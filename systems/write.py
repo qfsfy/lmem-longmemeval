@@ -23,7 +23,7 @@ from lmem.listener.paths import data_root
 from lmem.memory.schema import (UPDATE_PREDICATES, MemoryCard, Session, canonical_predicate,
                                fact_tokens, fact_value_identity, same_fact)
 from lmem.memory.store import MemoryStore
-from lmem.memory.events import Argument, EventFrame, event_time, option_label, retain_relative_week
+from lmem.memory.events import Argument, EventFrame, event_time, option_label, retain_time_labels
 from lmem.memory.input_pipeline import (PIPELINE_VERSION, InputConfig, format_episode, estimate_tokens)
 from lmem.memory.grounding import contextual_episodes, ground_atom
 from lmem.memory import grounding as grounding_protocol
@@ -485,10 +485,9 @@ def _ground_event(item, ep):
         when = event_time(frame, span.date, span.text, primary[0]["quote"], atom["date"])
         if when != atom["date"]:
             atom.update(date=when, time_precision={0: "unknown", 4: "year", 7: "month", 10: "day"}[len(when)])
-        if not when:
-            enriched = retain_relative_week(frame, span.text, primary[0]["quote"])
-            if enriched != frame and len(enriched.render()) <= grounding_protocol.MAX_ATOM_OBJECT_CHARS:
-                atom.update(object=enriched.render(), _event=enriched.as_dict())
+        enriched = retain_time_labels(frame, span.text, primary[0]["quote"], when)
+        if enriched != frame and len(enriched.render()) <= grounding_protocol.MAX_ATOM_OBJECT_CHARS:
+            atom.update(object=enriched.render(), _event=enriched.as_dict())
     return atom, reason
 
 

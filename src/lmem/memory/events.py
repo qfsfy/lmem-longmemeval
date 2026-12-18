@@ -12,7 +12,8 @@ import json
 import re
 import unicodedata
 
-from .event_dates import DAY_PATTERNS, WEEK_PHRASE, absolute_day, weekday_shift
+from .event_dates import (CLOCK, DAY_PATTERNS, MONTH_END, MONTH_PATTERNS, PARTIAL_DAY,
+                          WEEK_PHRASE, absolute_day, absolute_month, weekday_shift)
 from .fact_relations import DATE_PREFIX, MONTH_NAMES
 from .timebase import parse_day
 
@@ -141,6 +142,7 @@ def option_label(item: str, position: int) -> str:
 _WHEN = {"when", "event_date", "date", "日期", "发生时间", "时间"}
 _BOUNDARY = re.compile(r"[.!?;](?=\s|$)|[。！？；\n]")
 _DAYS = {"today": 0, "yesterday": -1, "tomorrow": 1, "day before yesterday": -2,
+         "the day before yesterday": -2, "the day after tomorrow": 2,
          "day after tomorrow": 2, "今天": 0, "昨天": -1, "前天": -2, "明天": 1, "后天": 2,
          "later today": 0, "earlier today": 0, "this morning": 0,
          "this afternoon": 0, "this evening": 0, "tonight": 0, "last night": -1,
@@ -163,16 +165,22 @@ def _options(values):
 # duration, clock, week number or bare integer is not an occurrence date.
 _DEICTIC = _options((*_DAYS, *_MONTHS, *_YEARS))
 _NUMBER = rf"(?:[0-9]{{1,4}}|{_options(_COUNT)})"
-_CALENDAR_DAYS = "|".join(p.pattern for p in DAY_PATTERNS)
+_CALENDAR = "|".join(p.pattern for p in (*DAY_PATTERNS, *MONTH_PATTERNS))
 _OFFSET = re.compile(
     rf"(?:(in) )?({_NUMBER}) (days?|weeks?|months?|years?)( ago| from now)?"
     rf"|([0-9]{{1,4}}|[一二两三四五六七八九十])(天|周|个月|年)(前|后)")
 _MARKER = re.compile(
-    rf"(?<![a-z0-9])(?:{_CALENDAR_DAYS}|{_DEICTIC}|{DATE_PREFIX.pattern}"
+    rf"(?<![a-z0-9])(?:{_CALENDAR}|{_DEICTIC}|{DATE_PREFIX.pattern}"
     rf"|in {_NUMBER} (?:days?|weeks?|months?|years?)"
     rf"|{_NUMBER} (?:days?|weeks?|months?|years?) (?:ago|from now)"
     rf"|{_NUMBER}(?:天|周|个月|年)(?:前|后))(?![a-z0-9])", re.I)
-_CLAUSE = re.compile(r"[,，]|\b(?:but|whereas|while|then)\b|但是|不过|然后|而我", re.I)
+_CLAUSE = re.compile(
+    r"[,，]|\b(?:but|whereas|while|(?:and )?then)\b|但是|不过|然后|而我"
+    r"|(?P<coord>\band\b(?=\s+(?:I|you|we|she|he|it|they)\b)|(?:并且|而且|同时)(?=[我你他她它]))", re.I)
+_NOT_OCCURRENCE = re.compile(
+    r"\b(?:by|until|after|before|for|from|to|through|since|between|due|not|about|around|roughly|"
+    r"almost|nearly|over|than)\s+(?:on\s+)?$|(?:改到|改为|改至|推迟到|推迟至|延至|定在|定为|截至|截止到|"
+    r"大约|大概|约|近|不是|不到|超过|并非|绝非|不会在)$")
 _INDIRECT = re.compile(
     r"\b(?:before|after|since|until|following|prior to|later|earlier|every|each|within|during"
     r"|last week|next week|this week|weekend|for the past)\b"
@@ -207,24 +215,32 @@ def _at_quote(text: str, quote: str) -> str:
     """Limit calendar evidence to the unique clause containing the primary quote."""
     if not quote:
         return text
-    if text.count(quote) != 1 or _BOUNDARY.search(quote.rstrip(".!?;。！？；")):
+    if text.count(quote) != 1:
         return ""
     start = text.index(quote)
     end = start + len(quote)
     left = 0
     for boundary in _BOUNDARY.finditer(text):
+        if (boundary[0] == "." and MONTH_END.search(text, 0, boundary.start())
+                and re.match(r"\s*\d", text[boundary.end():])):
+            continue
         if boundary.end() <= start:
             left = boundary.end()
         elif boundary.end() >= end:
             text = text[:boundary.end()]
             break
+        else:
+            return ""  # The anchor itself crosses a sentence boundary.
     # A fronted date and a comma inside a calendar date belong to the
     # following event. Other clauses must not lend their dates to this one.
     for boundary in _CLAUSE.finditer(text, left):
+        if boundary["coord"] and not (_MARKER.search(text, left, boundary.start())
+                                      and _MARKER.search(text, boundary.end())):
+            continue  # A coordinated subject can share a single occurrence.
         if boundary[0] in {",", "，"}:
             prefix = text[left:boundary.start()].strip()
             if (_MARKER.fullmatch(prefix) or WEEK_PHRASE.fullmatch(prefix) or
-                    (re.search(r"\d(?:st|nd|rd|th)?$", prefix, re.I)
+                    ((MONTH_END.search(prefix) or re.search(r"\d(?:st|nd|rd|th)?$", prefix, re.I))
                      and re.match(r"\s*\d{4}\b", text[boundary.end():]))):
                 continue
         if boundary.end() <= start:
@@ -238,6 +254,13 @@ def _direct_time(phrase: str) -> bool:
     return bool(_relative(phrase) or absolute_day(phrase) or _MARKER.fullmatch(phrase))
 
 
+def _qualified(text: str, start: int, end: int) -> bool:
+    """Dates used as bounds or noun modifiers are not by themselves event dates."""
+    return bool(_NOT_OCCURRENCE.search(text[:start])
+                or re.match(r"(?:'s|’s|\s+(?:morning|afternoon|evening|night)['’]s|"
+                            r"[以之]?[前后]|左右|上下|的|那[笔场天次份个张件批])", text[end:]))
+
+
 def anchored_time(frame: EventFrame, reported: str, evidence: str, quote: str = "") -> str:
     """Resolve an explicitly selected, literal deictic expression, if unambiguous.
 
@@ -249,25 +272,26 @@ def anchored_time(frame: EventFrame, reported: str, evidence: str, quote: str = 
         return ""
     phrase = unicodedata.normalize("NFKC", frame.when).casefold()
     relative = _relative(phrase)
-    absolute = absolute_day(phrase)
+    absolute = absolute_day(phrase) or absolute_month(phrase)
     shift = weekday_shift(phrase, day)
     if not absolute and not relative and shift is None:
         return ""
     text = unicodedata.normalize("NFKC", evidence).casefold()
+    anchor = unicodedata.normalize("NFKC", quote).casefold()
+    clause = _at_quote(text, anchor)
+    if not clause or (anchor and len(_markers(clause)) > 1):
+        return ""
     # A bare 'yesterday' inside 'the day before yesterday' or a clipped
     # '2 days ago' inside '12 days ago' is not the same reference.
     en = phrase.isascii()
     pattern = (r"(?<!\w)" + re.escape(phrase) + r"(?!\w)" if en
                else r"(?<![\d一二两三四五六七八九十百千万大])" + re.escape(phrase))
-    hits = list(re.finditer(pattern, text))
+    hits = list(re.finditer(pattern, clause))
     if len(hits) != 1:
         return ""
-    prefix = text[:hits[0].start()]
-    if re.search(r"(?:\b(?:before|after|by|until|about|around|roughly|almost|nearly|not|over|than)\s+"
-                 r"|\d[.,/\-]|(?:half|quarter) (?:of )?"
-                 r"|大约|大概|约|近|不是|不到|超过|并非|绝非|不会在)$", prefix):
-        return ""
-    if re.match(r"(?:[以之]?[前后]|左右|上下)", text[hits[0].end():]):
+    prefix = clause[:hits[0].start()]
+    if (_qualified(clause, hits[0].start(), hits[0].end())
+            or re.search(r"(?:\d[.,/\-]|(?:half|quarter) (?:of )?)$", prefix)):
         return ""
     # An unqualified Chinese offset can also be an interval from a named
     # event (e.g. 交货三天后). Only resolve it at a boundary or clear deictic.
@@ -275,13 +299,9 @@ def anchored_time(frame: EventFrame, reported: str, evidence: str, quote: str = 
             and re.search(r"[\u3400-\u9fff]$", prefix)
             and not re.search(r"(?:我|我们|在|于|今天起|现在起|今天算起|现在算起)$", prefix)):
         return ""
-    anchor = unicodedata.normalize("NFKC", quote).casefold()
-    clause = _at_quote(text, anchor)
-    if not re.search(pattern, clause):
-        return ""
     # 'Finished in two weeks' states a duration. Only resolve a forward
     # offset when it is itself the whole phrase or future intent is explicit.
-    if (quote and phrase.startswith("in ") and phrase != clause.strip()
+    if (quote and phrase.startswith("in ") and _OFFSET.fullmatch(phrase) and phrase != clause.strip()
             and not re.search(r"\b(?:will|shall|going to)\b|['’]ll\b", clause)):
         return ""
     if absolute:
@@ -315,12 +335,17 @@ def _related(clause: str, quote: str, m: re.Match) -> bool:
     return True
 
 
-def _local_time(clause: str, quote: str, reported: str) -> str:
-    """Use a single clear date near the action when no occurrence was extracted."""
+def _markers(clause: str) -> list[re.Match]:
     markers = list(_MARKER.finditer(clause))
     # In '从今天起三天后', '今天' introduces the offset, not a second event.
     if len(markers) == 2 and clause[markers[0].start():markers[1].start()] in {"今天起", "今天算起"}:
-        markers = markers[1:]
+        return markers[1:]
+    return markers
+
+
+def _local_time(clause: str, quote: str, reported: str) -> str:
+    """Use a single clear date near the action when no occurrence was extracted."""
+    markers = _markers(clause)
     if len(markers) != 1 or not _related(clause, quote, markers[0]):
         return ""
     m, = markers
@@ -351,26 +376,85 @@ def retain_relative_week(frame: EventFrame, evidence: str, quote: str) -> EventF
     return EventFrame(frame.focus, (*frame.arguments, Argument(role, value)))
 
 
+def retain_time_labels(frame: EventFrame, evidence: str, quote: str, occurrence: str) -> EventFrame:
+    """Recover only a single scoped date label or clock missing from a user event.
+
+    Calendar precision is stored separately. A local clock is never a date.
+    Keep a slash date literally when the ordering convention is unknown.
+    """
+    if frame.items:
+        return frame
+    if not occurrence:
+        frame = retain_relative_week(frame, evidence, quote)
+    clause = unicodedata.normalize("NFKC", _at_quote(evidence, quote)).casefold()
+    anchor = unicodedata.normalize("NFKC", quote).casefold()
+    markers = _markers(clause)
+    if (not anchor or not clause or len(markers) > 1
+            or any(_qualified(clause, m.start(), m.end()) for m in markers)):
+        return frame
+
+    def label(pattern: re.Pattern) -> str:
+        candidates = list(pattern.finditer(clause))
+        if len(candidates) != 1:
+            return ""
+        m, = candidates
+        if (not _related(clause, anchor, m) or _qualified(clause, m.start(), m.end())
+                or re.match(r"\s*(?:[-–—~至到前后]|to\b|until\b|(?:[a-z]{1,2}[sd]t|gmt|utc)\b)", clause[m.end():])):
+            return ""
+        return m[0].removeprefix("on ").removeprefix("at ")
+
+    text = unicodedata.normalize("NFKC", frame.render()).casefold()
+    args = list(frame.arguments)
+    if (not occurrence and not any(a.role.casefold() in _WHEN for a in args)
+            and not _MARKER.search(clause) and not WEEK_PHRASE.search(clause)):
+        day = label(PARTIAL_DAY)
+        if day and day not in text:
+            args.append(Argument("when" if day.isascii() else "时间", day))
+    if (not any(a.role.casefold() in {"clock", "time", "时刻", "钟点"} for a in args)
+            and not re.search(r"\d:\d|\d\s*(?:am|pm)\b|\d点", text)):
+        clock = label(CLOCK)
+        if clock and clock not in text:
+            args.append(Argument("clock" if clock.isascii() else "时刻", clock))
+    return EventFrame(frame.focus, tuple(args))
+
+
 def _supports_precision(clause: str, proposed: str) -> bool:
     """Allow a contextual year on a matching month/day, never on a bare count."""
     if not re.fullmatch(r"[0-9]{4}(?:-[0-9]{2}){0,2}", proposed):
         return False
+
+    def valid(pattern: str) -> bool:
+        matches = list(re.finditer(pattern, clause))
+        return len(matches) == 1 and not _qualified(clause, matches[0].start(), matches[0].end())
+
     if len(proposed) == 4:
-        return bool(re.search(rf"(?:\b(?:in|since|during) {proposed}\b|(?<!\d){proposed}年)", clause))
+        return valid(rf"(?:\b(?:in|during) {proposed}\b|(?<!\d){proposed}年)")
     year, month = proposed.split("-")[:2]
     if not 1 <= int(month) <= 12:
         return False
-    if re.search(rf"(?<!\d){year}[-/年]0?{int(month)}(?!\d)", clause) and len(proposed) == 7:
-        return True
     word = MONTH_NAMES[int(month) - 1]
     if len(proposed) == 7:
-        return bool(re.search(rf"\b{word}\b(?:\s+{year}|(?!\s+\d))|(?<![\d年])0?{int(month)}月", clause))
+        # An English modal "may" on its own does not identify a calendar month.
+        name = rf"\b{word}\b"
+        if word == "may":
+            name = rf"(?:(?<=in ){name}|{name}(?=,?\s+{year}\b))"
+        return valid(rf"(?<!\d){year}[-/]0?{int(month)}(?!\d|[-/]\d)"
+                     rf"|(?<![\d年])(?:{year}年)?0?{int(month)}月(?!\d)"
+                     rf"|{name}(?:,?\s+{year}\b|(?!,?\s+\d))")
+    if not parse_day(proposed):
+        return False
     day = int(proposed[8:])
     # A stated year, including an invalid date, cannot be replaced by an
     # invented one. Fully specified days are handled by absolute_day.
-    return bool(re.search(
-        rf"(?<![\d/年-])(?:\b{word}\s+0?{day}(?:st|nd|rd|th)?\b"
-        rf"|0?{int(month)}月0?{day}[日号]|0?{int(month)}/0?{day}(?![\d/]))(?!,?\s*\d{{4}})", clause))
+    ordinal = rf"0?{day}(?:st|nd|rd|th)?"
+    if valid(rf"(?<![\d/年-])(?:\b{word} (?:the )?{ordinal}\b"
+             rf"|\b{ordinal} (?:of )?{word}\b|0?{int(month)}月0?{day}[日号])(?!,?\s*\d{{4}})"):
+        return True
+    # Require both a date cue and unambiguous order for slash notation.
+    # Fractions and model identifiers should not date a purchase or a payment.
+    if day <= 12 and int(month) != day:
+        return False
+    return valid(rf"\bon (?:0?{int(month)}/0?{day}|0?{day}/0?{int(month)})(?![\d/]|\s+of\b)")
 
 
 def event_time(frame: EventFrame, reported: str, evidence: str, quote: str, proposed: str) -> str:

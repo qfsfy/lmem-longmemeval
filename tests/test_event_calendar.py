@@ -103,7 +103,7 @@ def test_conflicting_occurrence_fields_are_not_resolved_by_a_model_guess():
     ("2月", "我在2月付款。", "付款", "2024-02", "2024-02"),
     ("", "I paid on February 8th.", "paid", "2024-02-10", ""),
     ("", "I paid on February 8th, 2023.", "paid", "2024-02-08", "2023-02-08"),
-    ("", "I paid in February 2023.", "paid", "2024-02", ""),
+    ("", "I paid in February 2023.", "paid", "2024-02", "2023-02"),
     ("", "I paid for tomorrow's show.", "paid", "2024-03-02", ""),
     ("", "I paid for the movie tomorrow.", "paid", "2024-03-02", ""),
     ("", "I paid for a ticket for tomorrow.", "paid", "", ""),
