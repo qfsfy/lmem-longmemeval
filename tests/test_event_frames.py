@@ -322,8 +322,8 @@ def test_one_request_with_compact_and_detailed_protocols_and_the_same_event_proj
     assert schema is expected
     wire = _schema_instructions(schema, "extract", prompt)
     assert ("antecedents" in wire) == prior
-    assert ('"replies"' in prompt) == ('"replies"' in wire) == detailed
-    assert ('"fields"' in wire) == ('"when"' in wire) == detailed
+    assert '"replies"' in prompt and '"replies"' in wire and '"when"' in wire
+    assert ('"fields"' in wire) == detailed
     assert ("source languages" in wire) == detailed
     card = atom_to_card(result.atoms[0], _history())
     assert card.event.when == "yesterday" and card.event.focus == "North crane"

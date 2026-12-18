@@ -136,11 +136,15 @@ class EventFrame:
                 args.append(Argument("", field))
             else:
                 args.append(Argument(key.strip(), value.strip()))
+        return cls(focus.strip(), tuple(args)).with_occurrence(when)
+
+    def with_occurrence(self, when: str) -> EventFrame:
+        """Preserve inline roles and any competing time evidence for validation."""
         when = when.strip()
-        if when and not any(a.role.casefold() in _WHEN and a.value == when for a in args):
-            role = "时间" if re.search(r"[\u3400-\u9fff]", when) else "when"
-            args.insert(0, Argument(role, when))
-        return cls(focus.strip(), tuple(args))
+        if not when or any(a.role.casefold() in _WHEN and a.value == when for a in self.arguments):
+            return self
+        role = "时间" if re.search(r"[\u3400-\u9fff]", when) else "when"
+        return replace(self, arguments=(Argument(role, when), *self.arguments))
 
     @property
     def when(self) -> str:

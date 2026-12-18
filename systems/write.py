@@ -212,20 +212,16 @@ class ReferencedAtomOut(AtomOut):
 
 
 class CompactAtomOut(AtomOut):
-    # Request the original compact object, still accept the richer response.
+    # Keep role/value pairs inline. Occurrence cues and reply positions
+    # are separate, so callers can independently verify their scope.
     localize_schema_hint: ClassVar[bool] = False
 
     @classmethod
     def model_json_schema(cls, *args, **kwargs):
         schema = super().model_json_schema(*args, **kwargs)
-        defs = schema["$defs"]
-        schema["properties"].pop("replies")
-        for name in ("AnswerDigest", "ReferencedReply"):
-            defs.pop(name, None)
         for name in ("Atom", "ReferencedAtom"):
-            if name in defs:
-                for key in ("fields", "when"):
-                    defs[name]["properties"].pop(key)
+            if name in schema["$defs"]:
+                schema["$defs"][name]["properties"].pop("fields")
         return schema
 
 
@@ -246,9 +242,13 @@ def _event_fields(item: dict) -> dict:
             or item.get("kind") == "profile"
             or canonical_predicate(item.get("predicate", "")) in UPDATE_PREDICATES):
         return item
-    if not fields and not when.strip():
+    if not fields:
         frame = EventFrame.from_compact(item["object"].strip())
-        if frame is None:
+        if frame is not None:
+            frame = frame.with_occurrence(when)
+        elif when.strip():
+            frame = EventFrame.from_fields(item["object"], [], when)
+        else:
             return item
     else:
         frame = EventFrame.from_fields(item["object"], fields, when)
@@ -545,10 +545,29 @@ def _ground_with_context(item, ep, context):
     return _project_grounded_event(atom, reason, ep)
 
 
+def _turn_checklist(spans, chinese: bool) -> str:
+    """Only trusted NEW turn numbers enter the instructions. Never parse text for handles."""
+    by_role = {"user": [], "assistant": []}
+    for span in spans:
+        if span.role in by_role and type(span.turn_index) is int and span.turn_index >= 0:
+            by_role[span.role].append(f"T{span.turn_index}")
+    lines = []
+    if users := by_role["user"]:
+        task = ("逐轮检查用户陈述。分别记录发生时间、钟点、持续时长和期限。" if chinese else
+                "Check each user turn. Keep occurrence, clock, duration and deadline distinct.")
+        lines.append("atoms (" + ", ".join(users) + ") — " + task)
+    if replies := by_role["assistant"]:
+        task = ("逐轮检查助手答复。每个有实质结果的轮次单独写一项，按原序逐项提炼，引用该轮的准确短语。" if chinese else
+                "Check each assistant turn separately. One entry for each substantive answer. "
+                "Preserve every distinct result in order and cite exact words from its own turn.")
+        lines.append("replies (" + ", ".join(replies) + ") — " + task)
+    return "".join("\n" + line for line in lines)
+
+
 def _extract_call_once(backend, model_cfg: ModelConfig, session: Session,
                        dialogue: str, turns_extra: list[dict],
                        fast_fail: bool, max_tokens: int | None, fact_context=(),
-                       detailed_events: bool = False):
+                       detailed_events: bool = False, new_spans=()):
     """单次抽取调用 → (stage, raw_atoms, finish_reason, latency_ms, text_len,
     data_none)。stage ∈ {"schema", "empty_completion", "parse_failed", "truncated"}。"""
     if fast_fail:
@@ -560,6 +579,7 @@ def _extract_call_once(backend, model_cfg: ModelConfig, session: Session,
         schema = ReferencedAtomOut if fact_context else AtomOut
     else:
         schema = CompactReferencedAtomOut if fact_context else CompactAtomOut
+        prompt += _turn_checklist(new_spans, chinese)
     preamble = ""
     if fact_context:
         prompt += _reference_instructions(chinese)
@@ -642,7 +662,7 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
         cfg = replace(model_cfg, max_tokens=budget) if model_cfg is not None else model_cfg
         try:
             stage, raw, finish, latency, length, none = _extract_call_once(
-                backend, cfg, session, dialogue, turns_extra, fast_fail, None, fact_context, detailed_events)
+                backend, cfg, session, dialogue, turns_extra, fast_fail, None, fact_context, detailed_events, new_spans=ep.spans)
         except OperationBudgetExceeded:
             failures.append("operation_budget_exhausted")
             break
@@ -652,7 +672,7 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
         if retry_empty and stage in ("empty_completion", "truncated") and latency < 10000:
             stage, raw, finish, latency, length, none = _extract_call_once(
                 backend, cfg, session, dialogue, turns_extra, fast_fail,
-                min(8192, budget * 2) if stage == "truncated" else None, fact_context, detailed_events)
+                min(8192, budget * 2) if stage == "truncated" else None, fact_context, detailed_events, new_spans=ep.spans)
             calls += 1
             text_len += length
             retried, data_none = True, none
@@ -715,7 +735,7 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
                         stage2, raw2, finish, latency, length, none = _extract_call_once(
                             backend, cfg, session, format_episode(ep, turn_handles=True),
                             [{"role": z.role, "content": z.text} for z in spans], fast_fail, None,
-                            fact_context, detailed_events)
+                            fact_context, detailed_events, new_spans=ep.spans)
                     except OperationBudgetExceeded:
                         failures.append("operation_budget_exhausted")
                     else:
