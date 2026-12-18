@@ -281,6 +281,37 @@ def test_checkpoint_erases_source_before_retrieval(sample, monkeypatch, option):
     assert len(seen) == 4
 
 
+def test_recoverable_failure_is_counted_without_losing_primary_facts(sample, tmp_path, monkeypatch):
+    from lmem.llm.client import MockBackend
+    from systems.reply_repair import MissingReplies
+
+    data = tmp_path / "input.json"
+    rows = read(data)
+    rows[0]["haystack_sessions"][0].append(dict(
+        role="assistant", has_answer=False,
+        content=("1. **River Studio** offers day tickets for $20, with a small terrace.\n"
+                 "2. **Mill Hall** has a weekend pass for $30 including equipment rental.")))
+    data.write_text(json.dumps(rows), encoding="utf-8")
+    original = MockBackend.complete
+
+    def timeout(self, **kwargs):
+        if kwargs.get("schema") is MissingReplies:
+            raise TimeoutError("Private response detail")
+        return original(self, **kwargs)
+
+    monkeypatch.setattr(MockBackend, "complete", timeout)
+    base = sample("--repair-replies")
+    packet = read(base / "private/0000.json")
+    assert packet["cards"]
+    calls = packet["extraction"][0]["calls"]
+    assert calls[-1]["error_type"] == "TimeoutError" and calls[-1]["usage"] == {}
+    assert "Private response detail" not in json.dumps(packet)
+    stats = read(base / "report.json")["stages"]["write"]
+    assert stats["failed_calls"] == 1 and stats["missing_usage"] >= 1
+    assert stats["calls"] >= 2
+    sample(result="replay")
+
+
 def test_compare_excludes_mock_answers_and_rejects_corruption(sample):
     base = sample()
     data = base.parent / "input.json"

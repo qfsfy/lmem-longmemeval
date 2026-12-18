@@ -121,6 +121,11 @@ def capture(memory, row):
             reply = complete(**kw)
             event.update(usage=tokens(reply.usage), finish_reason=reply.finish_reason)
             return reply
+        except Exception as exc:
+            # A failed optional call need not invalidate the primary write.
+            # Never record the exception message or the provider's response.
+            event.update(usage={}, error_type=type(exc).__name__)
+            raise
         finally:
             event["ms"] = elapsed(start)
 
@@ -385,6 +390,7 @@ def report(records, replay):
         if not replay:
             for step in data["extraction"]:
                 cost("write", step["ms"], [c["usage"] for c in step["calls"]])
+                costs["write"]["failed_calls"] += sum("error_type" in c for c in step["calls"])
             if info := data["vectors"]:
                 cost("vectors", info["ms"], info["usage"])
         cost("retrieval", data["retrieval"]["ms"], [])
