@@ -198,6 +198,11 @@ def test_live_protocol_from_mock_transport_and_offline_refusal(sample, monkeypat
     assert paired["all"]["cluster_ci95_pp"] is None
     assert paired["all"]["identical"] == 1
     assert not any(s in json.dumps(paired) for s in (reader_key, judge_key, "private-id", "toy-judge"))
+    with_values = compare_events.compare(base.parent / "input.json", base, replay, measurements=True)
+    literals = with_values.pop("measurements")
+    assert paired == with_values
+    assert literals["before"] == literals["after"]
+    assert "private-id" not in json.dumps(literals)
     with pytest.raises(ValueError, match="pin mismatch"):
         compare_events.compare(base.parent / "input.json", base, replay, before_pin="0" * 64)
     with pytest.raises(ValueError, match="Changed reader request"):

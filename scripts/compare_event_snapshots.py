@@ -8,7 +8,7 @@ The dataset is used locally to verify packet hashes and find shared sessions.
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
 
 from scripts import oracle_snapshot as snap
+from scripts.quantity_coverage import tally
 from systems.three_arm import mcnemar_exact_p
 
 
@@ -116,8 +117,12 @@ def _visible_view(card, brief, legacy):
             valid = card.content.startswith(piece)
         return replace(card, content=content) if piece and valid else None
     event = brief.get("event")
-    if (not card.is_assistant_statement or not isinstance(event, dict)
-            or not card.value or card.content.count(card.value) != 1):
+    if (
+        not card.is_assistant_statement
+        or not isinstance(event, dict)
+        or not card.value
+        or card.content.count(card.value) != 1
+    ):
         return None
     items = event.get("items")
     if not isinstance(items, list) or not any(items):
@@ -149,7 +154,7 @@ def _check_evidence(cards, final, budget_version=None):
             raise ValueError("Unbound evidence in first answer")
 
 
-def _read(path, rows, data_sha256, pin):
+def _read(path, rows, data_sha256, pin, measurements=None):
     seal = (path / "manifest.sha256").read_text(encoding="ascii").strip()
     if pin and seal != pin:
         raise ValueError("Snapshot pin mismatch")
@@ -174,6 +179,9 @@ def _read(path, rows, data_sha256, pin):
         cards = snap.validate(packet, row)
         trace = packet["retrieval"]
         _check_evidence(cards, trace["final"], trace["budget"].get("evidence_budget_version"))
+        if measurements is not None:
+            for name, counts in tally(snap._session_index(row), cards, packet["refs"]).items():
+                measurements.setdefault(name, Counter()).update(counts)
         verdict = packet["judge"]["verdict"]
         hypothesis = packet["reader"]["hypothesis"]
         if verdict not in ("yes", "no") or not isinstance(hypothesis, str):
@@ -187,7 +195,7 @@ def _read(path, rows, data_sha256, pin):
     return seal, meta, results
 
 
-def compare(data, before, after, before_pin=None, after_pin=None):
+def compare(data, before, after, before_pin=None, after_pin=None, *, measurements=False):
     checksum = snap.digest(data.read_bytes())
     records = snap.load_questions(data)
     rows = {r["question_id"]: r for r in records}
@@ -195,8 +203,9 @@ def compare(data, before, after, before_pin=None, after_pin=None):
         raise ValueError("Invalid dataset")
     if checksum != snap.digest(data.read_bytes()):
         raise ValueError("Dataset changed while reading")
-    base, a, x = _read(before, rows, checksum, before_pin)
-    _, b, y = _read(after, rows, checksum, after_pin)
+    totals = {"before": {}, "after": {}} if measurements else {}
+    base, a, x = _read(before, rows, checksum, before_pin, totals.get("before"))
+    _, b, y = _read(after, rows, checksum, after_pin, totals.get("after"))
     if a["base_sha256"] or b["base_sha256"] and b["base_sha256"] != base:
         raise ValueError("Expected a capture and an independent capture or its own replay")
     if not x or x.keys() != y.keys():
@@ -219,7 +228,10 @@ def compare(data, before, after, before_pin=None, after_pin=None):
             "multi-session",
         }:
             groups[kind].append(pair)
-    return {key: paired_scores(items) for key, items in groups.items()}
+    report = {key: paired_scores(items) for key, items in groups.items()}
+    if measurements:
+        report["measurements"] = totals
+    return report
 
 
 def main():
@@ -229,8 +241,16 @@ def main():
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--before-pin", help="Trusted SHA-256 of the first manifest")
     parser.add_argument("--after-pin", help="Trusted SHA-256 of the second manifest")
+    parser.add_argument(
+        "--measurements",
+        action="store_true",
+        help="Include turn-level matching of literal clocks, durations and quantities",
+    )
     args = parser.parse_args()
-    print(json.dumps(compare(args.data, args.before, args.after, args.before_pin, args.after_pin), indent=2))
+    report = compare(
+        args.data, args.before, args.after, args.before_pin, args.after_pin, measurements=args.measurements
+    )
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":
