@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
 
 from scripts import oracle_snapshot as snap
+from scripts.fact_overlap import measure_overlap
 from scripts.quantity_coverage import tally
 from systems.three_arm import mcnemar_exact_p
 
@@ -154,7 +155,12 @@ def _check_evidence(cards, final, budget_version=None):
             raise ValueError("Unbound evidence in first answer")
 
 
-def _read(path, rows, data_sha256, pin, measurements=None):
+def _accumulate(summary, values):
+    for name, counts in values.items():
+        summary.setdefault(name, Counter()).update(counts)
+
+
+def _read(path, rows, data_sha256, pin, measurements=None, *, overlap=None, window=None):
     seal = (path / "manifest.sha256").read_text(encoding="ascii").strip()
     if pin and seal != pin:
         raise ValueError("Snapshot pin mismatch")
@@ -179,9 +185,17 @@ def _read(path, rows, data_sha256, pin, measurements=None):
         cards = snap.validate(packet, row)
         trace = packet["retrieval"]
         _check_evidence(cards, trace["final"], trace["budget"].get("evidence_budget_version"))
-        if measurements is not None:
-            for name, counts in tally(snap._session_index(row), cards, packet["refs"]).items():
-                measurements.setdefault(name, Counter()).update(counts)
+        if measurements is not None or overlap is not None:
+            sessions = snap._session_index(row)
+            if measurements is not None:
+                _accumulate(measurements, tally(sessions, cards, packet["refs"]))
+            if overlap is not None:
+                counts, kept = measure_overlap(sessions, cards, window)
+                _accumulate(overlap, counts)
+                if measurements is not None:
+                    _accumulate(
+                        overlap.setdefault("retained_measurements", {}), tally(sessions, kept, packet["refs"])
+                    )
         verdict = packet["judge"]["verdict"]
         hypothesis = packet["reader"]["hypothesis"]
         if verdict not in ("yes", "no") or not isinstance(hypothesis, str):
@@ -195,7 +209,9 @@ def _read(path, rows, data_sha256, pin, measurements=None):
     return seal, meta, results
 
 
-def compare(data, before, after, before_pin=None, after_pin=None, *, measurements=False):
+def compare(data, before, after, before_pin=None, after_pin=None, *, measurements=False, overlap_window=None):
+    if overlap_window is not None and (type(overlap_window) is not int or overlap_window < 1):
+        raise ValueError("Expected a positive integer overlap window")
     checksum = snap.digest(data.read_bytes())
     records = snap.load_questions(data)
     rows = {r["question_id"]: r for r in records}
@@ -204,8 +220,25 @@ def compare(data, before, after, before_pin=None, after_pin=None, *, measurement
     if checksum != snap.digest(data.read_bytes()):
         raise ValueError("Dataset changed while reading")
     totals = {"before": {}, "after": {}} if measurements else {}
-    base, a, x = _read(before, rows, checksum, before_pin, totals.get("before"))
-    _, b, y = _read(after, rows, checksum, after_pin, totals.get("after"))
+    overlap = {"before": {}, "after": {}} if overlap_window is not None else {}
+    base, a, x = _read(
+        before,
+        rows,
+        checksum,
+        before_pin,
+        totals.get("before"),
+        overlap=overlap.get("before"),
+        window=overlap_window,
+    )
+    _, b, y = _read(
+        after,
+        rows,
+        checksum,
+        after_pin,
+        totals.get("after"),
+        overlap=overlap.get("after"),
+        window=overlap_window,
+    )
     if a["base_sha256"] or b["base_sha256"] and b["base_sha256"] != base:
         raise ValueError("Expected a capture and an independent capture or its own replay")
     if not x or x.keys() != y.keys():
@@ -231,6 +264,8 @@ def compare(data, before, after, before_pin=None, after_pin=None, *, measurement
     report = {key: paired_scores(items) for key, items in groups.items()}
     if measurements:
         report["measurements"] = totals
+    if overlap_window is not None:
+        report["literal_overlap"] = {"window": overlap_window, **overlap}
     return report
 
 
@@ -246,9 +281,21 @@ def main():
         action="store_true",
         help="Include turn-level matching of literal clocks, durations and quantities",
     )
+    parser.add_argument(
+        "--overlap-window",
+        type=int,
+        help="Count cards sharing this many consecutive normalized tokens with a source turn. "
+        "With --measurements, show what whole-card removal would retain. Scores stay unchanged.",
+    )
     args = parser.parse_args()
     report = compare(
-        args.data, args.before, args.after, args.before_pin, args.after_pin, measurements=args.measurements
+        args.data,
+        args.before,
+        args.after,
+        args.before_pin,
+        args.after_pin,
+        measurements=args.measurements,
+        overlap_window=args.overlap_window,
     )
     print(json.dumps(report, indent=2))
 
