@@ -495,6 +495,23 @@ def retain_relative_week(frame: EventFrame, evidence: str, quote: str) -> EventF
     return EventFrame(frame.focus, (*frame.arguments, Argument(role, value)))
 
 
+# Dots inside a.m. and p.m. are not sentence breaks. Preserve the final
+# dot so the next sentence can never lend a date to the current action.
+_MERIDIEM_DOTS = re.compile(r"(?<=\d)[ \t]*([ap])\.[ \t]*m\b", re.I)
+_CLOCK_ROLES = {"clock", "time", "时刻", "钟点"}
+_CLOCK_VALUE = re.compile(r"\d:\d|\d\s*(?:am|pm)\b|\d点")
+_LOCAL_ZONE = r"(?:北京|当地|當地|本地|标准|標準|格林尼治)(?:时间|時間)"
+_CLOCK_ZONE = (r"(?:[a-z]{1,3}[sd]t|[ecmp]t|utc|gmt|cet|eet|wet|"
+               r"eastern|pacific|central|mountain|local)\b|" + _LOCAL_ZONE)
+_CLOCK_TAIL = re.compile(
+    r"\.?[ \t]*(?:[-–—~至到前后±+或及]|(?:sharp\s+)?(?:and|or|to|through|until|instead|rather|"
+    r"plus or minus|every|each|on weekdays|on weekends)\b|(?:[,(][ \t]*)?(?:" + _CLOCK_ZONE + r"))", re.I)
+
+
+def _clock_notation(text: str) -> str:
+    return _MERIDIEM_DOTS.sub(r" \1m", unicodedata.normalize("NFKC", text))
+
+
 def retain_time_labels(frame: EventFrame, evidence: str, quote: str, occurrence: str) -> EventFrame:
     """Recover only a single scoped date label or clock missing from a user event.
 
@@ -505,8 +522,9 @@ def retain_time_labels(frame: EventFrame, evidence: str, quote: str, occurrence:
         return frame
     if not occurrence:
         frame = retain_relative_week(frame, evidence, quote)
-    clause = unicodedata.normalize("NFKC", _at_quote(evidence, quote)).casefold()
-    anchor = unicodedata.normalize("NFKC", quote).casefold()
+    source, needle = _clock_notation(evidence), _clock_notation(quote)
+    local = _at_quote(source, needle)
+    clause, anchor = local.casefold(), needle.casefold()
     markers = _markers(clause)
     if (not anchor or not clause or len(markers) > 1
             or any(_qualified(clause, m.start(), m.end()) for m in markers)):
@@ -520,20 +538,35 @@ def retain_time_labels(frame: EventFrame, evidence: str, quote: str, occurrence:
         if (not _related(clause, anchor, m) or _qualified(clause, m.start(), m.end())
                 or re.match(r"\s*(?:[-–—~至到前后]|to\b|until\b|(?:[a-z]{1,2}[sd]t|gmt|utc)\b)", clause[m.end():])):
             return ""
+        if pattern is CLOCK:
+            # The final period can also precede a zone or range. Look past
+            # that boundary only to veto a partial clock, never to add text.
+            tail = clause[m.end():] + source[source.index(local) + len(local):].casefold()
+            if _CLOCK_TAIL.match(tail) or re.search(_LOCAL_ZONE + r"\s*$", clause[:m.start()]):
+                return ""
         return m[0].removeprefix("on ").removeprefix("at ")
 
-    text = unicodedata.normalize("NFKC", frame.render()).casefold()
+    text = _clock_notation(frame.render()).casefold()
     args = list(frame.arguments)
     if (not occurrence and not any(a.role.casefold() in _WHEN for a in args)
             and not _MARKER.search(clause) and not WEEK_PHRASE.search(clause)):
         day = label(PARTIAL_DAY)
         if day and day not in text:
             args.append(Argument("when" if day.isascii() else "时间", day))
-    if (not any(a.role.casefold() in {"clock", "time", "时刻", "钟点"} for a in args)
-            and not re.search(r"\d:\d|\d\s*(?:am|pm)\b|\d点", text)):
+    clocks = [i for i, arg in enumerate(args) if arg.role.casefold() in _CLOCK_ROLES]
+    if not clocks and not _CLOCK_VALUE.search(text):
         clock = label(CLOCK)
         if clock and clock not in text:
             args.append(Argument("clock" if clock.isascii() else "时刻", clock))
+    elif len(clocks) == 1 and len(_CLOCK_VALUE.findall(text)) == 1:
+        # A bare time can lose half a day. Only complete an exact matching
+        # clock argument, never a duration, a second clock or a different time.
+        i, = clocks
+        bare = _clock_notation(args[i].value)
+        if re.fullmatch(r"\d{1,2}:\d{2}", bare):
+            clock = label(CLOCK)
+            if re.fullmatch(re.escape(bare) + r"\s*[ap]m", clock):
+                args[i] = Argument(args[i].role, clock)
     return EventFrame(frame.focus, tuple(args))
 
 
