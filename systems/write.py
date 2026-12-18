@@ -548,6 +548,49 @@ def _ground_with_context(item, ep, context):
     return _project_grounded_event(atom, reason, ep)
 
 
+def _antecedent_refs(sources, session, dependencies):
+    """Keep offsets for erasure without recovering quotes from historical values."""
+    return [dict(ref, evidence_kind="antecedent") for card_id, _ in dependencies
+            for ref in sources.reference_locations(card_id, known_at=session.date)]
+
+
+def _resolved_rule_event(store, session, item):
+    """Bind an existing positive rule event to one verified option, or abstain."""
+    if (not session.conversation_id or len(session.turns) != 1 or session.turns[0].role != "user"
+            or session.context or session.context_spans):
+        return None
+    from lmem.memory.fact_context import _referenced_group, direct_group_choice, followup_facts
+    from lmem.memory.fact_relations import EVENT_KEYS
+
+    if not _referenced_group(session):
+        return None
+    card = item.card
+    text = session.turns[0].content.strip()
+    if (item.quote != text.rstrip("。.!！").strip()
+            or text.endswith(("..", "。。", "…"))
+            or re.search(r"\b(?:we|decided to)\b|我们", item.quote, re.I)
+            or card.predicate not in EVENT_KEYS or card.assertion_type != "fact"
+            or card.predicate in {"ran", "walked", "cycled", "spent", "saved", "paid"}
+            or not direct_group_choice(card.value, bool(card.event_time))):
+        return None
+    context = followup_facts(store, session)
+    targets = [(i, data["mentioned_item"]["label"]) for i, (_, raw) in enumerate(context)
+               if (data := json.loads(raw)).get("mentioned_item") and data["speaker"] == "assistant"
+               and not data.get("condition") and data.get("scope", "personal") == card.scope]
+    if len(targets) != 1:
+        return None
+    i, name = targets[0]
+    episodes = contextual_episodes(session)
+    if len(episodes) != 1:
+        return None
+    candidate = dict(kind="event", predicate=card.predicate, object=name, quote=item.quote,
+                     date=card.event_time, importance=0.5, antecedents=[f"F{i}"], _event=EventFrame(name).as_dict())
+    atom, _ = _ground_with_context(candidate, episodes[0], context)
+    if not atom or not atom.get("_fact_dependencies") or SourceCopyGuard(session).matches(atom):
+        return None
+    return atom
+
+
 def _turn_checklist(spans, chinese: bool) -> str:
     """Only trusted NEW turn numbers enter the instructions. Never parse text for handles."""
     by_role = {"user": [], "assistant": []}
@@ -1380,6 +1423,8 @@ class AtomStore:
                              "reason": "unconfirmed_update", "update_key": key}
             return decision, corrections, confirmations
 
+        # An interpreted, deferred or subsequently withheld claim owns its slot.
+        resolve_rules = self.guard_updates and not atom_dicts and not deferred_inputs
         if atom_dicts:
             guard = SourceCopyGuard(session)
             admissible = []
@@ -1405,11 +1450,7 @@ class AtomStore:
                     stats.atoms_withdrawn += 1
                     continue
                 refs = list(atom.get("source_refs", ()))
-                for card_id, _ in deps:
-                    # Keep offsets so purging a source also removes dependent
-                    # claims. Do not reconstruct a quote from an old value.
-                    refs.extend(dict(ref, evidence_kind="antecedent")
-                                for ref in self.sources.reference_locations(card_id, known_at=session.date))
+                refs.extend(_antecedent_refs(self.sources, session, deps))
                 checked.append(dict(atom, source_refs=refs))
             atom_dicts = checked
         ordered = _order_semantic_atoms(atom_dicts) if semantic_updates else atom_dicts
@@ -1451,6 +1492,11 @@ class AtomStore:
             interpreted.setdefault(atom.get("turn_start", 0), []).append(atom)
         for item in (() if self.derived_only else rule_facts(session, skip_turns=deferred_turns)):
             card = item.card
+            # The reference is selected under the publish lock. Keep this a rule
+            # card in both the store and the counters, even after grounding it.
+            linked = _resolved_rule_event(self.store, session, item) if resolve_rules else None
+            if linked:
+                card = replace(atom_to_card(linked, session), kind=card.kind)
             note = card.kind == "note"
             turn = session.turns[card.turn_start].content
             if _rule_already_covered(item, interpreted.get(card.turn_start, ()), turn,
@@ -1483,6 +1529,10 @@ class AtomStore:
                     return "skipped_tombstone"
                 rule_card_id[:] = [card.id]
                 self.store.upsert_atom_meta(card.id, 0.3 if note else 0.5)
+                if linked and status == "inserted":
+                    deps = linked["_fact_dependencies"]
+                    self.store.record_fact_dependencies(card.id, [cid for cid, _ in deps])
+                    self.sources.record_evidence(card.id, _antecedent_refs(self.sources, session, deps))
                 # 冲突失效（评审）：与原子层同口径——规范谓词 + same_fact。
                 # 同一事实已被 _active_rule_dup 拦下；此处只失效"同谓词不同值"
                 # （换句表述的 name/lives_in 不再各留一张）。
