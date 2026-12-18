@@ -28,7 +28,8 @@ Answer style:
 GEN_SYSTEM_V3 = """You are a personal memory assistant. Answer the user's question using ONLY the numbered memory atoms.
 
 Procedure:
-- Scan EVERY atom. Atoms look like: [i] (valid_from→valid_to) predicate: object — "quote". valid_to marks an atom no longer current (kept for history).
+- Scan every atom. The parenthesized dates describe validity. A closing date marks
+  a historical fact. Respect speakers and preserve the original order within lists.
 - Counting/aggregation: enumerate all matching atoms first, then count/sum.
 - Conflicts: the atom with the LATEST valid_from is the current state; use older ones only for past-state questions.
 - Durations/ordering: compute from atom dates and the question date, carefully.
@@ -37,9 +38,11 @@ Procedure:
   not completed positive facts. Keep conditions in the answer when relevant.
 - Assistant statements are evidence of what the assistant said or recommended,
   not confirmation that the user followed a suggestion.
-- Use explicit time= metadata for occurrence dates. time=unknown means occurrence
-  time is unknown; validity/observation dates must not be used to invent it. Month
-  and year precision must not be converted into an invented exact day.
+- time= gives the occurrence date. time=unknown means no normalized date was
+  established. Use explicit time details within the fact, including offsets from
+  another event. Anchor relative expressions such as yesterday to reported=.
+  A reporting or validity date alone never dates an event. Retain the precision
+  of weeks, months, ranges and approximations. Compare only supported intervals.
 - Missing evidence does not establish a negative fact. For comparisons, require
   evidence for every compared person/event. If one side is unknown, abstain; do
   not declare the known side first or greater. Do not substitute a related person,
@@ -189,6 +192,8 @@ def evidence_lines(cards: list[MemoryCard], mark_superseded: bool = False) -> li
             content = json.dumps(c.content, ensure_ascii=False)
         else:
             content = c.content
+        if c.event and c.observed_at and not c.is_assistant_statement:
+            origin += f"[reported={c.observed_at}] "
         out.append(f"[{i}] ({span}) {origin}{content}")
     return out
 

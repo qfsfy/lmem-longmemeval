@@ -13,6 +13,20 @@ from systems.prompts import evidence_lines
 from systems.write import _ground_event, atom_to_card
 
 
+def test_reporting_day_remains_distinct_from_validity_and_occurrence_in_evidence():
+    frame = EventFrame.from_fields("rental", ["duration=3 days"], when="yesterday")
+    card = MemoryCard(
+        kind="atom", predicate="rented", value=frame.render(), event=frame,
+        valid_from="2024-02-29", observed_at="2024-03-01",
+        event_time="2024-02-29", time_precision="day",
+        content=f"rented: {frame.render()} [time=2024-02-29]",
+    )
+    line, = evidence_lines([card])
+    assert "(2024-02-29)" in line and "[reported=2024-03-01]" in line
+    assert "when=yesterday" in line and "time=2024-02-29" in line
+    assert "reported=" not in card.content
+
+
 def test_source_role_is_not_the_person_a_claim_is_about():
     history = Session(
         "same-subject",
