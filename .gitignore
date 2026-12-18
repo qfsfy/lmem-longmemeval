@@ -50,6 +50,7 @@ deliverables/lmem-clean-*/
 !/tests/test_event_calendar.py
 !/tests/test_event_date_resolution.py
 !/tests/test_event_holdout.py
+!/tests/test_complete_exchanges.py
 !/tests/test_event_evidence.py
 !/tests/test_fact_supplement.py
 !/tests/test_fact_tables.py

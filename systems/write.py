@@ -14,7 +14,6 @@ import math
 import re
 from collections import Counter
 from dataclasses import asdict, dataclass, replace, field
-from pathlib import Path
 from typing import ClassVar, Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -24,9 +23,8 @@ from lmem.listener.paths import data_root
 from lmem.memory.schema import (UPDATE_PREDICATES, MemoryCard, Session, canonical_predicate,
                                fact_tokens, fact_value_identity, same_fact)
 from lmem.memory.store import MemoryStore
-from lmem.memory.events import EventFrame, event_time, retain_relative_week
-from lmem.memory.input_pipeline import (PIPELINE_VERSION, InputConfig, build_episodes,
-                                        format_episode, estimate_tokens)
+from lmem.memory.events import Argument, EventFrame, event_time, option_label, retain_relative_week
+from lmem.memory.input_pipeline import (PIPELINE_VERSION, InputConfig, format_episode, estimate_tokens)
 from lmem.memory.grounding import contextual_episodes, ground_atom
 from lmem.memory import grounding as grounding_protocol
 from lmem.memory.sources import SourceRepository, message_id
@@ -434,6 +432,29 @@ def _reference_instructions(chinese):
         "Quote only the NEW turn. Defer ambiguous references. Keep plans distinct from actual events.")
 
 
+def _whole_reply(ep, refs):
+    """List positions need a unique, complete primary turn."""
+    primary = [r for r in refs if r["evidence_kind"] == "primary"]
+    if len(primary) != 1:
+        return False
+    span = next(s for s in ep.spans if s.source_id == primary[0]["source_id"])
+    turn = ep.source_session.turns[span.turn_index]
+    return span.role == "assistant" and not span.start and span.end == len(turn.content)
+
+
+def _partial_reply(frame):
+    """Keep independent details, without promoting local ordinals to global ones."""
+    marker = (Argument("范围", "部分答复，序号未知") if re.search(r"[\u3400-\u9fff]", frame.focus)
+              else Argument("scope", "partial reply, positions unknown"))
+    # A leading number can be part of a price, address or identifier. Only
+    # strip explicit, consecutive labels recognized by the compact decoder.
+    values = [v for v in frame.items if v]
+    decoded = EventFrame.from_compact(frame.render(), assistant=True)
+    if decoded and decoded.items == frame.items:
+        values = [option_label(value, i) for i, value in enumerate(values, 1)]
+    return EventFrame(frame.focus, (marker, *(Argument("", v) for v in values)))
+
+
 def _ground_event(item, ep):
     atom, reason = ground_atom(item, ep)
     if atom is None:
@@ -446,6 +467,11 @@ def _ground_event(item, ep):
             frame = EventFrame.from_compact(atom["object"], assistant=True)
             if frame is not None:
                 atom["_event"] = frame.as_dict()
+        if (atom.get("_event") or {}).get("items") and not _whole_reply(ep, atom["source_refs"]):
+            partial = _partial_reply(EventFrame.restore(atom["_event"], atom["object"]))
+            if len(partial.render()) > grounding_protocol.MAX_ATOM_OBJECT_CHARS:
+                return None, "object_too_long"
+            atom.update(object=partial.render(), _event=partial.as_dict())
         return atom, reason
     if not atom.get("_event"):
         return atom, reason

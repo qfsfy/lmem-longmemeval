@@ -17,7 +17,7 @@ from datetime import date
 from .schema import Session, Turn
 
 INPUT_PIPELINE_VERSION = "episodes-v2"
-PIPELINE_VERSION = INPUT_PIPELINE_VERSION
+PIPELINE_VERSION = INPUT_PIPELINE_VERSION + "-whole-turns-v1"
 
 
 @dataclass(frozen=True)
@@ -277,6 +277,54 @@ def _tail_context(spans: list[SourceSpan], session: Session, budget: int) -> lis
     return result
 
 
+def _episode_id(spans: list[SourceSpan]) -> str:
+    identity = INPUT_PIPELINE_VERSION + "\0" + "\0".join(s.source_id for s in spans)
+    return "episode-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+
+
+def _rejoin_turns(episodes: list[Episode], session: Session, cfg: InputConfig) -> list[Episode]:
+    """Prefer a whole turn to two fragments using the same number of windows.
+
+    Work backwards so moving a prefix to the next window can free space for
+    the previous one. A topic boundary is never moved. Reserve full overlap,
+    then rebuild it from the final active offsets, never from stale fragments.
+    """
+    if len(episodes) < 2:
+        return episodes
+    groups = [ep.spans for ep in episodes]
+    # Leave one token for the separator between CONTEXT and NEW.
+    context_budget = cfg.overlap_tokens + 1 if cfg.overlap_tokens else 0
+    active_budget = cfg.max_input_tokens - context_budget
+    changed = False
+    for i in range(len(groups) - 2, -1, -1):
+        left, right = groups[i], groups[i + 1]
+        if episodes[i].boundary_reason != "token_budget" or len(left) < 2:
+            continue
+        head, tail = left[-1], right[0]
+        if (head.turn_index != tail.turn_index or head.end != tail.start or head.start
+                or tail.end != len(session.turns[tail.turn_index].content)):
+            continue
+        whole = _append_span([head], tail, session)[0]
+        take_request = (len(left) > 2 and head.role == "assistant"
+                        and left[-2].role == "user" and not left[-2].start)
+        for size in ((2, 1) if take_request else (1,)):
+            merged = [*left[-size:-1], whole, *right[1:]]
+            if _payload_cost(merged, []) <= active_budget:
+                groups[i], groups[i + 1] = left[:-size], merged
+                changed = True
+                break
+    if not changed:
+        return episodes
+    context: list[SourceSpan] = []
+    packed = []
+    for ep, spans in zip(episodes, groups):
+        if _payload_cost(spans, context) > cfg.max_input_tokens:
+            return episodes
+        packed.append(Episode(_episode_id(spans), spans, context, session, ep.boundary_reason))
+        context = _tail_context([*context, *spans], session, cfg.overlap_tokens)
+    return packed
+
+
 def build_episodes(session: Session, config: InputConfig | None = None) -> list[Episode]:
     """Partition every source character, keeping bounded overlapping context.
 
@@ -293,9 +341,8 @@ def build_episodes(session: Session, config: InputConfig | None = None) -> list[
         nonlocal active, context
         if not active:
             return
-        identity = INPUT_PIPELINE_VERSION + "\0" + "\0".join(s.source_id for s in active)
         episodes.append(Episode(
-            episode_id="episode-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24],
+            episode_id=_episode_id(active),
             spans=active, context_spans=context, source_session=session,
             boundary_reason=reason,
         ))
@@ -357,7 +404,7 @@ def build_episodes(session: Session, config: InputConfig | None = None) -> list[
                 start = best
                 flush("token_budget")
     flush("session_end")
-    return episodes
+    return _rejoin_turns(episodes, session, config)
 
 
 _DATE_PREFIX = re.compile(r"^(\d{4}-\d{2}-\d{2})\s*\|\s?")
