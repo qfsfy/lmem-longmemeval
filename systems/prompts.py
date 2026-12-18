@@ -177,7 +177,11 @@ def evidence_lines(cards: list[MemoryCard], mark_superseded: bool = False) -> li
     for i, c in enumerate(cards, 1):
         span = c.valid_from + ("" if not c.valid_to
                                else "→" + c.valid_to + ("(superseded)" if mark_superseded else ""))
-        origin = "[assistant statement] " if (c.subject == "assistant" or c.assertion_type == "assistant_statement") else ""
+        origin = ""
+        if c.is_assistant_statement:
+            origin = "[assistant statement] "
+        elif c.subject == "assistant":
+            origin = "[report about assistant] "
         if c.kind == "source_excerpt":
             # Keep embedded newlines and role/number markers inside one quoted data item.
             context = ", current conversation" if getattr(c, "working", False) else ""

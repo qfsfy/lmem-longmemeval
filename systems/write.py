@@ -439,8 +439,10 @@ def _ground_event(item, ep):
     if atom is None:
         return None, reason
     if atom["assertion_type"] == "assistant_statement":
-        # Only the actual source role can turn a numbered object into a reply.
-        if not atom.get("_event"):
+        # A compact event may already have been split into attributes. Only
+        # after grounding can we recognize it as an ordered assistant reply.
+        # Explicit reply items (including missing positions) take precedence.
+        if not (atom.get("_event") or {}).get("items"):
             frame = EventFrame.from_compact(atom["object"], assistant=True)
             if frame is not None:
                 atom["_event"] = frame.as_dict()

@@ -222,6 +222,16 @@ class MemoryCard:
         if isinstance(self.event, dict):
             self.event = EventFrame.restore(self.event, self.value)
 
+    @property
+    def is_assistant_statement(self) -> bool:
+        """A user may be the speaker of a fact about the assistant.
+
+        Grounded atoms derive assertion_type from the primary turn. Older
+        assistant notes and dialogue excerpts identify the speaker by role.
+        """
+        return self.assertion_type == "assistant_statement" or (
+            self.kind in {"note", "source_excerpt"} and self.subject == "assistant")
+
     # ------------------------------------------------------------ 状态派生
     @property
     def forgotten(self) -> bool:
@@ -328,6 +338,7 @@ class MemoryCard:
         }
         if self.event:
             d["event"] = self.event.as_dict()
+            d["value"] = self.value
         if cite is not None:
             d["cite"] = cite
         return d

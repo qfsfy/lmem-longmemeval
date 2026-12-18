@@ -116,7 +116,7 @@ def linked_sentence(repository, question, cards, *, as_of, conversation_id=""):
                 " ORDER BY m.date DESC,m.turn_index DESC,e.quote_start LIMIT 4",
                 (card.id, card.session_id, conversation_id, conversation_id))
             for mid, sid, turn, role, day, revision, start, end in refs:
-                if (role != ('assistant' if card.subject == 'assistant' else 'user')
+                if (role != ('assistant' if card.is_assistant_statement else 'user')
                         or not parse_day(day) or parse_day(day) > cutoff
                         or not _eligible(store.conn, mid, sid, turn, visible)):
                     continue

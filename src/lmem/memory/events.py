@@ -47,7 +47,10 @@ class EventFrame:
         if not focus.strip() or any(not p.strip() for p in parts):
             return None
         if assistant:
-            if len(parts) < 2 or not all(option_label(p, i) for i, p in enumerate(parts, 1)):
+            labels = [option_label(p, i).casefold() for i, p in enumerate(parts, 1)]
+            # A sequence like "1 hour | 2 hours" can just be measurements.
+            if (len(parts) < 2 or not all(labels)
+                    or len({s.removesuffix("s") for s in labels}) == 1):
                 return None
             return cls(focus, items=tuple(parts))
         args = []
@@ -84,8 +87,12 @@ class EventFrame:
         values = {a.value for a in self.arguments if a.role.casefold() in _WHEN}
         return next(iter(values)) if len(values) == 1 else ""
 
+    @property
+    def omission_marker(self) -> str:
+        return "[未收录]" if re.search(r"[\u3400-\u9fff]", self.focus) else "[item omitted]"
+
     def render(self) -> str:
-        missing = "[未收录]" if re.search(r"[\u3400-\u9fff]", self.focus) else "[item omitted]"
+        missing = self.omission_marker
         return " | ".join((self.focus, *(a.render() for a in self.arguments),
                            *(v or missing for v in self.items)))
 
@@ -95,30 +102,39 @@ class EventFrame:
                 "items": list(self.items)}
 
     def serialize(self, projection: str) -> str:
+        self._validate(projection)
+        return json.dumps(self.as_dict(), ensure_ascii=False, separators=(",", ":"))
+
+    def _validate(self, projection: str) -> None:
+        if (not isinstance(self.focus, str) or not self.focus.strip()
+                or not isinstance(self.arguments, tuple) or not isinstance(self.items, tuple)
+                or (self.arguments and self.items)
+                or any(not isinstance(a, Argument) or not isinstance(a.role, str)
+                       or not isinstance(a.value, str) or not a.value.strip() for a in self.arguments)
+                or (self.items and not any(self.items))
+                or any(not isinstance(v, str) or not v.strip() for v in self.items if v is not None)):
+            raise ValueError("Invalid event projection")
         if self.render() != projection:
             raise ValueError("Event no longer matches its projected value")
-        return json.dumps(self.as_dict(), ensure_ascii=False, separators=(",", ":"))
 
     @classmethod
     def restore(cls, data: dict | str, projection: str) -> EventFrame:
         if isinstance(data, str):
             data = json.loads(data)
+        if (not isinstance(data, dict) or not {"focus", "arguments", "items"} <= data.keys()
+                or not isinstance(data["items"], (list, tuple))
+                or not isinstance(data["arguments"], (list, tuple))
+                or any(not isinstance(a, dict) or set(a) != {"role", "value"} for a in data["arguments"])):
+            raise ValueError("Invalid event shape")
         args = tuple(Argument(**entry) for entry in data["arguments"])
         result = cls(data["focus"], args, tuple(data["items"]))
-        if (not isinstance(result.focus, str) or not result.focus.strip()
-                or (args and result.items)
-                or any(not isinstance(a.role, str) or not isinstance(a.value, str) or not a.value
-                       for a in args)
-                or (result.items and not any(result.items))
-                or any(not isinstance(v, str) or not v for v in result.items if v is not None)
-                or result.render() != projection):
-            raise ValueError("Invalid event projection")
+        result._validate(projection)
         return result
 
 
 def option_label(item: str, position: int) -> str:
     """Strip an explicit matching ordinal, without treating a price or year as one."""
-    match = re.match(r"(\d{1,3})(?:[.、)]\s*|\s+)(?!\d)(.+)", item)
+    match = re.fullmatch(r"(\d{1,3})(?:[.、)]\s*|\s+)([^\s\d$€£¥￥].*)", item)
     return match[2].strip() if match and int(match[1]) == position else ""
 
 

@@ -171,7 +171,8 @@ def _rank_head(ordered, question, info, anchors, speaker):
 
     def score(pos):
         card = ordered[pos]
-        role = "assistant" if card.assertion_type == "assistant_statement" else card.subject
+        role = "assistant" if card.is_assistant_statement else (
+            "user" if card.subject == "assistant" else card.subject)
         # An assistant's advice is a different kind of evidence from a user's own report.
         if speaker and role in {"user", "assistant"} and speaker != role:
             return pos + 2

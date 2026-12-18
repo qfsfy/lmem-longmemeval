@@ -4,9 +4,10 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 
-from lmem.memory.input_pipeline import estimate_tokens
+from lmem.memory.input_pipeline import _token_units, estimate_tokens
+from lmem.textutils import tokenize
 
-EVIDENCE_VERSION = "bounded-evidence-v1"
+EVIDENCE_VERSION = "bounded-evidence-v2"
 DEFAULT_EVIDENCE_TOKENS = 6000
 DEFAULT_CARD_TOKENS = 1000
 
@@ -34,6 +35,67 @@ def bounded_text(text: str, budget: int, question: str = "") -> str:
     return (("[excerpt] " if start else "") + text[start:lo] + " [excerpt ends]") if lo > start else ""
 
 
+_ORDINALS = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh",
+             "eighth", "ninth", "tenth")
+_POSITION = re.compile(
+    r"\b(" + "|".join(_ORDINALS) + r"|last|\d{1,3}(?:st|nd|rd|th))\s+"
+    r"(?:option|item|entry|one|choice|suggestion|recommendation|alternative)\b"
+    r"|(?:第([一二三四五六七八九十]|\d{1,3})|最后一)[项条个种款]", re.I)
+
+
+def _requested_items(question: str, count: int) -> set[int]:
+    """Only use ordinals that explicitly refer to a list entry."""
+    wanted = set()
+    for match in _POSITION.finditer(question.casefold()):
+        en, zh = match.groups()
+        if en in _ORDINALS:
+            wanted.add(1 + _ORDINALS.index(en))
+        elif zh and not zh.isdecimal():
+            wanted.add(1 + "一二三四五六七八九十".index(zh))
+        elif zh or (en and en[0].isdigit()):
+            wanted.add(int(zh or en[:-2]))
+        else:
+            wanted.add(count)
+    return wanted
+
+
+def _fit_event(card, budget: int, question: str):
+    """Keep a complete event or shorten an ordered reply by whole entries.
+
+    Preserve the original list positions, topic, speaker, date and qualifiers.
+    A partial reply has the same visible fields in the prompt and brief.
+    """
+    if estimate_tokens(card.content) <= budget:
+        return replace(card)
+    frame = card.event
+    if (not frame.items or not card.is_assistant_statement or not card.value
+            or card.content.count(card.value) != 1 or frame.render() != card.value):
+        return None
+    left, _, right = card.content.partition(card.value)
+    terms = {s for s in tokenize(question) if len(s) > 1}
+    positions = _requested_items(question, len(frame.items))
+    # Remove low-overlap entries from the end first. Cost is additive at the
+    # unit level, before estimate_tokens rounds up to whole tokens.
+    omitted = _token_units(frame.omission_marker)
+    units = _token_units(card.content)
+    candidates = []
+    for i, item in enumerate(frame.items):
+        if item and (saving := _token_units(item) - omitted) > 0:
+            overlap = len(terms.intersection(tokenize(item)))
+            candidates.append((i + 1 in positions, overlap, -i, saving))
+    shown = list(frame.items)
+    for _, _, offset, saving in sorted(candidates):
+        shown[-offset] = None
+        units -= saving
+        if units <= budget * 6:
+            break
+    if units > budget * 6 or not any(shown):
+        return None
+    view = replace(frame, items=tuple(shown))
+    value = view.render()
+    return replace(card, event=view, value=value, content=left + value + right)
+
+
 def budget_evidence(cards, question: str = "", *, max_tokens: int = DEFAULT_EVIDENCE_TOKENS,
                     per_card_tokens: int = DEFAULT_CARD_TOKENS):
     """Budget actual rendered evidence lines, retaining order and stable card IDs."""
@@ -43,15 +105,19 @@ def budget_evidence(cards, question: str = "", *, max_tokens: int = DEFAULT_EVID
         remaining = max_tokens - used
         if remaining < 64:
             break
-        content = bounded_text(card.content, min(per_card_tokens, remaining - 48), question)
-        if not content or (card.kind == "source_excerpt" and content != card.content):
+        limit = min(per_card_tokens, remaining - 48)
+        if card.event:
+            candidate = _fit_event(card, limit, question)
+        else:
+            content = bounded_text(card.content, limit, question)
+            candidate = replace(card, content=content) if content else None
+        if not candidate or (card.kind == "source_excerpt" and candidate.content != card.content):
             continue
-        candidate = replace(card, content=content)
         trial = [*selected, candidate]
         cost = estimate_tokens("\n".join(evidence_lines(trial)))
         if cost > max_tokens:
             continue
-        clipped += content != card.content
+        clipped += candidate.content != card.content
         selected, used = trial, cost
     return selected, {"evidence_budget_tokens": max_tokens, "evidence_estimated_tokens": used,
                       "evidence_clipped_cards": clipped, "evidence_omitted_cards": len(cards) - len(selected),
