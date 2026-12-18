@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field, StrictInt
 from lmem.memory.input_pipeline import estimate_tokens
 from lmem.memory.source_copy import SourceCopyGuard
 from lmem.memory.sources import SourceRevisionChanged
-from lmem.memory.events import Argument, EventFrame, REPLY_FIELDS, ReplyOption
+from lmem.memory.events import Argument, EventFrame, REPLY_FIELDS, ReplyOption, option_label
 from lmem.llm.client import OperationBudgetExceeded, remaining_request_budget
 
 _NAME = re.compile(r"\*\*[^*\n]{2,72}\*\*|__[^_\n]{2,72}__|《[^》\n]{2,48}》|\[[^]\n]{2,64}\]\(")
@@ -121,6 +121,64 @@ def _rows(text):
             return []
         rows.append(Row(i, group, body, m.end() + fragments[0].index(body)))
     return rows
+
+
+def _link_options(atom, anchors):
+    """The same name can occur at different prices in two sections of one turn."""
+    primary, = [r for r in atom["source_refs"] if r["evidence_kind"] == "primary"]
+    support = [r for r in atom["source_refs"] if r["evidence_kind"] != "primary"]
+    refs = [
+        dict(primary, quote=name, start=start, end=start + len(name),
+             evidence_kind="supporting" if i else "primary")
+        for i, (name, start) in enumerate(anchors)
+    ]
+    atom.update(quote=anchors[0][0], source_refs=refs + support)
+
+
+def assign_group(frame: EventFrame, text: str):
+    """Find the sole group whose row headings match all labels in this order."""
+    from lmem.memory.grounding import MAX_ATOM_OBJECT_CHARS
+
+    if frame.group or len(frame.items) < 2 or _BANNED.search(text):
+        return None
+    rows = _rows(text)
+    if not rows or rows[-1].group == 1:
+        return None
+    groups = {}
+    for row in rows:
+        groups.setdefault(row.group, []).append(row)
+    if any(len(group) < 2 for group in groups.values()):
+        return None
+    names = tuple(option_label(value, i) if value else "" for i, value in enumerate(frame.items, 1))
+    if len(set(map(_normal, names))) != len(names) or any(
+        not 2 <= len(name) <= 72 or _PROSE.search(name) or " / " in name
+        or not any(c.isalpha() for c in name) for name in names
+    ):
+        return None
+
+    def matches(name, row):
+        heading = _normal(row.text).lstrip("*_\"'‘“《[")
+        tail = heading.removeprefix(_normal(name))
+        return len(tail) < len(heading) and (not tail or re.match(r"\s*(?:[*_\"'’”》\]]|[:,;.!?(]|[-–—]\s)", tail))
+
+    matches_group = [
+        n for n, group in groups.items() if len(names) == len(group)
+        and all(matches(name, row) for name, row in zip(names, group))
+    ]
+    if len(matches_group) != 1:
+        return None
+    number, = matches_group
+    grouped = EventFrame(frame.focus, items=names, group=(number, len(groups)))
+    if len(grouped.render()) > MAX_ATOM_OBJECT_CHARS:
+        return None
+    # Check uniqueness ignoring case but require literal offsets to publish.
+    anchors = []
+    for name, row in zip(names, groups[number]):
+        heading = row.text.lstrip("*_\"'‘“《[")
+        if not heading.startswith(name):
+            return None
+        anchors.append((name, row.start + len(row.text) - len(heading)))
+    return grouped, anchors
 
 
 def _candidates(episodes, session, covered):
@@ -299,19 +357,6 @@ def recover(backend, config, session, episodes, atoms):
             and grounded["turn_start"] == grounded["turn_end"] == t
             and not guard.matches(grounded)
         ):
-            # ground_atom validates the speaker and the primary span. Within
-            # that turn a name can recur in different groups at different
-            # prices. Record each kept option at its own row's exact offset.
-            (ref,) = grounded["source_refs"]
-            grounded["source_refs"] = [
-                dict(
-                    ref,
-                    quote=name,
-                    start=start,
-                    end=start + len(name),
-                    evidence_kind="supporting" if i else "primary",
-                )
-                for i, (name, start) in enumerate(anchors)
-            ]
+            _link_options(grounded, anchors)
             extra.append(grounded)
     return extra, dict(info, recovered_replies=len(extra), repair_status="ok")

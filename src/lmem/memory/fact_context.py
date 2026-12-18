@@ -145,6 +145,18 @@ def _render(card, speaker, cutoff):
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
+def _latest_assistant_turn(conn, params):
+    """Use revision order and speaker metadata, even for expired or forgotten turns."""
+    return conn.execute(
+        "SELECT r.rowid, (SELECT MAX(t.key) FROM json_each(r.message_ids) t"
+        " JOIN source_messages m ON m.message_id=t.value AND m.session_id=r.session_id"
+        " WHERE m.role='assistant' AND m.turn_index=t.key) AS last_reply"
+        " FROM source_revisions r JOIN source_heads h USING(revision_id,session_id)"
+        " WHERE r.conversation_id=? AND r.session_id<>? AND r.date<=? AND (? IS NULL OR r.rowid<?)"
+        " AND last_reply IS NOT NULL"
+        " ORDER BY r.date DESC,r.rowid DESC LIMIT 1", params).fetchone()
+
+
 def followup_facts(store, session: Session) -> list[tuple[str, str]]:
     """Give a short user follow-up room for the *whole* immediately preceding reply."""
     if (len(session.turns) == 1 and session.turns[0].role == "user"
@@ -190,7 +202,11 @@ def recent_facts(store, session: Session, *, max_tokens: int = 360,
                 " JOIN source_heads h USING(revision_id,session_id)"
                 " WHERE r.conversation_id=? AND r.session_id<>? AND r.date<=? AND (? IS NULL OR r.rowid<?)"
                 " ORDER BY r.date DESC,r.rowid DESC LIMIT 1", params).fetchone()
-        adjacent = set()
+        # Positions belong to the latest assistant turn, including an empty
+        # or forgotten extraction. An older short list might otherwise fit
+        # the ordinary allowance and silently replace the missing reply.
+        latest_reply = None
+        positional = set()
         grouped = {}
         options = []
         seen = set()
@@ -209,9 +225,13 @@ def recent_facts(store, session: Session, *, max_tokens: int = 360,
             if not line or line in seen:
                 continue
             cost = estimate_tokens(line + "\n")
-            if (previous == (revision, turn) and speaker == "assistant"
-                    and card.event and card.event.items):
-                adjacent.add(card.id)
+            if reserve and speaker == "assistant" and card.event and card.event.items:
+                if latest_reply is None:
+                    latest_reply = (previous if previous == (revision, turn)
+                                    else _latest_assistant_turn(conn, params))
+                if latest_reply != (revision, turn):
+                    continue
+                positional.add(card.id)
                 if card.event.group:
                     grouped[card.id] = card.event.group
             elif cost > ordinary:
@@ -223,8 +243,8 @@ def recent_facts(store, session: Session, *, max_tokens: int = 360,
     first = next(((cid, cost) for cid, _, role, cost in options if role == "user"), None)
     chosen = {first[0]} if first else set()
     remaining = ordinary - (first[1] if first else 0)
-    target = adjacent
-    if grouped:
+    target = positional
+    if positional:
         group = _referenced_group(session)
         if group is not None:
             target = {cid for cid, (pos, _) in grouped.items() if pos == group}
@@ -233,12 +253,13 @@ def recent_facts(store, session: Session, *, max_tokens: int = 360,
     reply_cost = sum(cost for cid, _, _, cost in options if cid in target)
     # Two separately extracted lists cannot be combined into one ordinal
     # sequence. The model cannot reliably reconstruct which one came first.
-    withheld = len(target) > 1 or reply_cost > remaining + reserve
+    allowance = remaining + (reserve if latest_reply == previous else 0)
+    withheld = len(target) > 1 or reply_cost > allowance
     if not withheld:
         chosen.update(target)
         remaining = max(0, remaining - reply_cost)
     for cid, _, role, cost in options:
-        if cid in chosen or (adjacent and role == "assistant"):
+        if cid in chosen or (positional and role == "assistant"):
             continue
         if cost <= remaining:
             chosen.add(cid)

@@ -13,7 +13,7 @@ from .schema import UPDATE_PREDICATES, canonical_predicate
 
 ASSERTIONS = {"fact", "plan", "conditional", "negated", "opinion",
               "assistant_statement", "unresolved"}
-GROUNDING_VERSION = "source-bound-event-calendar-v11"
+GROUNDING_VERSION = "source-bound-event-calendar-v12"
 MAX_ATOM_OBJECT_CHARS = 2000
 MAX_ATOM_QUOTE_CHARS = 1000
 UPDATE_INTENTS = {"statement", "change", "correction", "confirmation", "uncertain"}

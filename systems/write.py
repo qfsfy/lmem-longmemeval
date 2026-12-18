@@ -23,7 +23,7 @@ from lmem.listener.paths import data_root
 from lmem.memory.schema import (UPDATE_PREDICATES, MemoryCard, Session, canonical_predicate,
                                fact_tokens, fact_value_identity, same_fact)
 from lmem.memory.store import MemoryStore
-from lmem.memory.events import Argument, EventFrame, event_time, option_label, retain_time_labels
+from lmem.memory.events import Argument, EventFrame, option_label, reconcile_event
 from lmem.memory.input_pipeline import (PIPELINE_VERSION, InputConfig, format_episode, estimate_tokens)
 from lmem.memory.grounding import contextual_episodes, ground_atom
 from lmem.memory import grounding as grounding_protocol
@@ -461,6 +461,11 @@ def _partial_reply(frame):
 
 def _ground_event(item, ep):
     atom, reason = ground_atom(item, ep)
+    return _project_grounded_event(atom, reason, ep)
+
+
+def _project_grounded_event(atom, reason, ep):
+    """Interpret positions and dates after provenance has been resolved."""
     if atom is None:
         return None, reason
     if atom["assertion_type"] == "assistant_statement":
@@ -471,11 +476,19 @@ def _ground_event(item, ep):
             frame = EventFrame.from_compact(atom["object"], assistant=True)
             if frame is not None:
                 atom["_event"] = frame.as_dict()
-        if (atom.get("_event") or {}).get("items") and not _whole_reply(ep, atom["source_refs"]):
-            partial = _partial_reply(EventFrame.restore(atom["_event"], atom["object"]))
-            if len(partial.render()) > grounding_protocol.MAX_ATOM_OBJECT_CHARS:
+        if (atom.get("_event") or {}).get("items"):
+            frame = EventFrame.restore(atom["_event"], atom["object"])
+            if not _whole_reply(ep, atom["source_refs"]):
+                frame = _partial_reply(frame)
+            elif not frame.group:
+                from systems.reply_repair import assign_group, _link_options
+                group = assign_group(frame, ep.source_session.turns[atom["turn_start"]].content)
+                if group is not None:
+                    frame, anchors = group
+                    _link_options(atom, anchors)
+            if len(frame.render()) > grounding_protocol.MAX_ATOM_OBJECT_CHARS:
                 return None, "object_too_long"
-            atom.update(object=partial.render(), _event=partial.as_dict())
+            atom.update(object=frame.render(), _event=frame.as_dict())
         return atom, reason
     if not atom.get("_event"):
         return atom, reason
@@ -483,14 +496,15 @@ def _ground_event(item, ep):
     if frame.items:
         return atom, reason
     primary = [r for r in atom["source_refs"] if r["evidence_kind"] == "primary"]
-    if (len(primary) == 1 and atom["kind"] == "event"
-            and not atom.get("antecedents") and not atom.get("supporting_quotes")):
+    if len(primary) == 1 and atom["kind"] == "event":
         span = next(s for s in ep.spans if s.source_id == primary[0]["source_id"])
-        when = event_time(frame, span.date, span.text, primary[0]["quote"], atom["date"])
+        enriched, when = reconcile_event(
+            frame, span.date, span.text, primary[0]["quote"], atom["date"],
+            max_chars=grounding_protocol.MAX_ATOM_OBJECT_CHARS,
+            linked=bool(atom.get("_fact_dependencies") or atom.get("supporting_quotes")))
         if when != atom["date"]:
             atom.update(date=when, time_precision={0: "unknown", 4: "year", 7: "month", 10: "day"}[len(when)])
-        enriched = retain_time_labels(frame, span.text, primary[0]["quote"], when)
-        if enriched != frame and len(enriched.render()) <= grounding_protocol.MAX_ATOM_OBJECT_CHARS:
+        if enriched != frame:
             atom.update(object=enriched.render(), _event=enriched.as_dict())
     return atom, reason
 
@@ -513,7 +527,7 @@ def _ground_with_context(item, ep, context):
     active = [k for k in ids if k not in handles]
     if ids and not active:
         return None, "missing_active_source"
-    atom, reason = _ground_event(dict(item, source_ids=active), ep)
+    atom, reason = ground_atom(dict(item, source_ids=active), ep)
     if atom is not None:
         from lmem.memory.fact_context import carried_entities
         inferred = {}
@@ -528,7 +542,7 @@ def _ground_with_context(item, ep, context):
                 cited.extend(options)
         if cited:
             atom["_fact_dependencies"] = cited
-    return atom, reason
+    return _project_grounded_event(atom, reason, ep)
 
 
 def _extract_call_once(backend, model_cfg: ModelConfig, session: Session,
@@ -1012,6 +1026,9 @@ class AtomStore:
         single_state = (predicate in UPDATE_PREDICATES or predicate in {"name", "birthday"}) and (
             a.get("assertion_type", "fact") == "fact" and not a.get("condition"))
         when = a.get("date", "")
+        # Choosing "the second one" depends on which reply actually offered
+        # the options. Deduplicate replays within a turn, not across replies.
+        offered = a.get("assertion_type") == "assistant_statement" and (a.get("_event") or {}).get("items")
         options = (self.store.active_slot(a.get("subject", "user"), a.get("scope", "personal"),
                                           predicate, day)
                    if indexed and a.get("assertion_type", "fact") == "fact" and not a.get("condition")
@@ -1028,7 +1045,7 @@ class AtomStore:
                 continue
             if a.get("kind") == "event" and old.event_time != when:
                 continue
-            if a.get("kind") == "event" and len(old.event_time) != 10:
+            if offered or (a.get("kind") == "event" and len(old.event_time) != 10):
                 if (old.session_id != session.session_id or old.turn_start != a.get("turn_start", 0)
                         or old.turn_end != a.get("turn_end", 0)):
                     continue

@@ -36,6 +36,46 @@ _NAMED_MONTH_ZH = re.compile(rf"([0-9零〇一二三四五六七八九]{{4}})年
 _YEAR_FIRST = re.compile(r"([0-9]{4})([-/.])([0-9]{1,2})\2([0-9]{1,2})")
 _YEAR_LAST = re.compile(r"([0-9]{1,2})([-/])([0-9]{1,2})\2([0-9]{4})")
 
+_RELATIVE = r"(last|this|next)"
+_MONTH_DAY = rf"(?:{_MONTH} (?:the )?{_DAY}|(?:the )?{_DAY} (?:of )?{_MONTH})"
+_DAY_IN_MONTH_ZH = re.compile(rf"(上|下|本|这)个?月({_NUM})[日号]")
+_DAY_IN_MONTH_EN = re.compile(rf"(?:on )?(?:the )?({_DAY}) of {_RELATIVE} month")
+_MONTH_THEN_DAY = re.compile(rf"{_RELATIVE} month on (?:the )?({_DAY})")
+_DATE_IN_YEAR_ZH = re.compile(rf"(去|今|明)年({_NUM})月(?:({_NUM})[日号])?(?![0-9一二三四五六七八九十])")
+_DATE_IN_YEAR = re.compile(rf"((?:on )?{_MONTH_DAY}) (?:of )?{_RELATIVE} year")
+_YEAR_THEN_DATE = re.compile(rf"{_RELATIVE} year (on {_MONTH_DAY})")
+_MONTH_IN_YEAR = re.compile(rf"(?:in ({_MONTH}) (?:of )?|({_MONTH}) of ){_RELATIVE} year")
+_PERIODS = (_DAY_IN_MONTH_ZH, _DAY_IN_MONTH_EN, _MONTH_THEN_DAY, _DATE_IN_YEAR_ZH,
+            _DATE_IN_YEAR, _YEAR_THEN_DATE, _MONTH_IN_YEAR)
+PERIOD = re.compile("|".join(p.pattern for p in _PERIODS))
+PERIOD_RANGE = re.compile(
+    rf"\s*(?:[–~—-]|(?:到|至)\s*(?=[0-9一二三四五六七八九十上下本这去今明])"
+    rf"|(?:to|through)\s+(?:the )?(?=[0-9]|{_MONTH}\b))")
+_SHIFT = {"last": -1, "this": 0, "next": 1, "去": -1, "今": 0, "明": 1,
+          "上": -1, "下": 1, "本": 0, "这": 0}
+
+
+def date_in_period(phrase: str, reported: date) -> str:
+    """Calendar fields inside an explicit relative month/year, with no day clamping."""
+    try:
+        if m := (_DAY_IN_MONTH_ZH.fullmatch(phrase) or _DAY_IN_MONTH_EN.fullmatch(phrase)
+                 or _MONTH_THEN_DAY.fullmatch(phrase)):
+            direction, num = (m[2], m[1]) if m.re is _DAY_IN_MONTH_EN else (m[1], m[2])
+            y, index = divmod(reported.year * 12 + reported.month - 1 + _SHIFT[direction], 12)
+            return date(y, index + 1, calendar_number(num.rstrip("strdnh"))).isoformat()
+        if m := _DATE_IN_YEAR_ZH.fullmatch(phrase):
+            value = date(reported.year + _SHIFT[m[1]], calendar_number(m[2]), calendar_number(m[3] or "1"))
+            return value.isoformat() if m[3] else value.isoformat()[:7]
+        if m := (_DATE_IN_YEAR.fullmatch(phrase) or _YEAR_THEN_DATE.fullmatch(phrase)):
+            direction, label = (m[2], m[1]) if m.re is _DATE_IN_YEAR else (m[1], m[2])
+            return absolute_day(f"{label} {reported.year + _SHIFT[direction]:04d}")
+        if m := _MONTH_IN_YEAR.fullmatch(phrase):
+            return absolute_month(f"{m[1] or m[2]} {reported.year + _SHIFT[m[3]]:04d}")
+    except ValueError:
+        return ""
+    return ""
+
+
 # Calendar labels missing a year or a date convention remain literal. Do
 # not turn bare ratios, sports scores or clock ranges into timestamps.
 PARTIAL_DAY = re.compile(
@@ -53,15 +93,15 @@ CLOCK = re.compile(
 
 # The same grammar is used to find potential anchors and to resolve a selected
 # phrase. More than one anchor in the local clause usually means abstention.
-DAY_PATTERNS = (_WEEK_EN, _WEEK_ZH, _NAMED, _NAMED_ZH,
+DAY_PATTERNS = (PERIOD, _WEEK_EN, _WEEK_ZH, _NAMED, _NAMED_ZH,
                 re.compile(r"(?:on )?[0-9]{1,2}[-/][0-9]{1,2}[-/][0-9]{4}"))
 MONTH_PATTERNS = (_NAMED_MONTH, _NAMED_MONTH_ZH)
 
 
-def _number(value: str) -> int:
+def calendar_number(value: str) -> int:
     if value.isascii():
         return int(value)
-    if not re.fullmatch(r"(?:[一二三四五六七八九]|[一二三]?十[一二三四五六七八九]?)", value):
+    if not re.fullmatch(r"(?:[一二三四五六七八九]|[一二三四五六七八九]?十[一二三四五六七八九]?)", value):
         raise ValueError("Invalid day or month")
     tens, sep, units = value.translate(_NUMERALS).partition("十")
     return int(tens or "1") * 10 + int(units or "0") if sep else int(tens)
@@ -74,7 +114,7 @@ def absolute_month(phrase: str) -> str:
             month = _MONTH_ALIASES[m[1].rstrip(".")]
             return date(int(m[2]), month, 1).isoformat()[:7]
         if m := _NAMED_MONTH_ZH.fullmatch(phrase):
-            return date(int(m[1].translate(_NUMERALS)), _number(m[2]), 1).isoformat()[:7]
+            return date(int(m[1].translate(_NUMERALS)), calendar_number(m[2]), 1).isoformat()[:7]
     except ValueError:
         return ""
     return ""
@@ -95,7 +135,7 @@ def absolute_day(phrase: str) -> str:
             number = (m[2] or m[3]).rstrip("stndrh")
             return date(int(m[5]), month, int(number)).isoformat()
         if m := _NAMED_ZH.fullmatch(phrase):
-            return date(int(m[1].translate(_NUMERALS)), _number(m[2]), _number(m[3])).isoformat()
+            return date(int(m[1].translate(_NUMERALS)), calendar_number(m[2]), calendar_number(m[3])).isoformat()
     except ValueError:
         return ""
     return ""
