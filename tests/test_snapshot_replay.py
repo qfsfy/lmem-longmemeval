@@ -11,6 +11,7 @@ import pytest
 from lmem.llm.client import MockBackend, OpenAICompatBackend
 from lmem.memory.schema import MemoryCard
 from scripts import benchmark_product_oracle as cli
+from scripts import compare_event_snapshots as compare_events
 from scripts import oracle_snapshot as snap
 
 
@@ -191,6 +192,14 @@ def test_live_protocol_from_mock_transport_and_offline_refusal(sample, monkeypat
     report = read(replay / "report.json")
     assert report["answerable"]["paired_answers"]["n"] == 1
     assert all(cost["calls"] == 0 for cost in report["stages"].values())
+    paired = compare_events.compare(base.parent / "input.json", base, replay)
+    assert paired["all"] == paired["single-session-user"]
+    assert paired["all"]["before"] == paired["all"]["after"] == 1
+    assert paired["all"]["cluster_ci95_pp"] is None
+    assert paired["all"]["identical"] == 1
+    assert not any(s in json.dumps(paired) for s in (reader_key, judge_key, "private-id", "toy-judge"))
+    with pytest.raises(ValueError, match="pin mismatch"):
+        compare_events.compare(base.parent / "input.json", base, replay, before_pin="0" * 64)
     with pytest.raises(ValueError, match="Changed reader request"):
         sample("--typed-memory", result="refuse")
     with pytest.raises(ValueError, match="Judge model or endpoint mismatch"):
@@ -270,3 +279,34 @@ def test_checkpoint_erases_source_before_retrieval(sample, monkeypatch, option):
     assert config[option] and config["source_retention_minutes"] == 0
     sample(result="replay")
     assert len(seen) == 4
+
+
+def test_compare_excludes_mock_answers_and_rejects_corruption(sample):
+    base = sample()
+    data = base.parent / "input.json"
+    with pytest.raises(ValueError, match="scored"):
+        compare_events.compare(data, base, base)
+    (base / "report.json").write_text("{}", encoding="utf8")
+    with pytest.raises(ValueError, match="checksum"):
+        compare_events.compare(data, base, base)
+
+
+def test_shared_session_components_include_aliases_and_transitive_overlap():
+    rows = [dict(haystack_session_ids=[key], haystack_sessions=[[dict(role=speaker, content=text)]])
+            for key, speaker, text in [("a", "user", "Old"), ("a", "user", "Ｆern   trees"),
+                                       ("b", "user", "fern trees"), ("c", "assistant", "Fern trees")]]
+    keys = compare_events.shared_sessions(rows)
+    assert keys[0] == keys[1] == keys[2] != keys[3]
+
+
+def test_grouped_paired_scores_and_sensitivity_to_judging_identical_answers():
+    pairs = [(0, True, False, True), (0, False, True, False), (1, False, True, False)]
+    stats = compare_events.paired_scores(pairs)
+    assert stats["n"] == 3 and stats["before"] == 1 and stats["after"] == 2
+    assert stats["clusters"] == 2 and stats["cluster_ci95_pp"] == [0.0, 100.0]
+    assert stats["gains"] == 2 and stats["losses"] == 1 and stats["delta_pp"] == 33.33
+    assert stats["disagreements"] == 1 and stats["delta_if_identical_tie"] == 2
+    with pytest.raises(ValueError, match="empty"):
+        compare_events.paired_scores([])
+    with pytest.raises(ValueError, match="boolean"):
+        compare_events.paired_scores([(0, False, "no", False)])
