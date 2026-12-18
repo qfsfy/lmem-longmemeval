@@ -21,6 +21,30 @@ from .timebase import parse_day
 # Exclude display text, which may contain an old excerpt in a migrated space.
 _FIELDS = ",".join("''" if name == "content" else "c." + name for name in CARD_COLUMNS)
 
+# An argument can become the actor of a later statement. Only unambiguous
+# participant roles are eligible. A month, price, colour or place could
+# accidentally share a spelling with a name.
+_PARTICIPANTS = frozenset((
+    "person", "participant", "agent", "operator", "owner", "host", "organizer",
+    "sender", "recipient", "giver", "receiver", "buyer", "seller", "borrower",
+    "lender", "renter", "tenant", "landlord", "driver", "author", "speaker",
+    "当事人", "参与人", "参与者", "经办人", "负责人", "所有人", "主人", "组织者",
+    "寄件人", "发件人", "收件人", "赠与人", "接收人", "买家", "卖家", "借款人",
+    "借用人", "出借人", "承租人", "出租人", "房东", "司机", "作者", "发言人",
+))
+
+_NON_NAMES = frozenset({
+    "", "user", "assistant", "i", "you", "we", "they", "me", "us", "them", "he", "she", "it",
+    "her", "him", "myself", "someone", "somebody", "unknown", "用户", "助手", "我们", "你们", "他们",
+    "她们", "它们", "大家", "对方", "某人", "未知",
+})
+
+
+def _identity(value):
+    """Case and whitespace may vary. Hyphens, initials and accents are significant."""
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
 _GROUP_WORDS = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth")
 _GROUP = re.compile(
     r"\b(" + "|".join(_GROUP_WORDS) + r"|\d{1,2}(?:st|nd|rd|th))\s+(?:group|section)\b"
@@ -55,10 +79,16 @@ def carried_entities(atom, episode, context):
         return " " + " ".join(re.findall(r"\w+", value)) + " "
 
     claim = "\n".join(tokens(atom.get(k) or "") for k in ("subject", "object", "condition"))
+    actor = _identity(atom.get("subject") or "")
     source = "\n".join(tokens(s.text) for s in [*episode.context_spans, *episode.spans])
     for pair in context:
         fact = json.loads(pair[1])
         labels = [fact["value"].partition("|")[0], fact["subject"]]
+        if actor not in _NON_NAMES:
+            for argument in fact.get("fields", ()):
+                role, sep, value = argument.partition("=")
+                if sep and role.strip().casefold() in _PARTICIPANTS and _identity(value) == actor:
+                    labels.append(value)
         # A reply's topic is not its only entity. Keep list entries distinct
         # when the next turn refers to one of the alternatives by position.
         for position, item in enumerate(fact.get("items", ()), 1):
