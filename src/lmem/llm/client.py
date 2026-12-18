@@ -819,8 +819,11 @@ def _mock_extract(schema, extra: dict) -> BaseModel:
       object 取规则 value、importance 取 confidence、quote 是用户原文片段；
     - ExtractOut（含 cards）：保持旧字典字段（subject/predicate/value/
       content/confidence），保护 MemoryHarness 离线演示。"""
-    facts = _mock_extract_rules(extra)
     fields = getattr(schema, "model_fields", {})
+    if fields.keys() == {"topic", "entries"}:
+        # A rule-only mock cannot infer missing options from free-form text.
+        return schema.model_validate({"topic": "", "entries": []})
+    facts = _mock_extract_rules(extra)
     if "atoms" in fields:
         atoms = [{
             "predicate": f["predicate"],

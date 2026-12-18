@@ -296,6 +296,11 @@
           "title": "Source Recall",
           "type": "boolean"
         },
+        "repair_replies": {
+          "default": false,
+          "title": "Repair Replies",
+          "type": "boolean"
+        },
         "source_excerpts": {
           "default": false,
           "title": "Source Excerpts",

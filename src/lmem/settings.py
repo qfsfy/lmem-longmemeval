@@ -158,6 +158,7 @@ class MemoryDocument(_StrictModel):
     derived_only: bool = False
     source_retention_minutes: Annotated[int, Field(ge=0, le=10080)] | None = 30
     source_recall: bool = True
+    repair_replies: bool = False
     source_excerpts: bool = False
     excerpt_ranking: Literal["passage", "dialogue", "dialogue_fused"] = "passage"
     excerpt_limit: Annotated[int, Field(strict=True, ge=1, le=16)] = 6
@@ -593,7 +594,7 @@ def update_document(mutator: Callable[[dict], dict | None], path: str | os.PathL
             # Older releases reject unknown keys. Omit default settings only.
             # A null retention is explicit long-term storage, not a missing value.
             memory = dict(document["memory"])
-            for name in ("adaptive_retrieval", "source_retention_minutes", "source_recall"):
+            for name in ("adaptive_retrieval", "source_retention_minutes", "source_recall", "repair_replies"):
                 if memory[name] == MemoryDocument.model_fields[name].default:
                     del memory[name]
             persisted = {**document, "memory": memory}
