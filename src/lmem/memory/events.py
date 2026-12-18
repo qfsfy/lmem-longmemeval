@@ -420,8 +420,10 @@ def _related(clause: str, quote: str, m: re.Match) -> bool:
     # Without an explicit binding from the extractor, abstain for ranges,
     # negation, competing actions and dates describing a nested object.
     gap = re.sub(r"^\s*and\s+", "", clause[:m.start()] + " " + clause[m.end():])
+    # Two coordinated subject pronouns don't introduce a second predicate.
+    gap = re.sub(r"^\s*(?:she|he|they|you|we) and (?:i|you|we|they)\s+", "", gap)
     between = clause[clause.index(quote) + len(quote):m.start()]
-    if (_INDIRECT.search(gap)
+    if (_nested_action(clause, quote, m, strict=False) or _INDIRECT.search(gap)
             or re.search(r"\b(?:between|and|or|not)\b|n['’]t\b|或者|并非|不|没", gap)
             or re.search(r"\b(?:from|to|by|until|for)\s*$", clause[:m.start()])
             or re.search(r"\bfor\s+(?![£€$¥]?\s*\d)|\b(?:that|which|scheduled|due)\b|计划于|的|至", between)
@@ -438,15 +440,24 @@ def _markers(clause: str) -> list[re.Match]:
     return markers
 
 
-def _nested_action(clause: str, quote: str, m: re.Match) -> bool:
+def _nested_action(clause: str, quote: str, m: re.Match, *, strict: bool = True) -> bool:
     """The date may describe an embedded action rather than the main one."""
     before, after = clause.index(quote), m.start()
     if before >= after:
-        return False
+        # 把昨天借的伞还给朋友 dates borrowing. The borrowing verb itself is
+        # inside the modifier, before 的. The return is outside it.
+        return bool(clause[:after].endswith(("把", "将"))
+                    and re.match(r"[\u3400-\u9fff]{1,12}的", clause[m.end():before]))
     between = clause[before + len(quote):after]
-    return bool(re.search(r"\b(?:i|you|we|they|she|he|who|whom|whose)\s+[a-z]", between)
-                or re.search(r"\b[a-z]{3,}(?:ed|ing)\s+(?:on\s+)?$", between)
-                or re.match(r"[\u3400-\u9fff]{1,10}的", clause[m.end():]))
+    if (re.search(r"\b(?:i|you|we|they|she|he|who|whom|whose)\s+[a-z]", between)
+            or re.match(r"[\u3400-\u9fff]{1,10}的", clause[m.end():])):
+        return True
+    if strict:
+        return bool(re.search(r"\b[a-z]{3,}(?:ed|ing)\s+(?:on\s+)?$", between))
+    # A reduced relative clause ("a permit issued yesterday") is stronger
+    # evidence than a suffix alone. Avoid ambiguous -ing and -eed nouns.
+    pair = re.search(r"\b([a-z]+)\s+[a-z]{3,}(?<!e)ed\s+(?:on\s+)?$", between)
+    return bool(pair and pair[1] not in {"the", "a", "an", "my", "our", "your", "his", "her", "its", "their"})
 
 
 def _local_time(clause: str, quote: str, reported: str, *, correcting: bool = False) -> str:
@@ -526,14 +537,15 @@ def retain_time_labels(frame: EventFrame, evidence: str, quote: str, occurrence:
     return EventFrame(frame.focus, tuple(args))
 
 
-def _supports_precision(clause: str, proposed: str) -> bool:
+def _supports_precision(clause: str, proposed: str, quote: str = "") -> bool:
     """Allow a contextual year on a matching month/day, never on a bare count."""
     if not re.fullmatch(r"[0-9]{4}(?:-[0-9]{2}){0,2}", proposed):
         return False
 
     def valid(pattern: str) -> bool:
         matches = list(re.finditer(pattern, clause))
-        return len(matches) == 1 and not _qualified(clause, matches[0].start(), matches[0].end())
+        return (len(matches) == 1 and not _qualified(clause, matches[0].start(), matches[0].end())
+                and not (quote and _nested_action(clause, quote, matches[0], strict=False)))
 
     if len(proposed) == 4:
         return valid(rf"(?:\b(?:in|during) {proposed}\b|(?<!\d){proposed}年)")
@@ -588,7 +600,7 @@ def event_time(frame: EventFrame, reported: str, evidence: str, quote: str, prop
         return local
     if proposed and any(PERIOD.fullmatch(m[0]) for m in _markers(clause)):
         return ""  # Do not rescue an impossible day using another year.
-    if proposed and _supports_precision(clause, proposed) and (
+    if proposed and _supports_precision(clause, proposed, _calendar_text(quote) if not phrase else "") and (
             not _INDIRECT.search(clause) or phrase and phrase in clause and _supports_precision(phrase, proposed)):
         return proposed
     return ""
