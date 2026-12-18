@@ -1,7 +1,10 @@
 """Option groups must survive erasure, replay, partial responses and deletion."""
 
 import json
+import sqlite3
+from contextlib import closing
 from dataclasses import asdict, replace
+from pathlib import Path
 
 import pytest
 
@@ -12,6 +15,7 @@ from lmem.memory.schema import MemoryCard, Session, Turn
 from lmem.memory.source_copy import SourceCopyGuard
 from lmem.memory.sources import SourceRevisionChanged
 from systems.interactive import InteractiveMemory, LLMChoice
+from systems.prompts import evidence_lines
 from systems.reply_repair import MissingReplies
 from systems.write import extract_atoms_with_status
 from lmem.config import ModelConfig
@@ -303,3 +307,67 @@ def test_followup_resolves_one_identified_group_after_erasure(tmp_path, phrase, 
             m.ingest_session(user_turn(phrase))
             (child,) = [c for c in m.store.all_cards() if c.session_id == "choice" and c.event]
             assert m.store.fact_dependents([label]) == {child.id: [label]}
+
+
+def test_cold_read_keeps_group_price_and_clock_without_source_or_cached_context(tmp_path):
+    marker = "transcriptOnly9b9d69ff"
+    text = ANSWER.replace("Pineyard", "Saffron") + "\n" + marker
+    first = Capture([*FIELDS[:2], dict(FIELDS[2], name="Saffron"), FIELDS[3]])
+    path = tmp_path / "cold.sqlite3"
+    args = dict(store_path=str(path), llm=LLMChoice("mock"), repair_replies=True, source_retention_minutes=0)
+    with InteractiveMemory(backend=first, **args) as m:
+        m.ingest_session(history(text))
+        archive = Path(m.store.archive_path)
+        assert not m.source_recall and not m.source_excerpts
+    assert marker in first.prompts[0]
+    # Check all logical tables, including deferred records, after closing both databases.
+    for file in (path, archive):
+        with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True)) as cold:
+            assert all(marker not in statement for statement in cold.iterdump())
+            if file == archive:
+                assert cold.execute("SELECT content FROM source_messages").fetchall() == [("",)]
+
+    followup = "I booked the first option from the second group."
+    second = Capture(
+        primary=[
+            dict(
+                kind="event", predicate="reserved", object="Saffron", quote=followup, date="", importance=0.6
+            )
+        ]
+    )
+    with InteractiveMemory(backend=second, **args) as m:
+        groups = {c.event.group[0]: c for c in m.store.all_cards() if c.event and c.event.group}
+        assert set(groups) == {1, 2}
+        for pos, price, start in [(1, "€35", "08:30"), (2, "€61", "14:10")]:
+            card = groups[pos]
+            assert not m.sources.evidence_for(card.id)
+            option = card.event.options[0]
+            assert option.name == "Saffron"
+            assert price in option.fields[0].value and start in option.fields[1].value
+            (line,) = evidence_lines([card])
+            assert "[assistant statement]" in line and price in line and start in line
+        ctx = followup_facts(m.store, user_turn(followup))
+        assert len(ctx) == 1 and ctx[0][0] == groups[2].id
+        assert "€61" in ctx[0][1] and "€35" not in ctx[0][1]
+        m.ingest_session(user_turn(followup))
+        assert second.prompts and all(marker not in p and "€35" not in p for p in second.prompts)
+        (child,) = [c for c in m.store.all_cards() if c.session_id == "choice" and c.event]
+        assert not child.is_assistant_statement
+        assert m.store.fact_dependents([groups[2].id]) == {child.id: [groups[2].id]}
+        assert not m.store.fact_dependents([groups[1].id])
+    with InteractiveMemory(backend=Capture(), **args) as m:
+        applied = m.store.apply_forget("withdrawn", [groups[2].id], [], "2026-05-06")
+        assert applied["dependent_ids"] == [child.id]
+        assert child.id not in {c.id for c in m.store.candidate_cards()}
+        m.store.restore_forget_cards("withdrawn")
+        m.sources.purge_session("prior", preview=False)
+    with InteractiveMemory(backend=Capture(), **args) as m:
+        # A locally grounded "booked the first option" may still exist as the
+        # user's own action. It must not identify the withdrawn recommendation.
+        remaining = m.store.all_cards()
+        assert all(c.session_id == "choice" and c.id != child.id for c in remaining)
+        assert all(
+            word not in json.dumps([asdict(c) for c in remaining], ensure_ascii=False)
+            for word in ("Saffron", "Honeycomb", "Reedland", "€61", "14:10")
+        )
+        assert not m.store.conn.execute("SELECT 1 FROM fact_dependencies").fetchone()
