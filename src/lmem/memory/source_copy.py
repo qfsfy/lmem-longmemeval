@@ -3,7 +3,6 @@
 import re
 import unicodedata
 from collections import defaultdict
-from dataclasses import replace
 
 
 _CJK = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
@@ -56,9 +55,11 @@ class SourceCopyGuard:
         frame = atom.get("_event")
         if frame:
             yield frame["focus"]
+            values = [frame["focus"]]
             for arg in frame["arguments"]:
                 yield arg["role"]
                 yield arg["value"]
+                values.append(arg["value"])
             yield from (v for v in frame["items"] if v is not None)
             if frame.get("group"):
                 from .events import ReplyOption
@@ -66,7 +67,17 @@ class SourceCopyGuard:
                     if item:
                         option = ReplyOption.parse(item)
                         yield option.name
-                        yield from (a.value for a in option.fields)
+                        values.append(option.name)
+                        for arg in option.fields:
+                            yield arg.value
+                            values.append(arg.value)
+            elif None in frame["items"]:
+                values.extend(v for v in frame["items"] if v is not None)
+            # Labels and omission markers must not let a sentence survive
+            # across several fields. A plain list already has the same tokens
+            # as the original projection because punctuation is ignored.
+            if len(values) > 1:
+                yield " ".join(values)
 
     def matches(self, atom):
         for part in self._published_values(atom):
@@ -108,7 +119,7 @@ class SourceCopyGuard:
         anchor = _normal(atom["quote"])
         if not any(anchor in _normal(v) for v in (frame.focus, *kept) if v):
             return None
-        safe = replace(frame, items=kept)
+        safe = frame.with_items(kept)
         candidate = dict(atom, object=safe.render(), _event=safe.as_dict())
         if self.matches(candidate):
             return None

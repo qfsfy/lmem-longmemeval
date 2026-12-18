@@ -359,6 +359,34 @@ def test_no_embedded_source_clause_survives_inside_an_argument_or_reply():
         assert guard.matches(dict(object=frame.render(), _event=frame.as_dict()))
 
 
+@pytest.mark.parametrize("text,parts", [
+    ("The revised entry permits are valid for three days after registration.",
+     ("The revised entry", "permits are valid", "for three days", "after registration")),
+    ("路口临时调整通行方向，靠近车站的车辆需要从南门出发。",
+     ("路口临时调整", "通行方向", "靠近车站的车辆", "需要从南门出发")),
+    ("Keep in mind that the ferry service will not run on Mondays and bookings are void on national holidays.",
+     ("Keep in mind that", "the ferry service will not", "run on Mondays and", "bookings are void on national holidays")),
+])
+def test_attribute_labels_cannot_hide_a_split_transcript(text, parts):
+    guard = SourceCopyGuard(_history(text))
+    assert all(not guard.matches({"object": part}) for part in parts)
+    topic, *values = parts
+    event = EventFrame.from_fields(topic, [f"item={v}" for v in values])
+    reply = EventFrame("options", items=(f"{topic} / feature={values[0]}",
+                                         f"{values[1]} / condition={values[2]}"), group=(1, 1))
+    for frame in (event, reply):
+        raw = dict(object=frame.render(), _event=frame.as_dict(),
+                   quote=topic, assertion_type="assistant_statement")
+        assert guard.matches(raw)
+        assert guard.admissible_reply(raw) is None
+
+
+def test_short_names_in_real_argument_slots_remain_publishable():
+    guard = SourceCopyGuard(_history("For this project Mae will give two spare tickets to Eli on Friday."))
+    event = EventFrame.from_fields("tickets", ["giver=Mae", "recipient=Eli", "quantity=2", "day=Friday"])
+    assert not guard.matches(dict(object=event.render(), _event=event.as_dict()))
+
+
 @pytest.mark.parametrize("anchor,expect_kept", [("Brighton", True), ("personal account", False)])
 def test_reply_copy_filter_rechecks_the_whole_result_and_anchor(anchor, expect_kept):
     copied = "Always put the date and fare on your personal account statement."
