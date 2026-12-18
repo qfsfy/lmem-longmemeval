@@ -12,7 +12,7 @@ import json
 import re
 import unicodedata
 
-from .event_dates import (CLOCK, DAY_PATTERNS, MONTH_END, MONTH_PATTERNS, PARTIAL_DAY,
+from .event_dates import (CLOCK, DAY_PATTERNS, JOINED_DAY, MONTH_END, MONTH_PATTERNS, PARTIAL_DAY,
                           PERIOD, PERIOD_RANGE, WEEK_PHRASE, absolute_day, absolute_month, calendar_number,
                           date_in_period, weekday_shift)
 from .fact_relations import DATE_PREFIX, MONTH_NAMES
@@ -327,7 +327,7 @@ _OFFSET = re.compile(
     rf"(?:(in) )?({_NUMBER}) (days?|weeks?|months?|years?)( ago| from now)?"
     rf"|({_COUNT_ZH})(天|周|个月|年)(前|后)")
 _MARKER = re.compile(
-    rf"(?<![a-z0-9])(?:{_CALENDAR}|{_DEICTIC}|{DATE_PREFIX.pattern}"
+    rf"(?<![a-z0-9]){JOINED_DAY}|(?<![a-z0-9])(?:{_CALENDAR}|{_DEICTIC}|{DATE_PREFIX.pattern}"
     rf"|in {_NUMBER} (?:days?|weeks?|months?|years?)"
     rf"|{_NUMBER} (?:days?|weeks?|months?|years?) (?:ago|from now)"
     rf"|{_COUNT_ZH}(?:天|周|个月|年)(?:前|后))(?![a-z0-9])", re.I)
@@ -523,17 +523,25 @@ def _nested_action(clause: str, quote: str, m: re.Match, *, strict: bool = True)
     if before >= after:
         # 把昨天借的伞还给朋友 dates borrowing. The borrowing verb itself is
         # inside the modifier, before 的. The return is outside it.
-        return bool(clause[:after].endswith(("把", "将"))
-                    and re.match(r"[\u3400-\u9fff]{1,12}的", clause[m.end():before]))
+        clock = CLOCK.match(clause, after) or CLOCK.match(clause, m.end())
+        if clock and clock["zh"]:
+            # A time can start a relative clause, with or without 把.
+            # A prepositional or possessive complement can share the time.
+            inner = clause[_CLOCK_SUFFIX.match(clause, clock.end()).end():before]
+            return bool(re.match(r"(?![把将將给給])[\u3400-\u9fff]{1,10}的", inner))
+        return bool(clause[:after].endswith(("把", "将", "將"))
+                    and re.match(r"[\u3400-\u9fff0-9: \t]{1,16}的", clause[m.end():before]))
     between = clause[before + len(quote):after]
     if (re.search(r"\b(?:i|you|we|they|she|he|who|whom|whose)\s+[a-z]", between)
-            or re.match(r"[\u3400-\u9fff]{1,10}的", clause[m.end():])):
+            or re.match(r"[\u3400-\u9fff0-9: \t]{1,16}的", clause[m.end():])):
         return True
     if strict:
         return bool(re.search(r"\b[a-z]{3,}(?:ed|ing)\s+(?:on\s+)?$", between))
     # A reduced relative clause ("a permit issued yesterday") is stronger
     # evidence than a suffix alone. Avoid ambiguous -ing and -eed nouns.
-    pair = re.search(r"\b([a-z]+)\s+[a-z]{3,}(?<!e)ed\s+(?:on\s+)?$", between)
+    pair = re.search(
+        r"\b([a-z]+)\s+(?:[a-z]{3,}(?<!e)ed|sent|made|kept|held|left|bought|sold|given|"
+        r"built|taken|put|paid|found|lost|written|shown|drawn|chosen|broken)\s+(?:on\s+)?$", between)
     return bool(pair and pair[1] not in {"the", "a", "an", "my", "our", "your", "his", "her", "its", "their"})
 
 
@@ -575,8 +583,12 @@ def retain_relative_week(frame: EventFrame, evidence: str, quote: str) -> EventF
 # Dots inside a.m. and p.m. are not sentence breaks. Preserve the final
 # dot so the next sentence can never lend a date to the current action.
 _MERIDIEM_DOTS = re.compile(r"(?<=\d)[ \t]*([ap])\.[ \t]*m\b", re.I)
-_CLOCK_ROLES = {"clock", "time", "时刻", "钟点"}
-_CLOCK_VALUE = re.compile(r"\d:\d|\d\s*(?:am|pm)\b|\d点")
+_CLOCK_ROLES = {"clock", "time", "时刻", "钟点", "時刻", "鐘點"}
+_CLOCK_VALUE = re.compile(r"\d:\d|\d\s*(?:am|pm)\b|[\d零一二两兩三四五六七八九十][点點时時]")
+_CLOCK_SUFFIX = re.compile(r"[钟鐘]?整?")
+_CLOCK_MODIFIER = re.compile(
+    r"[ \t]*(?:[过過差多余餘约約後]|(?:[刚剛]{1,2}|已[经經]?)[过過]|不到|[之以][前后後]"
+    r"|和[ \t]*(?=[0-9零一二两兩三四五六七八九十]))")
 _LOCAL_ZONE = r"(?:北京|当地|當地|本地|标准|標準|格林尼治)(?:时间|時間)"
 _CLOCK_ZONE = (r"(?:[a-z]{1,3}[sd]t|[ecmp]t|utc|gmt|cet|eet|wet|"
                r"eastern|pacific|central|mountain|local)\b|" + _LOCAL_ZONE)
@@ -612,13 +624,20 @@ def retain_time_labels(frame: EventFrame, evidence: str, quote: str, occurrence:
         if len(candidates) != 1:
             return ""
         m, = candidates
-        if (not _related(clause, anchor, m) or _qualified(clause, m.start(), m.end())
-                or re.match(r"\s*(?:[-–—~至到前后]|to\b|until\b|(?:[a-z]{1,2}[sd]t|gmt|utc)\b)", clause[m.end():])):
+        end = m.end()
+        if pattern is CLOCK and m["zh"]:
+            # Check past 点钟 / 点整 for bounds, ranges and zones. Never
+            # read "两点差一刻" or "两点过十分" as exactly two.
+            end = _CLOCK_SUFFIX.match(clause, end).end()
+            if _CLOCK_MODIFIER.match(clause, end):
+                return ""
+        if (not _related(clause, anchor, m) or _qualified(clause, m.start(), end)
+                or re.match(r"\s*(?:[-–—~至到前后]|to\b|until\b|(?:[a-z]{1,2}[sd]t|gmt|utc)\b)", clause[end:])):
             return ""
         if pattern is CLOCK:
             # The final period can also precede a zone or range. Look past
             # that boundary only to veto a partial clock, never to add text.
-            tail = clause[m.end():] + source[source.index(local) + len(local):].casefold()
+            tail = clause[end:] + source[source.index(local) + len(local):].casefold()
             if _CLOCK_TAIL.match(tail) or re.search(_LOCAL_ZONE + r"\s*$", clause[:m.start()]):
                 return ""
         return m[0].removeprefix("on ").removeprefix("at ")
@@ -687,6 +706,28 @@ def _supports_precision(clause: str, proposed: str, quote: str = "") -> bool:
     return valid(rf"\bon (?:0?{int(month)}/0?{day}|0?{day}/0?{int(month)})(?![\d/]|\s+of\b)")
 
 
+def _combined_stamp(phrase: str, clause: str, quote: str) -> bool:
+    """The occurrence slot may contain a day and its clock together.
+
+    Only accept the complete, literal pair at the same location. The caller
+    already verified a unique, scoped date against this action.
+    """
+    text = _clock_notation(clause)
+    clocks = list(CLOCK.finditer(text))
+    days = _markers(text)
+    if len(clocks) != 1 or len(days) != 1:
+        return False
+    first, last = sorted((clocks[0], days[0]), key=lambda m: m.start())
+    start, finish = first.start(), max(first.end(), last.end())
+    end = _CLOCK_SUFFIX.match(text, finish).end() if clocks[0]["zh"] else finish
+    if (text[first.end():last.start()].strip() or _qualified(text, start, end)
+            or not _related(text, _clock_notation(quote), first)
+            or _CLOCK_TAIL.match(text, end) or _CLOCK_MODIFIER.match(text, end)
+            or re.search(_LOCAL_ZONE + r"\s*$", text[:start])):
+        return False
+    return _clock_notation(phrase).rstrip(".") in (text[start:finish], text[start:end])
+
+
 def event_time(frame: EventFrame, reported: str, evidence: str, quote: str, proposed: str) -> str:
     """Calendar precision for one event. Observation is already stored separately."""
     when = anchored_time(frame, reported, evidence, quote)
@@ -706,7 +747,8 @@ def event_time(frame: EventFrame, reported: str, evidence: str, quote: str, prop
         if _INDIRECT.search(phrase):
             return ""
     local = _local_time(clause, _calendar_text(quote), reported)
-    if local and (not phrase or local == proposed):
+    if local and (not phrase or local == proposed or (
+            not proposed and len(local) == 10 and _combined_stamp(phrase, clause, _calendar_text(quote)))):
         return local
     if proposed and any(PERIOD.fullmatch(m[0]) for m in _markers(clause)):
         return ""  # Do not rescue an impossible day using another year.

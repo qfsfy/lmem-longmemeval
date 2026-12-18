@@ -1,0 +1,104 @@
+"""Exercise both immediate archive removal and a space which never stores transcripts."""
+
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+
+import pytest
+
+from lmem.llm.client import Completion, MockBackend
+from lmem.memory.schema import Session, Turn
+from systems.interactive import InteractiveMemory, LLMChoice
+
+
+class InspectModel(MockBackend):
+    def __init__(self, payload):
+        self.payload = payload
+        self.requests = []
+
+    def complete(self, *, task, schema, user, extra, **kwargs):
+        self.requests.append((task, user))
+        if task == "extract":
+            data = schema.model_validate(self.payload)
+        else:
+            assert task == "generate"
+            claims = [
+                {"claim": e["event_time"] or e["value"], "citations": [e["cite"]]}
+                for e in extra["evidence"] if e.get("event")
+            ]
+            data = schema(answer="\n".join(c["claim"] for c in claims), claims=claims)
+        return Completion(text=data.model_dump_json(), data=data)
+
+
+@pytest.mark.parametrize("derived", [True, False])
+@pytest.mark.parametrize("zh", [True, False])
+def test_calendar_and_separate_speaker_facts_after_clean_reopen(tmp_path, derived, zh):
+    when, action, device, recipient, rate, name = (
+        ("昨晚八点一刻", "移交", "投影仪", "阿柳", "约 22 元/天", "星桥")
+        if zh else ("yesterday at 8:15 pm", "transferred", "projector", "Mae", "about $22/day", "Starbridge")
+    )
+    statement, reply, question = (
+        (
+            "我昨晚八点一刻移交了两台投影仪给阿柳，还有说明书。你推荐哪家租赁店？",
+            "去星桥租赁吧，每天大约 22 元，第二个方案是城南，每天 37 元。",
+            "投影仪什么时候给了阿柳？你推荐了哪两家租赁店？",
+        )
+        if zh else (
+            "I transferred two projector units to Mae yesterday at 8:15 pm. Any suggestions for rentals?",
+            "Try Starbridge, at about $22 per day. A second place is Southside at $37 a day.",
+            "When was the projector transferred to Mae and what rentals were recommended?",
+        )
+    )
+    second = "城南 — 37 元/天" if zh else "Southside — $37/day"
+    items = [f"{name} — {rate}", second]
+    atom = dict(
+        predicate="transferred",
+        kind="event",
+        object=f"{device} | quantity=2 | recipient={recipient}",
+        date="",
+        when=when,
+        quote=action,
+        importance=0.75,
+    )
+    payload = dict(atoms=[atom], replies=[dict(turn=1, topic="租赁" if zh else "Rentals", items=items, quote=name)])
+    db = tmp_path / "local.db"
+    config = dict(
+        store_path=str(db), llm=LLMChoice("mock"), derived_only=derived,
+        source_retention_minutes=0, source_excerpts=False, source_recall=False, verify=False,
+    )
+    sentinels = ("ERASE_THIS_REQUEST_798", "ERASE_THIS_RESPONSE_321")
+    with InteractiveMemory(backend=InspectModel(payload), **config) as writer:
+        session = Session(
+            "shared", "2028-03-01",
+            [Turn("user", statement + " " + sentinels[0]), Turn("assistant", reply + " " + sentinels[1])],
+            conversation_id="kit",
+        )
+        writer.ingest_session(session)
+        assert [t for t, _ in writer.backend.requests] == ["extract"]
+        assert not writer.store.conn.execute("SELECT 1 FROM source_messages WHERE content <> ''").fetchone()
+    archive = Path(str(db) + ".archive.sqlite3")
+    assert archive.exists() is not derived
+    for file in [db] if derived else [db, archive]:
+        with closing(sqlite3.connect(file)) as sql:
+            contents = "\n".join(sql.iterdump())
+            assert all(text not in contents for text in (statement, reply, *sentinels))
+    with InteractiveMemory(backend=InspectModel(None), **config) as reader:
+        result = reader.answer(question, as_of="2028-03-02")
+        assert [t for t, _ in reader.backend.requests] == ["generate"]
+        prompt = reader.backend.requests[0][1]
+        visible = json.dumps(result["evidence"], ensure_ascii=False)
+        assert all(text not in prompt + visible for text in (statement, reply, *sentinels))
+        for value in (device, recipient, when, "2028-02-29", name, rate, second):
+            assert value in prompt
+        cards = [c for c in reader.store.all_cards() if c.event]
+        (report,) = [c for c in cards if not c.is_assistant_statement]
+        (recommendation,) = [c for c in cards if c.is_assistant_statement]
+        assert report.event.when == when and report.event_time == "2028-02-29"
+        assert report.observed_at == "2028-03-01"
+        assert recommendation.event.items == tuple(items)
+        assert not recommendation.event_time and recommendation.subject == "assistant"
+        assert len(result["citations"]) == 2
+        for i in result["citations"]:
+            brief = result["evidence"][i - 1]
+            assert brief["source_refs"] and all("quote" not in ref for ref in brief["source_refs"])

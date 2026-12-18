@@ -84,12 +84,19 @@ PARTIAL_DAY = re.compile(
     r"|(?<![\d年])(?:0?[1-9]|1[0-2])月(?:0?[1-9]|[12]\d|3[01])[日号]", re.I)
 _CLOCK_HM = r"(?:[01]?\d|2[0-3]):[0-5]\d"
 _MERIDIEM = r"(?:0?[1-9]|1[012])(?::[0-5]\d)?\s*(?:am|pm)"
-_HOUR_ZH = r"(?:0?\d|1[0-2]|零|一|二|两|三|四|五|六|七|八|九|十[一二]?)"
+_HOUR_ZH = r"(?:0?\d|1[0-2]|零|一|二|两|兩|三|四|五|六|七|八|九|十[一二]?)"
 _MINUTE_ZH = r"(?:[0-5]?\d|[零一二三四五]?[一二三四五六七八九]|[一二三四五]?十[一二三四五六七八九]?)"
+# A relative day part can itself be the period of a clock ("昨晚8:30").
+# Keep both pieces literal and require a complete hour/minute expression.
+_DAY_PART = r"(?:今早|今晨|今晚|昨晚|明早|明晚)"
+_LOCAL_PERIOD = rf"(?:上午|下午|早上|晚上|中午|凌晨|傍晚|{_DAY_PART})"
+_LOCAL_HOUR = rf"(?:{_CLOCK_HM}|{_HOUR_ZH}[点點时時](?:半|[一三]刻|{_MINUTE_ZH}分)?)"
+_CLOCK_END = r"(?![\d:一二三四五六七八九十零两兩半多刻几幾余餘])"
+JOINED_DAY = rf"{_DAY_PART}(?=\d)(?={_LOCAL_HOUR}{_CLOCK_END})"
 CLOCK = re.compile(
     rf"\bat (?P<en>{_MERIDIEM}|{_CLOCK_HM})(?![\w:]|\s*(?:am|pm)\b)"
-    rf"|(?P<zh>(?:上午|下午|早上|晚上|中午|凌晨)(?:{_CLOCK_HM}|"
-    rf"{_HOUR_ZH}点(?:半|{_MINUTE_ZH}分)?))(?![\d:一二三四五六七八九十零多刻])", re.I)
+    rf"|(?P<zh>{_LOCAL_PERIOD}[ \t]*{_LOCAL_HOUR}){_CLOCK_END}", re.I)
+
 
 # The same grammar is used to find potential anchors and to resolve a selected
 # phrase. More than one anchor in the local clause usually means abstention.
