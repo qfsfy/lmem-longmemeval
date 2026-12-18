@@ -13,7 +13,7 @@ from .schema import UPDATE_PREDICATES, canonical_predicate
 
 ASSERTIONS = {"fact", "plan", "conditional", "negated", "opinion",
               "assistant_statement", "unresolved"}
-GROUNDING_VERSION = "source-bound-event-calendar-v12"
+GROUNDING_VERSION = "source-bound-event-calendar-v13"
 MAX_ATOM_OBJECT_CHARS = 2000
 MAX_ATOM_QUOTE_CHARS = 1000
 UPDATE_INTENTS = {"statement", "change", "correction", "confirmation", "uncertain"}
@@ -66,6 +66,43 @@ def validated_time(raw: str, precision: str) -> tuple[str, str]:
     return "", "unknown"
 
 
+_NUMERIC_SEPARATORS = ".,:．，：٫٬"
+
+
+def _cuts_number(text: str, at: int) -> bool:
+    """Test a character boundary, including both sides of a decimal or clock separator."""
+    if not 0 < at < len(text):
+        return False
+    left, right = text[at - 1], text[at]
+    if left.isdecimal():
+        return right.isdecimal() or (
+            right in _NUMERIC_SEPARATORS and at + 1 < len(text) and text[at + 1].isdecimal()
+        )
+    return left in _NUMERIC_SEPARATORS and right.isdecimal() and at > 1 and text[at - 2].isdecimal()
+
+
+def _quote_start(episode, span, literal: str) -> int:
+    """Locate within the permitted span, returning the original turn offset."""
+    pos = span.text.find(literal)
+    if pos < 0:
+        return -1
+    if not any(c.isdecimal() or c in _NUMERIC_SEPARATORS for c in (literal[0], literal[-1])):
+        return span.start + pos
+    # A split window is not a numeric boundary. Only check adjacent characters
+    # in the current in-memory turn. Never search beyond the permitted span.
+    text, base = span.text, 0
+    session = episode.source_session
+    if span.session_id == session.session_id and 0 <= span.turn_index < len(session.turns):
+        whole = session.turns[span.turn_index].content
+        if whole.startswith(span.text, span.start):
+            text, base = whole, span.start
+    while pos >= 0:
+        if not _cuts_number(text, base + pos) and not _cuts_number(text, base + pos + len(literal)):
+            return span.start + pos
+        pos = span.text.find(literal, pos + 1)
+    return -1
+
+
 def ground_atom(raw: dict, episode) -> tuple[dict | None, str]:
     """Validate offsets/role and retain semantic qualifiers, without guessing them."""
     if str(raw.get("predicate", "")).strip().lower() in {
@@ -98,7 +135,8 @@ def ground_atom(raw: dict, episode) -> tuple[dict | None, str]:
     if any(sid not in by_id for sid in requested):
         return None, "unknown_source"
     candidates = [by_id[sid] for sid in requested] if requested else spans
-    matches = [s for s in candidates if quote in s.text]
+    starts = {s.source_id: _quote_start(episode, s, quote) for s in candidates}
+    matches = [s for s in candidates if starts[s.source_id] >= 0]
     if not matches:
         return None, "unsupported_quote"
     active_ids = {s.source_id for s in episode.spans}
@@ -109,7 +147,7 @@ def ground_atom(raw: dict, episode) -> tuple[dict | None, str]:
         return None, "ambiguous_speaker"
     refs = []
     for s in evidence:
-        start = s.start + s.text.index(quote)
+        start = starts[s.source_id]
         refs.append(dict(source_id=s.source_id, session_id=s.session_id,
                          turn_index=s.turn_index, start=start, end=start + len(quote),
                          role=s.role, quote=quote, evidence_kind="primary"))
@@ -142,11 +180,10 @@ def ground_atom(raw: dict, episode) -> tuple[dict | None, str]:
             return None, "unknown_support_source"
         s = by_id[sid]
         if (not isinstance(literal, str) or not literal.strip()
-                or len(literal) > MAX_ATOM_QUOTE_CHARS or literal not in s.text):
+                or len(literal) > MAX_ATOM_QUOTE_CHARS or (start := _quote_start(episode, s, literal)) < 0):
             return None, "unsupported_context_quote"
         if s.role not in ("user", "assistant"):
             return None, "non_conversational_source"
-        start = s.start + s.text.index(literal)
         refs.append(dict(source_id=sid, session_id=s.session_id, turn_index=s.turn_index,
                          start=start, end=start + len(literal), role=s.role,
                          quote=literal, evidence_kind="supporting"))
@@ -157,8 +194,9 @@ def ground_atom(raw: dict, episode) -> tuple[dict | None, str]:
         if (raw.get("kind") != "profile" or canonical_predicate(str(raw.get("predicate") or "")) not in UPDATE_PREDICATES
                 or roles != {"user"} or subject != "user" or raw.get("condition")
                 or raw.get("scope") not in (None, "", "personal")
-                or not any(obj in s.text and isinstance(raw.get("intent_quote"), str)
-                           and raw["intent_quote"].strip() and raw["intent_quote"] in s.text for s in evidence)
+                or not any(_quote_start(episode, s, obj) >= 0 and isinstance(raw.get("intent_quote"), str)
+                           and raw["intent_quote"].strip() and _quote_start(episode, s, raw["intent_quote"]) >= 0
+                           for s in evidence)
                 or not any(r["source_id"] == old_id and r["role"] == "user" and r["evidence_kind"] == "supporting"
                            and r["session_id"] not in {s.session_id for s in evidence} for r in refs)):
             return None, "invalid_assertion_type"
@@ -178,9 +216,9 @@ def ground_atom(raw: dict, episode) -> tuple[dict | None, str]:
         if not isinstance(intent, str) or intent not in UPDATE_INTENTS:
             intent = "uncertain"
         intent_quote = raw.get("intent_quote")
-        intent_spans = [s for s in evidence if s.role == "user" and s.turn_index == out["turn_start"]
+        intent_spans = [(s, offset) for s in evidence if s.role == "user" and s.turn_index == out["turn_start"]
                         and isinstance(intent_quote, str) and 0 < len(intent_quote.strip()) <= MAX_ATOM_QUOTE_CHARS
-                        and intent_quote in s.text]
+                        and (offset := _quote_start(episode, s, intent_quote)) >= 0]
         if intent in ("change", "correction", "confirmation") and len(intent_spans) != 1:
             intent = "uncertain"
         out.update(update_intent=intent, intent_quote=intent_quote if intent_spans else "",
@@ -189,8 +227,7 @@ def ground_atom(raw: dict, episode) -> tuple[dict | None, str]:
             value = raw.get(key)
             out[key] = value.strip() if isinstance(value, str) and len(value) <= limit else ""
         if len(intent_spans) == 1 and intent_quote != quote:
-            s = intent_spans[0]
-            start = s.start + s.text.index(intent_quote)
+            s, start = intent_spans[0]
             refs.append(dict(source_id=s.source_id, session_id=s.session_id, turn_index=s.turn_index,
                              start=start, end=start + len(intent_quote), role="user",
                              quote=intent_quote, evidence_kind="update_intent"))
