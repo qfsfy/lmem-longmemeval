@@ -51,7 +51,8 @@ from systems.retrieval import retrieve_atoms
 from systems.query import analyze_query_rules
 from systems.prompts import ABSTAIN_PHRASE, GEN_SYSTEM_V3
 from systems.prompts import evidence_lines, build_prompt, RETRY_ADDON
-from systems.evidence import budget_evidence, DEFAULT_EVIDENCE_TOKENS
+from systems.evidence import (bind_numbered_replies, budget_evidence, DEFAULT_EVIDENCE_TOKENS,
+                              host_fact, numbered_reference)
 from systems.runner import ABSTAIN   # 官方拒答串唯一来源（版本文件各自冻结不改）
 
 # 提示级别排序（§3.6）：warning > info > none
@@ -1336,7 +1337,7 @@ class InteractiveMemory:
 
     # ------------------------------------------------------------ 检索+作答
     def _select_answer_evidence(self, question, as_of, valid_at, known_at, excerpts_enabled,
-                                *, include_profile_padding=True, conversation_id=""):
+                                *, for_host=False, conversation_id=""):
         """Search, apply the product signal gate and budget the visible evidence."""
         working_conversation = self._working_conversation(question, conversation_id)
         self._ensure_index_fresh()   # D13：answer 路径与 search 同步检测跨进程写入
@@ -1352,13 +1353,15 @@ class InteractiveMemory:
             options = {"bm25_top_k": retrieval_config.bm25_top_k,
                        "profile_max": retrieval_config.profile_max,
                        "as_of_filter": retrieval_config.as_of_filter}
-        if not include_profile_padding:
+        if for_host:
             options["include_profile_padding"] = False
         if excerpts_enabled:
             options["exclude_forgotten"] = True
+        reference = numbered_reference(question, host=for_host,
+                                       scoped_history=bool(conversation_id and (as_of or valid_at or known_at)))
         ev = hybrid_retrieve(self.store, self._ready_index(), question, as_of,
                              valid_at=valid_at, known_at=known_at,
-                             include_visible_ids=excerpts_enabled, **options)
+                             include_visible_ids=excerpts_enabled or bool(reference), **options)
         as_of = ev.as_of
         excerpts = []
         excerpt_trace = {}
@@ -1399,6 +1402,9 @@ class InteractiveMemory:
             if (not self.typed_memory and self.excerpt_ranking.startswith("dialogue") and excerpts
                     and cards[0].kind != "source_excerpt" and prefer_direct_excerpt(cards[0], excerpts[0], question)):
                 cards[0], cards[1] = cards[1], cards[0]
+        cards, compare_replies = bind_numbered_replies(
+            self.store, cards, question, conversation_id, normalize_day_strict(known_at) or as_of,
+            reference, ev.visible_ids)
         if self.typed_memory:
             if working_conversation and not excerpts_enabled:
                 cards = prioritize_recent_facts(self.store, cards, question, working_conversation,
@@ -1410,16 +1416,21 @@ class InteractiveMemory:
             cards, routing = plan_evidence(cards, question, info, self.evidence_tokens)
             meta.update(routing)
         cards, budget_meta = budget_evidence(cards, question, max_tokens=self.evidence_tokens)
+        if compare_replies:
+            # A comparison cannot be answered from one surviving side. Account
+            # for the host's smaller character and card limits as well.
+            if for_host:
+                cards = [c for c in cards if host_fact(c, question)][:3]
+            if len({(c.session_id, c.turn_start) for c in cards}) < 2:
+                budget_meta["evidence_omitted_cards"] += len(cards)
+                budget_meta.update(evidence_estimated_tokens=0, evidence_clipped_cards=0)
+                cards = []
         meta.update(budget_meta)
         meta["n_evidence"] = len(cards)
-        if self.adaptive_retrieval:
-            meta["evidence_chars"] = sum(len(c.content) for c in cards)
+        meta["evidence_chars"] = sum(len(c.content) for c in cards)
         if excerpts_enabled:
             meta["source_excerpt_count"] = sum(c.kind == "source_excerpt" for c in cards)
-            meta["evidence_chars"] = sum(len(c.content) for c in cards)
-            if not cards:
-                return ev, None, meta
-        return ev, cards, meta
+        return ev, cards or None, meta
 
     def _working_conversation(self, question, conversation_id):
         if not isinstance(conversation_id, str):
@@ -1433,8 +1444,14 @@ class InteractiveMemory:
         """Return up to three derived facts for a host, without running a reader."""
         self._require_open()
         _, cards, _ = self._select_answer_evidence(question, None, None, None, False,
-                                                   include_profile_padding=False)
-        return [c.content[:400] for c in (cards or [])[:3]]
+                                                   for_host=True)
+        facts = []
+        for card in cards or ():
+            if fact := host_fact(card, question):
+                facts.append(fact)
+                if len(facts) == 3:
+                    break
+        return facts
 
     @_tracked_operation(answer=True)
     def answer(self, question: str, as_of: Optional[str] = None, *,
@@ -1494,7 +1511,7 @@ class InteractiveMemory:
         if (not meta.get("source_recall_attempted") and self.llm_choice.protocol != "mock" and budget.remaining >= 64
                 and ans.lower().strip(". !") == ABSTAIN_PHRASE and bm25_top >= 3):
             focus = final_cards[:8]
-            lines2 = evidence_lines(focus)
+            lines2 = evidence_lines(focus, question=question)
             _, retry_answer = self._generate_cited(
                 question, (f"Question date: {as_of or 'unknown'}\nQuestion: {question}\n"
                       "\nMemories:\n" + "\n".join(lines2)),
@@ -1541,7 +1558,7 @@ class InteractiveMemory:
         public = list(cards[:8])
         private = public.copy()
         private[index] = quote
-        while estimate_tokens("\n".join(evidence_lines(private))) > self.evidence_tokens:
+        while estimate_tokens("\n".join(evidence_lines(private, question=question))) > self.evidence_tokens:
             if len(private) == index + 1:
                 return None  # Never truncate or splice the source to make it fit.
             private.pop()
@@ -1670,7 +1687,7 @@ class InteractiveMemory:
         from lmem.pipeline.generator import parse_verdict, ReaderVerdict
         from systems.prompts import SOURCE_QUOTE_INSTRUCTIONS, VERIFY_SYSTEM
         indices, proposed = check
-        lines = evidence_lines(final_cards)
+        lines = evidence_lines(final_cards, question=question)
         body = "\n".join(lines[i - 1] for i in indices)
         selected = [final_cards[i - 1].brief(i) for i in indices]
         quote_rules = SOURCE_QUOTE_INSTRUCTIONS if any(e["kind"] == "source_excerpt" for e in selected) else ""
@@ -1693,7 +1710,7 @@ class InteractiveMemory:
         proposed = answer.answer
         if mapping:
             proposed += "\nCheck each claim using ONLY its indicated memory numbers:\n" + mapping
-        body = "\n".join(evidence_lines(cards))
+        body = "\n".join(evidence_lines(cards, question=question))
         quote_rules = SOURCE_QUOTE_INSTRUCTIONS if any(c.kind == "source_excerpt" for c in cards) else ""
         try:
             result = self._complete(

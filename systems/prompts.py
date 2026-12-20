@@ -176,28 +176,32 @@ QTYPE_HINTS = {
 }
 
 
-def evidence_lines(cards: list[MemoryCard], mark_superseded: bool = False) -> list[str]:
+def evidence_line(c: MemoryCard, cite: int, mark_superseded: bool = False, *, question: str = "") -> str:
+    """Use the same line, including the original choice number, for costing and prompting."""
+    from systems.evidence import option_hint
+
+    span = c.valid_from + ("" if not c.valid_to
+                           else "→" + c.valid_to + ("(superseded)" if mark_superseded else ""))
+    origin = ""
+    if c.is_assistant_statement:
+        origin = "[assistant statement] " + option_hint(c, question)
+    elif c.subject == "assistant":
+        origin = "[report about assistant] "
+    if c.kind == "source_excerpt":
+        # Keep embedded newlines and role/number markers inside one quoted data item.
+        context = ", current conversation" if getattr(c, "working", False) else ""
+        origin = f"[archived {c.subject} quotation{context}] "
+        content = json.dumps(c.content, ensure_ascii=False)
+    else:
+        content = c.content
+    if c.event and c.observed_at and not c.is_assistant_statement:
+        origin += f"[reported={c.observed_at}] "
+    return f"[{cite}] ({span}) {origin}{content}"
+
+
+def evidence_lines(cards: list[MemoryCard], mark_superseded: bool = False, *, question: str = "") -> list[str]:
     """证据卡 → 带编号与日期的行（生成/核验提示共用）。"""
-    out = []
-    for i, c in enumerate(cards, 1):
-        span = c.valid_from + ("" if not c.valid_to
-                               else "→" + c.valid_to + ("(superseded)" if mark_superseded else ""))
-        origin = ""
-        if c.is_assistant_statement:
-            origin = "[assistant statement] "
-        elif c.subject == "assistant":
-            origin = "[report about assistant] "
-        if c.kind == "source_excerpt":
-            # Keep embedded newlines and role/number markers inside one quoted data item.
-            context = ", current conversation" if getattr(c, "working", False) else ""
-            origin = f"[archived {c.subject} quotation{context}] "
-            content = json.dumps(c.content, ensure_ascii=False)
-        else:
-            content = c.content
-        if c.event and c.observed_at and not c.is_assistant_statement:
-            origin += f"[reported={c.observed_at}] "
-        out.append(f"[{i}] ({span}) {origin}{content}")
-    return out
+    return [evidence_line(c, i, mark_superseded, question=question) for i, c in enumerate(cards, 1)]
 
 
 SOURCE_QUOTE_INSTRUCTIONS = (
@@ -244,4 +248,4 @@ def build_prompt(cards: list[MemoryCard], question: str, as_of: str | None,
             f"Question: {question}\n"
             + (f"Hint: {hint}\n" if hint else "")
             + "\nMemories:\n"
-            + ("\n".join(evidence_lines(cards)) if cards else "(none)"))
+            + ("\n".join(evidence_lines(cards, question=question)) if cards else "(none)"))

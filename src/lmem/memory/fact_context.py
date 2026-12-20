@@ -50,17 +50,34 @@ _GROUP = re.compile(
     r"|\b(?:group|section)\s*#?(\d{1,2})\b|第\s*([一二三四五六七八九十]|\d{1,2})\s*[组組]", re.I)
 # A group reference outside the supported grammar must not select a flat list.
 _GROUP_CUE = re.compile(r"\b(?:groups?|sections?)\b|第\s*\w+\s*[组組]", re.I)
+# Questions can mention a party size or a group activity. Require a selector
+# next to the section noun before rejecting a read for an unknown group.
+_READ_GROUP_CUE = re.compile(
+    r"\b(?:groups?|sections?)\b\s*(?:#|\d|[a-z]\b)"
+    r"|\b(?:last|eleventh|twelfth|\w+(?:teenth|tieth)|\d+(?:st|nd|rd|th))\s+(?:groups?|sections?)\b"
+    r"|(?:第\s*[\d一二三四五六七八九十百零〇两a-z]+|最后\s*一)\s*[组組]", re.I)
 
 
 def _referenced_group(session: Session) -> int | None:
-    """Only a single explicit group reference can select among sibling lists."""
     if len(session.turns) != 1 or session.turns[0].role != "user":
         return None
-    text = unicodedata.normalize("NFKC", session.turns[0].content).casefold()
-    hits = _GROUP.findall(text)
+    return referenced_group(session.turns[0].content)
+
+
+def referenced_group(text: str, *, reject_unknown: bool = False) -> int | None:
+    """Return a unique section number, None for no selection and 0 for invalid input."""
+    text = unicodedata.normalize("NFKC", text).casefold()
+    hits = list(_GROUP.finditer(text))
     if len(hits) != 1:
-        return None
-    english, number, chinese = hits[0]
+        return 0 if reject_unknown and (hits or _READ_GROUP_CUE.search(text)) else None
+    match = hits[0]
+    if reject_unknown:
+        # One valid match must not hide a second, unresolved section.
+        tail = text[match.end():]
+        if (_READ_GROUP_CUE.search(text[:match.start()]) or _READ_GROUP_CUE.search(tail)
+                or re.match(r"\s*(?:and|or|[,/&–-])\s*#?\d+\b", tail)):
+            return 0
+    english, number, chinese = match.groups()
     if not valid_ordinal(english):
         return 0
     if english in _ORDINALS:
@@ -178,6 +195,67 @@ def _speaker(conn, card, conversation, horizon, cutoff):
         if sid == card.session_id and turn == card.turn_start:
             speaker = role
     return speaker
+
+
+def select_reply_cards(store, candidates, conversation_id, cutoff, visible_ids, *, compare=False, recent=True):
+    """Bind visible list cards to their reply turns before testing individual slots.
+
+    Rank by capture order within a day, never by retrieval score. A failed
+    provenance check on a selected turn must not promote an older reply.
+    """
+    count = 2 if compare else 1
+    with store.read_snapshot():
+        conn = store.conn
+        # Inspect only topic and turn metadata from the same visibility pool
+        # used for ranking. A newer reply might be outside the lexical top k.
+        topics = {c.event.focus.casefold() for c in candidates}
+        rows = conn.execute(
+            "SELECT c.session_id,c.turn_start,json_extract(c.event_data,'$.focus'),"
+            " r.date,r.rowid,r.conversation_id FROM json_each(?) v JOIN cards c ON c.id=v.value"
+            " LEFT JOIN source_heads h ON h.session_id=c.session_id"
+            " LEFT JOIN source_revisions r ON r.session_id=h.session_id AND r.revision_id=h.revision_id"
+            " WHERE c.assertion_type='assistant_statement' AND c.forget_request_id IS NULL"
+            " AND json_valid(c.event_data) AND json_array_length(c.event_data,'$.items')>0",
+            (json.dumps(list(visible_ids or ())),))
+        turns = {}
+        for sid, turn, topic, day, row, conv in rows:
+            if not topic or topic.casefold() not in topics:
+                continue
+            if row is None:
+                # Standalone cards in legacy stores can still answer an
+                # unqualified host lookup, never a recent-turn reference.
+                if not conversation_id:
+                    turns[sid, turn] = ("", -1, None)
+            elif day <= cutoff and (not conversation_id or conv == conversation_id):
+                turns[sid, turn] = (day, row, conv)
+        # A host without a conversation cannot choose between possible referents.
+        if len(turns) < count or (not conversation_id and len(turns) != count):
+            return []
+        chosen = sorted(turns, key=lambda k: (*turns[k][:2], k[1]), reverse=True)[:count]
+        conversation = turns[chosen[0]][2]
+        if any(turns[k][2] != conversation for k in chosen):
+            return []
+        selected = [c for c in candidates if (c.session_id, c.turn_start) in chosen]
+        if len({(c.session_id, c.turn_start) for c in selected}) != count:
+            return []
+        if conversation is None:
+            return selected if not recent and not compare else []
+        # A hidden reply is absent from retrieval. Check only its metadata:
+        # never let a missing side of a comparison promote an earlier list.
+        oldest = chosen[-1]
+        if (recent or compare) and conn.execute(
+                "SELECT 1 FROM source_forget_barriers b JOIN source_messages m USING(message_id)"
+                " JOIN source_heads h ON h.session_id=m.session_id"
+                " JOIN source_revisions r ON r.session_id=h.session_id AND r.revision_id=h.revision_id"
+                " WHERE r.conversation_id=? AND m.role='assistant' AND r.date<=?"
+                " AND (r.date,r.rowid,m.turn_index)>(?,?,?)"
+                " AND json_extract(r.message_ids,'$['||m.turn_index||']')=m.message_id LIMIT 1",
+                (conversation, cutoff, *turns[oldest][:2], oldest[1])).fetchone():
+            return []
+        if any(c.forgotten or _speaker(conn, c, conversation, None, cutoff) != "assistant"
+               for c in selected):
+            return []
+        return selected
 
 
 def _render(card, speaker, cutoff, *, section=None, followup=""):
