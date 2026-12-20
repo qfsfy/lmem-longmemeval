@@ -51,3 +51,5 @@ lmem = ["webui/*", "webui/**/*", "schemas/*.json", "presets/*.json", "assets/*.i
 
 [tool.pytest.ini_options]
 pythonpath = [".", "src"]
+# Old benchmark checkouts and optional services live under the workspace too.
+testpaths = ["tests"]
