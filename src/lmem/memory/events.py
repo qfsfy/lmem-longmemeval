@@ -104,7 +104,7 @@ class EventFrame:
             raise ValueError("Expected numbered sections")
         if not self.layout:
             return
-        if (not self.items or self.group or not 2 <= len(self.layout) <= 12
+        if (not self.items or self.group or len(self.layout) > 12
                 or any(not isinstance(row, tuple) or len(row) < 2 for row in self.layout)
                 or sum(map(len, self.layout)) > 24):
             raise ValueError("Invalid list shape")
@@ -123,6 +123,11 @@ class EventFrame:
                 if seen.intersection(indices):
                     raise ValueError("Overlapping item references")
                 seen.update(indices)
+        if len(self.layout) == 1:
+            # A single numbered list must account for all retained items.
+            # Unrelated, unnumbered suggestions could imply a different order.
+            if {i for i, _ in seen} != {i for i, item in enumerate(self.items) if item}:
+                raise ValueError("Unverified single-list item")
 
     @property
     def options(self) -> tuple[ReplyOption | None, ...]:
