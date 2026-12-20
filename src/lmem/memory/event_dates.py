@@ -226,8 +226,12 @@ def absolute_day(phrase: str) -> str:
     if _WEEKDAY_DATE.fullmatch(phrase):
         day = _WEEK_LABEL.search(phrase)
         name = day[0].casefold()
-        number = (_WEEKDAYS.index(name) if name.isascii()
-                  else "一二三四五六日".index(name[-1].replace("天", "日")))
+        if name in _WEEKDAYS:
+            number = _WEEKDAYS.index(name)
+        elif re.fullmatch(_ZH_WEEK_LABEL, name):
+            number = "一二三四五六日".index(name[-1].replace("天", "日"))
+        else:
+            return ""  # Unicode case-insensitive matches need not be valid weekday names.
         literal = (phrase[:day.start()] + phrase[day.end():]).removeprefix("on ").strip(" ,()\t")
         resolved = _plain_day(literal)
         return resolved if resolved and date.fromisoformat(resolved).weekday() == number else ""

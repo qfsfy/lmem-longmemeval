@@ -88,3 +88,33 @@ def test_week_relative_to_report_cannot_be_dropped_from_full_date(phrase):
     for linked in (False, True):
         assert not resolve(text, action, "", "", linked)[1]
         assert not resolve(text, action, DAY, DAY, linked)[1]
+
+
+@pytest.mark.parametrize("text,action,part,day", [
+    ("I moved one day ahead of Tuesday, February 29, 2028.", "moved", "February 29, 2028", DAY),
+    ("I moved in the week of Tuesday, March 7, 2028.", "moved", "March 7, 2028", "2028-03-07"),
+    ("We filed by the end of Friday, March 3, 2028.", "filed", "March 3, 2028", "2028-03-03"),
+    ("We filed by close of business on Monday, May 1, 2028.", "filed", "May 1, 2028", "2028-05-01"),
+    ("We filed on Friday, March 3, 2028 at the latest.", "filed", "March 3, 2028", "2028-03-03"),
+    ("We worked Tuesday, February 29, 2028–March 2.", "worked", "February 29, 2028", DAY),
+    ("每次搬家都是周二，2028年2月29日妹妹结婚。", "搬家", "2028年2月29日", DAY),
+    ("我在2028年3月7日（周二）到3月9日出差。", "出差", "2028年3月7日", "2028-03-07"),
+    ("We filed on Frıday, March 3, 2028.", "filed", "March 3, 2028", "2028-03-03"),
+])
+def test_weekday_needs_a_direct_unqualified_occurrence(text, action, part, day):
+    for quote in (action, text):
+        assert not anchored_time(FRAME.with_occurrence(part), REF, text, quote)
+        for linked in (False, True):
+            for label in ("", part, day):
+                assert not resolve(text, quote, label, day, linked)[1]
+
+
+@pytest.mark.parametrize("text,action,day", [
+    ("We filed the forms on Friday, March 3, 2028 at 4 pm.", "filed", "2028-03-03"),
+    ("On Tuesday, March 7, 2028, I moved.", "moved", "2028-03-07"),
+    ("我在星期二，2028年3月7日上午十点搬家。", "搬家", "2028-03-07"),
+])
+def test_weekday_supports_direct_times_across_months(text, action, day):
+    for linked in (False, True):
+        for quote in (action, text):
+            assert resolve(text, quote, linked=linked)[1] == day
