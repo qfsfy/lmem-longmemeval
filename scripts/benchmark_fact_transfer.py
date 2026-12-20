@@ -117,7 +117,8 @@ def evaluate(case, llm, *, detailed_events=False, repair_replies=False):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--cases", type=Path, default=Path(__file__).with_name("fact_transfer_zh.json"))
+    p.add_argument("--cases", type=Path, default=Path(__file__).with_name("fact_transfer_zh.json"),
+                   help="Path to the JSON cases. Source distributions omit the input files.")
     p.add_argument("--port", type=int)
     p.add_argument("--model")
     p.add_argument("--coding-plan", action="store_true",
@@ -134,7 +135,11 @@ def main():
         p.error("Use an available local port and a new output path.")
     if args.coding_plan and (args.port is not None or args.model is not None):
         p.error("--port and --model configure the local route only")
-    data = args.cases.read_bytes()
+    try:
+        data = args.cases.read_bytes()
+    except OSError as exc:
+        p.error(f"Cannot read {args.cases} ({exc.strerror}). Supply a readable JSON file with --cases. "
+                "See docs/结构化事实抽取与泛化.md for the published examples.")
     cases = json.loads(data)
     if len(set(c["id"] for c in cases)) != len(cases) or not cases:
         p.error("Cases must be non-empty and have unique IDs.")

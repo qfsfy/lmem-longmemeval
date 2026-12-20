@@ -37,7 +37,9 @@ def test_coding_plan_fails_closed(config, monkeypatch, name, value):
 @pytest.mark.parametrize("use_plan", [False, True])
 def test_probe_uses_local_by_default_and_explicit_plan(config, tmp_path, monkeypatch, use_plan):
     output = tmp_path / "report.json"
-    argv = ["probe", "--output", str(output)]
+    cases = tmp_path / "cases.json"
+    cases.write_text(json.dumps([{"id": "route"}]), encoding="utf-8")
+    argv = ["probe", "--cases", str(cases), "--output", str(output)]
     if use_plan:
         argv.append("--coding-plan")
     monkeypatch.setattr(sys, "argv", argv)
@@ -51,10 +53,25 @@ def test_probe_uses_local_by_default_and_explicit_plan(config, tmp_path, monkeyp
     monkeypatch.setattr(probe, "evaluate", offline)
     probe.main()
     report = json.loads(output.read_bytes())
+    assert [row["id"] for row in report["cases"]] == ["route"]
     assert report["endpoint"] == (CODING_BASE_URL if use_plan else "http://127.0.0.1:8321/v1")
     assert report["model"] == ("glm-5.3-flash" if use_plan else "qwen3-4b-instruct-2507")
     assert report["embedding"] == "none"
     assert "secret" not in output.read_text(encoding="utf-8")
+
+
+def test_missing_default_cases_explains_how_to_supply_them(tmp_path, monkeypatch, capsys):
+    # A source release includes the probe but no benchmark conversations.
+    monkeypatch.setattr(probe, "__file__", str(tmp_path / "benchmark_fact_transfer.py"))
+    output = tmp_path / "report.json"
+    monkeypatch.setattr(sys, "argv", ["probe", "--output", str(output), "--coding-plan"])
+    monkeypatch.setattr(probe, "load_env", lambda _: pytest.fail("should not load credentials"))
+    with pytest.raises(SystemExit) as exc:
+        probe.main()
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert "fact_transfer_zh.json" in error and "--cases" in error
+    assert not output.exists()
 
 
 def test_quantity_probe_cannot_borrow_from_another_option():
