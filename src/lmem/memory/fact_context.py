@@ -53,14 +53,25 @@ _GROUP_CUE = re.compile(r"\b(?:groups?|sections?)\b|第\s*\w+\s*[组組]", re.I)
 
 
 def _referenced_group(session: Session) -> int | None:
-    """Only a single explicit group reference can select among sibling lists."""
     if len(session.turns) != 1 or session.turns[0].role != "user":
         return None
-    text = unicodedata.normalize("NFKC", session.turns[0].content).casefold()
-    hits = _GROUP.findall(text)
+    return referenced_group(session.turns[0].content)
+
+
+def referenced_group(text: str, *, reject_unknown: bool = False) -> int | None:
+    """Return a unique section number, None for no selection and 0 for invalid input."""
+    text = unicodedata.normalize("NFKC", text).casefold()
+    hits = list(_GROUP.finditer(text))
     if len(hits) != 1:
-        return None
-    english, number, chinese = hits[0]
+        return 0 if reject_unknown and _GROUP_CUE.search(text) else None
+    match = hits[0]
+    if reject_unknown:
+        # One valid match must not hide a second, unresolved section.
+        tail = text[match.end():]
+        if (_GROUP_CUE.search(text[:match.start()]) or _GROUP_CUE.search(tail)
+                or re.match(r"\s*(?:and|or|[,/&–-])\s*#?\d+\b", tail)):
+            return 0
+    english, number, chinese = match.groups()
     if not valid_ordinal(english):
         return 0
     if english in _ORDINALS:

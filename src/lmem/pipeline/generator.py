@@ -193,8 +193,8 @@ class AnswerObj(BaseModel):
         return bool(claims) and not any(c.isalnum() for c in remaining)
 
 
-def build_context(cards: list[MemoryCard]) -> str:
-    return "\n".join(evidence_lines(cards)) if cards else "(none)"
+def build_context(cards: list[MemoryCard], *, question: str = "") -> str:
+    return "\n".join(evidence_lines(cards, question=question)) if cards else "(none)"
 
 
 def generate_answer(

@@ -100,16 +100,14 @@ def answer_v8(store: MemoryStore, index, backend: OpenAICompatBackend,
     meta = {"qtype": info["qtype"], "top_bm25": round(ev.bm25_top, 2),
             "top_cos": round(ev.cos_top, 3), "n_evidence": len(cards),
             "visibility": ev.visibility}
-    if not cards:
-        meta["abstain"] = "no_evidence"
-        return AnswerResult(answer=ABSTAIN, citations=[], evidence=[],
-                            citation_status="none")
-
     keep_atoms = info["qtype"] in ("temporal_reasoning", "knowledge_update")
     cards = dedupe_atoms(cards, keep_atoms)
     from systems.evidence import budget_evidence
-    cards, budget_meta = budget_evidence(cards, question)
+    cards, budget_meta = budget_evidence(cards, question, mark_superseded=True)
     meta.update(budget_meta)
+    if not cards:
+        meta["abstain"] = "no_evidence"
+        return AnswerResult(answer=ABSTAIN, citations=[], evidence=[], citation_status="none")
     final_cards = cards                    # final_evidence 追踪点
     meta["n_evidence"] = len(cards)
     meta["evidence_chars"] = sum(len(c.content) for c in cards)
@@ -123,7 +121,7 @@ def answer_v8(store: MemoryStore, index, backend: OpenAICompatBackend,
 
     hint = QTYPE_HINTS.get(info["qtype"], "")
     system = GEN_SYSTEM_V3 + (CITATION_ADDON if use_citations else "")
-    body = "\n".join(evidence_lines(final_cards, mark_superseded=True))
+    body = "\n".join(evidence_lines(final_cards, mark_superseded=True, question=question))
     # V8.2：时间线仅注入时序/更新题（sub60 消融：利好 temporal/ku，对纯枚举 multi 是噪声）
     tl_ok = use_timeline and info["qtype"] in ("temporal_reasoning", "knowledge_update")
     timeline = build_timeline(final_cards, as_of) if tl_ok else ""
@@ -141,7 +139,7 @@ def answer_v8(store: MemoryStore, index, backend: OpenAICompatBackend,
     # 假拒答恢复（与 V5 相同）；final_evidence 切换为 focus
     if ans.lower().strip(". !") == ABSTAIN_PHRASE and ev.bm25_top >= retry_min_bm25:
         focus = final_cards[:8]
-        body2 = "\n".join(evidence_lines(focus))
+        body2 = "\n".join(evidence_lines(focus, question=question))
         tl2 = build_timeline(focus, as_of) if tl_ok else ""
         comp2 = backend.complete(
             task="generate", model_cfg=chat_cfg,
