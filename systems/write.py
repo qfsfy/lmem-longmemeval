@@ -1436,6 +1436,21 @@ class AtomStore:
                              "reason": "unconfirmed_update", "update_key": key}
             return decision, corrections, confirmations
 
+        def hold_reviewed_update(atom: dict) -> bool:
+            # The review lost its basis. Only a self-contained new statement
+            # may await confirmation, never the old quote or its verdict.
+            if (not semantic_updates or not atom.get("reviewed_incumbent")
+                    or atom.get("_fact_dependencies")):
+                return False
+            card = atom_to_card(atom, session)
+            quote = atom.get("quote", "")
+            if (not quote or not 0 <= card.turn_start < len(session.turns)
+                    or quote not in session.turns[card.turn_start].content
+                    or not _literal_value(card.value, quote)):
+                return False
+            decision, _, _ = review(card, quote, {"update_intent": "uncertain"})
+            return decision == "pending"
+
         # An interpreted, deferred or subsequently withheld claim owns its slot.
         resolve_rules = self.guard_updates and not atom_dicts and not deferred_inputs
         if atom_dicts:
@@ -1451,6 +1466,11 @@ class AtomStore:
                 admissible.append(atom)
             stats.atoms_skipped_source_copy = len(atom_dicts) - len(admissible)
             atom_dicts = admissible
+        # A claim withdrawn at publication still owns its slot. Otherwise a
+        # rule can recreate the same value without the missing dependency.
+        interpreted = {}
+        for atom in atom_dicts:
+            interpreted.setdefault(atom.get("turn_start", 0), []).append(atom)
         has_dependencies = any(a.get("_fact_dependencies") for a in atom_dicts)
         if has_dependencies or any(_historical_support(a, session) for a in atom_dicts):
             # The model ran outside the transaction. Recheck each antecedent
@@ -1461,9 +1481,14 @@ class AtomStore:
             for atom in atom_dicts:
                 deps = atom.get("_fact_dependencies", ())
                 support = _historical_support(atom, session)
-                if (not all(dep in current for dep in deps)
-                        or (support and not self.sources.supports_available(session, support))):
+                if not all(dep in current for dep in deps):
                     stats.atoms_withdrawn += 1
+                    continue
+                if support and not self.sources.supports_available(session, support):
+                    if hold_reviewed_update(atom):
+                        stats.atoms_held_for_review += 1
+                    else:
+                        stats.atoms_withdrawn += 1
                     continue
                 refs = list(atom.get("source_refs", ()))
                 refs.extend(_antecedent_refs(self.sources, session, deps))
@@ -1503,9 +1528,6 @@ class AtomStore:
                 stats.atoms_skipped_tombstone += 1
         # Rules supplement missing facts, never append a transcript to the semantic layer.
         # An interpreted slot (including a withheld update) belongs to the model.
-        interpreted = {}
-        for atom in atom_dicts:
-            interpreted.setdefault(atom.get("turn_start", 0), []).append(atom)
         for item in (() if self.derived_only else rule_facts(session, skip_turns=deferred_turns)):
             card = item.card
             # The reference is selected under the publish lock. Keep this a rule
