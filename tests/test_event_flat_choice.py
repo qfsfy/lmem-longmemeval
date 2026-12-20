@@ -49,6 +49,9 @@ def memory(db=":memory:", *, items=ITEMS, **options):
     ("I chose the 3rd option two days ago.", "雾林", "2028-02-28"),
     ("I reserved the first one.", "Pine Cove", ""),
     ("I chose the last one yesterday.", "枫湾", "2028-02-29"),
+    ("I chose the FIRST one.", "Pine Cove", ""),
+    ("I chose the ２nd choice.", "Lakewood", ""),
+    ("我预订了最后一项。", "枫湾", ""),
     ("我买了第３个。", "雾林", ""),
     ("I booked the second option on 2028-02-27.", "Lakewood", "2028-02-27"),
 ])
@@ -141,6 +144,48 @@ def test_require_a_visible_immediately_preceding_numbered_turn(mode):
 ])
 def test_do_not_manufacture_an_order_for_mixed_or_ambiguous_lists(altered):
     assert not index_sections(EventFrame("venues", items=ITEMS), altered).layout
+
+
+@pytest.mark.parametrize("extra", [
+    "5: **Rivergate** — bring lunch", "５：新桥", "5 - Meadow", "5 **Rockpool**",
+    "5。静湖", "  A) **South Hill**", "**5.** Riverside",
+])
+def test_unparsed_tail_cannot_turn_the_penultimate_entry_into_the_last(extra):
+    with memory() as m:
+        m.ingest_session(replace(PRIOR, turns=[Turn("assistant", LIST + "\n" + extra)]))
+        prior, = m.store.all_cards()
+        assert prior.event.items == ITEMS and not prior.event.layout
+        assert not m.store.conn.execute("SELECT 1 FROM source_messages WHERE content <> ''").fetchone()
+        session = follow("I chose the last one.")
+        assert not any("mentioned_item" in json.loads(raw) for _, raw in followup_facts(m.store, session))
+        m.ingest_session(session)
+        assert not m.store.fact_dependents([prior.id])
+        assert not any(c.value == "枫湾" for c in m.store.all_cards())
+
+
+def test_only_numbered_rows_define_the_order_even_with_blank_lines_and_gaps():
+    frame = EventFrame("venues", items=(ITEMS[0], "Pine Cove"))
+    assert index_sections(frame, LIST.replace("\n", "\r\n\r\n")).section_labels == (
+        ("Pine Cove", None, "雾林", "枫湾"),)
+    for mixed in ("1: Extra\n" + LIST, "A) Extra\n" + LIST, LIST.replace("2. ", "2: Extra\n2. ")):
+        assert index_sections(frame, mixed) == frame
+
+
+@pytest.mark.parametrize("text", [
+    "I chose the fırst one.", "I booked the fıfth option.",
+    "I chose the second option in the fırst group.", "I chose the 2st option.",
+    "I chose the first option from the last group.", "我选了第十一组的第二项。",
+])
+def test_unrecognized_ordinals_leave_no_position_hint_or_binding(text):
+    with memory() as m:
+        m.ingest_session(PRIOR)
+        prior, = m.store.all_cards()
+        session = follow(text)
+        assert not any("mentioned_item" in json.loads(raw) for _, raw in followup_facts(m.store, session))
+        m.ingest_session(session)
+        assert "mentioned_item" not in m.backend.prompts[-1]
+        assert not m.store.fact_dependents([prior.id])
+        assert not any(c.value in prior.event.section_labels[0] for c in m.store.all_cards() if c.id != prior.id)
 
 
 def test_no_unsupported_extra_item_or_label_after_filtering():

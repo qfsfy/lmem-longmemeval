@@ -1482,6 +1482,8 @@ class AtomStore:
     def ingest_session(self, backend, model_cfg: ModelConfig, session: Session,
                        use_llm: bool = True) -> dict:
         """单会话抽取与应用；先保存原文，失败保留已有记忆，重试依赖去重。"""
+        if self.sources.contains_purged_input(session):
+            return {"atoms": 0}
         if session.conversation_id:
             session = replace(session, context_spans=self.sources.context_for(session))
         episodes = contextual_episodes(session)
@@ -1523,6 +1525,8 @@ class AtomStore:
     def _apply_atoms(self, session: Session, atom_dicts: list[dict], *,
                      sources_captured: bool, deferred_inputs: list[dict] | None,
                      semantic_updates: bool, retained_slots: set[tuple] | None = None) -> AtomApplyStats:
+        if self.sources.contains_purged_input(session):
+            return AtomApplyStats(atoms_withdrawn=len(atom_dicts))
         if not sources_captured:
             self.sources.capture(session, contextual_episodes(session), record_attempts=False)
         stats = AtomApplyStats()

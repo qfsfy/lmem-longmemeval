@@ -130,6 +130,10 @@ def _source_write(method):
     return wrapped
 
 
+def _purge_id(session_id: str) -> str:
+    return "purge-" + hashlib.sha256(session_id.encode()).hexdigest()[:24]
+
+
 def message_id(session: Session, index: int) -> str:
     turn = session.turns[index]
     raw = json.dumps([session.session_id, session.date, index, turn.role, turn.content],
@@ -464,6 +468,20 @@ class SourceRepository:
                     (ep.episode_id, session.session_id, ep.boundary_reason,
                      json.dumps([s.source_id for s in ep.spans]), context_ids,
                      revision, attempt_id))
+
+    def contains_purged_input(self, session: Session) -> bool:
+        """Reject replay of an explicitly purged message, not a new revision by ID alone."""
+        with self.store._lock:
+            for source in [*session.context, session]:
+                # Only a direct purge writes barriers without a card ID.
+                # Do not treat a shared citation or ordinary expiry as a purge.
+                rows = self.store.conn.execute(
+                    "SELECT message_id FROM source_forget_barriers WHERE request_id=? AND card_id=''",
+                    (_purge_id(source.session_id),))
+                erased = {mid for mid, in rows}
+                if erased and any(message_id(source, i) in erased for i in range(len(source.turns))):
+                    return True
+        return False
 
     def capture_episode(self, session: Session, episode) -> None:
         """Record the exact context selected for a model call, including read retries."""
@@ -1114,7 +1132,7 @@ class SourceRepository:
                       "counts": counts, "affected_card_ids": sorted(cards)}
             if preview:
                 return result
-            request_id = "purge-" + hashlib.sha256(session_id.encode()).hexdigest()[:24]
+            request_id = _purge_id(session_id)
             day = today_iso()
             for mid in mids:
                 cur.execute("INSERT OR IGNORE INTO source_forget_barriers VALUES(?,?,?,?)",

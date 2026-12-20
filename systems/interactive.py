@@ -781,16 +781,24 @@ class InteractiveMemory:
         is_mock = self.llm_choice.protocol == "mock"
 
         def capture():
+            if self.sources.contains_purged_input(session):
+                return False, None
             self.sources.capture(session, episodes, choice_digest=choice)
             self.store.add_session(session.session_id, session.date, len(session.turns))
             if not self.atoms.derived_only and not is_mock and self.store.path != ":memory:" and episodes:
-                return self.sources.schedule_retry(
+                return True, self.sources.schedule_retry(
                     session, time.time() + self.resilience.operation_timeout_s + 30)
+            return True, None
 
-        revision = self.store.write_txn(capture)
+        accepted, revision = self.store.write_txn(capture)
         trace = {"llm": self.llm_choice.protocol, "llm_status": "ok",
                  "degraded_to": "", "primary_extract_status": "",
                  "fallback_extract_status": "", "extract_status": ""}
+        if not accepted:
+            from systems.write import AtomApplyStats
+            trace["extract_status"] = "purged"
+            return self._ingest_report(AtomApplyStats(), trace, {}, 0, 0, False, "warning", "",
+                                       "输入含已主动清除的消息，已跳过本次写入。")
         atoms: list = []
         atoms_extracted = 0
         exc_name = ""
@@ -1010,11 +1018,16 @@ class InteractiveMemory:
             warning = (warning + "；" if warning else "") + \
                 f"索引更新失败（{type(exc).__name__}），本批卡已入库但暂不可语义检索"
             level = "warning"
+        return self._ingest_report(stats, trace, raw_detail, atoms_extracted, len(pending),
+                                   requires_resubmission, level, info, warning)
+
+    def _ingest_report(self, stats, trace, raw_detail, atoms_extracted, pending_count,
+                       requires_resubmission, level, info, warning):
         return {
             "space": self.space,
             "persistent": self.store.path != ":memory:",
             "input": raw_detail,
-            "pending_inputs": len(pending) + stats.updates_pending,
+            "pending_inputs": pending_count + stats.updates_pending,
             "requires_resubmission": requires_resubmission,
             "updates_pending": stats.updates_pending,
             "corrected_ids": stats.corrected_ids,

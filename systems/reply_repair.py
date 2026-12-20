@@ -364,8 +364,8 @@ def recover(backend, config, session, episodes, atoms):
 
 _TITLE = re.compile(r"^(?:\*\*([^*\n]+?)\*\*|__([^_\n]+?)__|\[([^\]\n]+)]\(|《([^》\n]+)》)")
 _DELIMITER = re.compile(r"[：:]|\s+[-–—]\s+|\s+[(（]")
-_NUMBERED_LINE = re.compile(
-    r"^[ \t]*(?:[\[(（]?\d{1,4}[.．、)）\]]|[一二三四五六七八九十]+[.、）)]|[①-⑳])", re.M)
+_NUMBERED_PREFIX = re.compile(
+    r"^[^\w\r\n]*(?:\d|[一二三四五六七八九十]+(?=\W)|[①-⑳]|[A-Za-z][.、):：])", re.M)
 
 
 def _title(text):
@@ -416,8 +416,12 @@ def index_sections(frame, text):
         # Only an explicit, flat series with independent headings can support
         # an unqualified follow-up. Do not infer order from bullet points,
         # nested lists, a prose instruction or a repeated heading.
+        # An unparsed line may be another option using an unfamiliar marker.
+        # Do not mistake the last recognized row for the end of the list.
+        start = marks[0].start()
         if (len(marks) != len(rows) or not all(keys) or len(set(keys)) != len(keys)
-                or [m.start() for m in _NUMBERED_LINE.finditer(text)] != [m.start() for m in marks]
+                or _NUMBERED_PREFIX.search(text, 0, start)
+                or sum(bool(line.strip()) for line in text[start:].splitlines()) != len(marks)
                 or not all(_TITLE.match(r.text) or _DELIMITER.search(r.text)
                            or re.fullmatch(r"[\w'-]{2,24}", r.text) for r in rows)):
             return frame
