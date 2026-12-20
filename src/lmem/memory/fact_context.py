@@ -9,7 +9,7 @@ import json
 import re
 import unicodedata
 
-from .events import option_label, requested_items, valid_ordinal
+from .events import _ORDINALS, option_label, requested_items, valid_ordinal
 from .grounding import validated_time
 from .input_pipeline import estimate_tokens
 from .sources import capture_horizon
@@ -45,10 +45,11 @@ def _identity(value):
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
-_GROUP_WORDS = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth")
 _GROUP = re.compile(
-    r"\b(" + "|".join(_GROUP_WORDS) + r"|\d{1,2}(?:st|nd|rd|th))\s+(?:group|section)\b"
+    r"\b(" + "|".join(_ORDINALS) + r"|\d{1,2}(?:st|nd|rd|th))\s+(?:group|section)\b"
     r"|\b(?:group|section)\s*#?(\d{1,2})\b|第\s*([一二三四五六七八九十]|\d{1,2})\s*[组組]", re.I)
+# A group reference outside the supported grammar must not select a flat list.
+_GROUP_CUE = re.compile(r"\b(?:groups?|sections?)\b|第\s*\w+\s*[组組]", re.I)
 
 
 def _referenced_group(session: Session) -> int | None:
@@ -62,8 +63,8 @@ def _referenced_group(session: Session) -> int | None:
     english, number, chinese = hits[0]
     if not valid_ordinal(english):
         return 0
-    if english in _GROUP_WORDS:
-        return 1 + _GROUP_WORDS.index(english)
+    if english in _ORDINALS:
+        return 1 + _ORDINALS.index(english)
     if chinese and not chinese.isdecimal():
         return 1 + "一二三四五六七八九十".index(chinese)
     return int(number or chinese or english[:-2])
@@ -303,7 +304,8 @@ def recent_facts(store, session: Session, *, max_tokens: int = 360,
                         continue
                     followup = session.turns[0].content
                     if requested_items(followup, len(card.event.layout[0])):
-                        if previous != (revision, turn) or _GROUP.search(followup):
+                        if (previous != (revision, turn)
+                                or _GROUP_CUE.search(unicodedata.normalize("NFKC", followup))):
                             continue
                         section = (1, 1)
                 elif not group or not 1 <= group <= total:

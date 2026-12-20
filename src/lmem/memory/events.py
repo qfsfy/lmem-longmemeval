@@ -273,8 +273,11 @@ _POSITION = re.compile(
 
 
 def valid_ordinal(ordinal: str | None) -> bool:
-    if not ordinal or not ordinal[0].isdecimal():
+    # Case-insensitive regex matches may include lookalikes not in the vocabulary.
+    if not ordinal or ordinal in _ORDINALS or ordinal == "last":
         return True
+    if not re.fullmatch(r"\d{1,3}(?:st|nd|rd|th)", ordinal):
+        return False
     n = int(ordinal[:-2])
     suffix = "th" if 11 <= n % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
     return n > 0 and ordinal.endswith(suffix)
@@ -293,7 +296,7 @@ def requested_items(question: str, count: int) -> set[int]:
             wanted.add(1 + "一二三四五六七八九十".index(zh))
         elif zh or (en and en[0].isdigit()):
             wanted.add(int(zh or en[:-2]))
-        else:
+        elif en == "last" or match[0].startswith("最后一"):
             wanted.add(count)
     return wanted
 
