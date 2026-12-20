@@ -364,6 +364,8 @@ def recover(backend, config, session, episodes, atoms):
 
 _TITLE = re.compile(r"^(?:\*\*([^*\n]+?)\*\*|__([^_\n]+?)__|\[([^\]\n]+)]\(|《([^》\n]+)》)")
 _DELIMITER = re.compile(r"[：:]|\s+[-–—]\s+|\s+[(（]")
+_NUMBERED_PREFIX = re.compile(
+    r"^[^\w\r\n]*(?:\d|[一二三四五六七八九十]+(?=\W)|[①-⑳]|[A-Za-z][.、):：])", re.M)
 
 
 def _title(text):
@@ -402,7 +404,7 @@ def index_sections(frame, text):
     if frame.group or not frame.items or _BANNED.search(text):
         return frame
     rows = _rows(text)
-    if not rows or rows[-1].group < 2:
+    if not rows:
         return frame
     marks = list(_ENTRY_START.finditer(text))
     depth = min(len(m[1]) for m in marks)
@@ -410,6 +412,19 @@ def index_sections(frame, text):
         return frame
     titles = [_title(row.text) for row in rows]
     keys = [_normal(t) for t in titles]
+    if rows[-1].group == 1:
+        # Only an explicit, flat series with independent headings can support
+        # an unqualified follow-up. Do not infer order from bullet points,
+        # nested lists, a prose instruction or a repeated heading.
+        # An unparsed line may be another option using an unfamiliar marker.
+        # Do not mistake the last recognized row for the end of the list.
+        start = marks[0].start()
+        if (len(marks) != len(rows) or not all(keys) or len(set(keys)) != len(keys)
+                or _NUMBERED_PREFIX.search(text, 0, start)
+                or sum(bool(line.strip()) for line in text[start:].splitlines()) != len(marks)
+                or not all(_TITLE.match(r.text) or _DELIMITER.search(r.text)
+                           or re.fullmatch(r"[\w'-]{2,24}", r.text) for r in rows)):
+            return frame
     groups = [[] for _ in range(rows[-1].group)]
     for row, name, key in zip(rows, titles, keys):
         unique = key and sum(key in other for other in keys) == 1

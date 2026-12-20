@@ -566,26 +566,35 @@ def _historical_support(atom, session):
             if ref.get("evidence_kind") == "supporting" and ref["session_id"] != session.session_id]
 
 
-def _resolved_rule_event(store, session, item):
-    """Bind an existing positive rule event to one verified option, or abstain."""
+def _direct_choice(session, item):
+    """Require one explicit, unqualified choice as the entire new statement."""
     if (not session.conversation_id or len(session.turns) != 1 or session.turns[0].role != "user"
             or session.context or session.context_spans):
-        return None
-    from lmem.memory.fact_context import _referenced_group, direct_group_choice, followup_facts
+        return False
+    from lmem.memory.fact_context import direct_list_choice
     from lmem.memory.fact_relations import EVENT_KEYS
 
-    if not _referenced_group(session):
-        return None
     card = item.card
     text = session.turns[0].content.strip()
-    if (item.quote != text.rstrip("。.!！").strip()
-            or text.endswith(("..", "。。", "…"))
-            or re.search(r"\b(?:we|decided to)\b|我们", item.quote, re.I)
-            or card.predicate not in EVENT_KEYS or card.assertion_type != "fact"
-            or card.predicate in {"ran", "walked", "cycled", "spent", "saved", "paid"}
-            or not direct_group_choice(card.value, bool(card.event_time))):
+    return (item.quote == text.rstrip("。.!！").strip()
+            and not text.endswith(("..", "。。", "…"))
+            and not re.search(r"\b(?:we|decided to)\b|我们", item.quote, re.I)
+            and card.predicate in EVENT_KEYS and card.assertion_type == "fact"
+            and card.predicate not in {"ran", "walked", "cycled", "spent", "saved", "paid"}
+            and direct_list_choice(card.value, bool(card.event_time)))
+
+
+def _resolved_rule_event(store, session, item):
+    """Bind an existing positive rule event to one verified option, or abstain."""
+    if not _direct_choice(session, item):
         return None
-    context = followup_facts(store, session)
+    from lmem.memory.fact_context import followup_facts
+
+    return _bind_choice(session, item, followup_facts(store, session))
+
+
+def _bind_choice(session, item, context):
+    card = item.card
     targets = [(i, data["mentioned_item"]["label"]) for i, (_, raw) in enumerate(context)
                if (data := json.loads(raw)).get("mentioned_item") and data["speaker"] == "assistant"
                and not data.get("condition") and data.get("scope", "personal") == card.scope]
@@ -601,6 +610,67 @@ def _resolved_rule_event(store, session, item):
     if not atom or not atom.get("_fact_dependencies") or SourceCopyGuard(session).matches(atom):
         return None
     return atom
+
+
+def _choice_digest(pair: tuple[str, str] | tuple[str, str, int] | None) -> str:
+    # Bind both the card ID and the exact, already validated projection.
+    # A later revision can keep an ID while replacing its list.
+    return hashlib.sha256(json.dumps(pair, ensure_ascii=False).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class _VerifiedChoice:
+    """An independently grounded choice, valid only for its original projection."""
+    digest: str
+    ordinal: str
+    claim: dict | None
+    reply: tuple[str, str, int] | None = None
+
+    def reconcile(self, atom: dict) -> dict:
+        """Only resolve a bare ordinal or a name from this exact list."""
+        claim = self.claim
+        if not claim or atom.get("action") != "record" or atom.get("update_intent") is not None:
+            return atom
+        if any(atom.get(k) for k in ("supporting_quotes", "intent_quote", "reviewed_incumbent",
+                                     "previous_value", "previous_source_id")):
+            return atom
+        # A single unqualified action must have the same speaker, verb and
+        # full source span. A second interpretation owns its own fields.
+        keys = ("kind", "subject", "scope", "predicate", "assertion_type", "condition",
+                "turn_start", "turn_end", "quote", "source_ids", "source_refs")
+        if any(atom.get(k) != claim[k] for k in keys):
+            return atom
+        deps = claim["_fact_dependencies"]
+        if atom.get("_fact_dependencies") and atom["_fact_dependencies"] != deps:
+            return atom
+        value = atom.get("object")
+        if value != self.ordinal and value not in json.loads(deps[0][1])["items"]:
+            return atom
+        if not value or atom.get("_event") != EventFrame(value).as_dict():
+            return atom
+        # The list supplies only the name. The user's complete action is the
+        # only evidence for its date, which may be unknown. A timestamp on
+        # the recommendation cannot date a later booking.
+        return dict(atom, object=claim["object"], _event=claim["_event"], date=claim["date"],
+                    time_precision=claim["time_precision"], antecedents=claim["antecedents"],
+                    _fact_dependencies=deps)
+
+
+def _verified_choice(store, session: Session, facts=None) -> _VerifiedChoice | None:
+    """Use only a complete, positive choice that the publication rules can resolve."""
+    from lmem.memory.fact_context import followup_facts, latest_reply_key
+
+    for item in rule_facts(session):
+        if not _direct_choice(session, item):
+            continue
+        claim = _bind_choice(session, item, followup_facts(store, session) if facts is None else facts)
+        if claim and len(claim["_fact_dependencies"]) == 1:
+            return _VerifiedChoice(_choice_digest(claim["_fact_dependencies"][0]), item.card.value, claim)
+        # Two incomplete lists can have the same gap. Only the original
+        # revision and assistant turn may provide its missing detail.
+        reply = latest_reply_key(store, session)
+        return _VerifiedChoice(_choice_digest(reply), item.card.value, None, reply)
+    return None
 
 
 def _turn_checklist(spans, chinese: bool) -> str:
@@ -1052,6 +1122,7 @@ class AtomApplyStats:
     reply_items_withheld: int = 0
     atoms_held_for_review: int = 0
     atoms_withdrawn: int = 0
+    choice_unavailable: bool = False
     rule_cards_added: int = 0
     rule_cards_deduped: int = 0
     rule_cards_skipped_tombstone: int = 0
@@ -1371,9 +1442,48 @@ class AtomStore:
         evicted = self.store.run_write(_purge)   # Bug1：串行 + 锁竞争有界重试
         return evicted
 
+    def write_context(self, session: Session, *, retry: bool = False) -> tuple[Session, str | None]:
+        """Avoid reading the old transcript when the selected item is already known."""
+        from lmem.memory.fact_context import short_user_followup
+
+        if not session.conversation_id:
+            return session, None
+        choice = None
+        if self.guard_updates and not self.derived_only and short_user_followup(session, numbered=True):
+            choice = self.sources.choice_digest(session)
+            if choice or not retry:
+                plain = replace(session, context=[], context_spans=[])
+                match = _verified_choice(self.store, plain if choice else session)
+                if match and match.reply and (not choice or choice == match.digest):
+                    spans = self.sources.context_for(plain, reply=match.reply)
+                    return replace(plain, context_spans=spans), match.digest
+                if choice or match:
+                    return plain, choice or match.digest
+        return replace(session, context_spans=self.sources.context_for(session)), choice
+
+    def checked_choice(self, session: Session, facts=None) -> tuple[bool, _VerifiedChoice | None]:
+        """A missing choice must not fall through to an older list or a bare ordinal."""
+        from lmem.memory.fact_context import short_user_followup
+
+        if not session.conversation_id or not short_user_followup(session, numbered=True):
+            return True, None
+        choice = self.sources.choice_digest(session)
+        if not choice:
+            return True, None
+        plain = replace(session, context=[], context_spans=[])
+        match = _verified_choice(self.store, plain, facts)
+        if not match or match.digest != choice:
+            return False, None
+        if (not match.claim and self.sources.retention_minutes != 0
+                and (not match.reply or not self.sources.reply_retained(session, match.reply))):
+            return False, None
+        return True, match
+
     def ingest_session(self, backend, model_cfg: ModelConfig, session: Session,
                        use_llm: bool = True) -> dict:
         """单会话抽取与应用；先保存原文，失败保留已有记忆，重试依赖去重。"""
+        if self.sources.contains_purged_input(session):
+            return {"atoms": 0}
         if session.conversation_id:
             session = replace(session, context_spans=self.sources.context_for(session))
         episodes = contextual_episodes(session)
@@ -1415,9 +1525,20 @@ class AtomStore:
     def _apply_atoms(self, session: Session, atom_dicts: list[dict], *,
                      sources_captured: bool, deferred_inputs: list[dict] | None,
                      semantic_updates: bool, retained_slots: set[tuple] | None = None) -> AtomApplyStats:
+        if self.sources.contains_purged_input(session):
+            return AtomApplyStats(atoms_withdrawn=len(atom_dicts))
         if not sources_captured:
             self.sources.capture(session, contextual_episodes(session), record_attempts=False)
         stats = AtomApplyStats()
+        if self.guard_updates:
+            current, choice = self.checked_choice(session)
+            if not current:
+                stats.atoms_withdrawn = len(atom_dicts)
+                stats.choice_unavailable = True
+                return stats
+            if (choice and not self.derived_only and len(atom_dicts) == 1
+                    and not deferred_inputs and not retained_slots):
+                atom_dicts = [choice.reconcile(atom_dicts[0])]
         held: dict[str, dict] = {}
         blocked_turns: set[int] = set()
         semantic_turns: set[int] = set()
@@ -1436,6 +1557,21 @@ class AtomStore:
                              "reason": "unconfirmed_update", "update_key": key}
             return decision, corrections, confirmations
 
+        def hold_reviewed_update(atom: dict) -> bool:
+            # The review lost its basis. Only a self-contained new statement
+            # may await confirmation, never the old quote or its verdict.
+            if (not semantic_updates or not atom.get("reviewed_incumbent")
+                    or atom.get("_fact_dependencies")):
+                return False
+            card = atom_to_card(atom, session)
+            quote = atom.get("quote", "")
+            if (not quote or not 0 <= card.turn_start < len(session.turns)
+                    or quote not in session.turns[card.turn_start].content
+                    or not _literal_value(card.value, quote)):
+                return False
+            decision, _, _ = review(card, quote, {"update_intent": "uncertain"})
+            return decision == "pending"
+
         # An interpreted, deferred or subsequently withheld claim owns its slot.
         resolve_rules = self.guard_updates and not atom_dicts and not deferred_inputs
         if atom_dicts:
@@ -1451,6 +1587,11 @@ class AtomStore:
                 admissible.append(atom)
             stats.atoms_skipped_source_copy = len(atom_dicts) - len(admissible)
             atom_dicts = admissible
+        # A claim withdrawn at publication still owns its slot. Otherwise a
+        # rule can recreate the same value without the missing dependency.
+        interpreted = {}
+        for atom in atom_dicts:
+            interpreted.setdefault(atom.get("turn_start", 0), []).append(atom)
         has_dependencies = any(a.get("_fact_dependencies") for a in atom_dicts)
         if has_dependencies or any(_historical_support(a, session) for a in atom_dicts):
             # The model ran outside the transaction. Recheck each antecedent
@@ -1461,9 +1602,14 @@ class AtomStore:
             for atom in atom_dicts:
                 deps = atom.get("_fact_dependencies", ())
                 support = _historical_support(atom, session)
-                if (not all(dep in current for dep in deps)
-                        or (support and not self.sources.supports_available(session, support))):
+                if not all(dep in current for dep in deps):
                     stats.atoms_withdrawn += 1
+                    continue
+                if support and not self.sources.supports_available(session, support):
+                    if hold_reviewed_update(atom):
+                        stats.atoms_held_for_review += 1
+                    else:
+                        stats.atoms_withdrawn += 1
                     continue
                 refs = list(atom.get("source_refs", ()))
                 refs.extend(_antecedent_refs(self.sources, session, deps))
@@ -1503,9 +1649,6 @@ class AtomStore:
                 stats.atoms_skipped_tombstone += 1
         # Rules supplement missing facts, never append a transcript to the semantic layer.
         # An interpreted slot (including a withheld update) belongs to the model.
-        interpreted = {}
-        for atom in atom_dicts:
-            interpreted.setdefault(atom.get("turn_start", 0), []).append(atom)
         for item in (() if self.derived_only else rule_facts(session, skip_turns=deferred_turns)):
             card = item.card
             # The reference is selected under the publish lock. Keep this a rule

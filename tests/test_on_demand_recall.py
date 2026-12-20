@@ -54,7 +54,9 @@ def seed(m, text=BODY, conv="room", role="user"):
     s = Session("paint", "2024-01-10", [Turn(role, text)], conv)
     ep = contextual_episodes(s)
     m.sources.capture(s, ep)
-    card = MemoryCard(kind="atom", predicate="bought", value="日落油画", content="bought: 日落油画",
+    # The whole serialized response is checked for "849", including the card ID.
+    # A random ID can contain those digits even when the price stayed private.
+    card = MemoryCard(id="f1a7c0de0001", kind="atom", predicate="bought", value="日落油画", content="bought: 日落油画",
                       valid_from=s.date, observed_at=s.date, session_id=s.session_id, subject=role)
     assert m.store.add_card(card) == "inserted"
     span = ep[0].spans[0]

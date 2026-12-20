@@ -104,7 +104,7 @@ class EventFrame:
             raise ValueError("Expected numbered sections")
         if not self.layout:
             return
-        if (not self.items or self.group or not 2 <= len(self.layout) <= 12
+        if (not self.items or self.group or len(self.layout) > 12
                 or any(not isinstance(row, tuple) or len(row) < 2 for row in self.layout)
                 or sum(map(len, self.layout)) > 24):
             raise ValueError("Invalid list shape")
@@ -123,6 +123,11 @@ class EventFrame:
                 if seen.intersection(indices):
                     raise ValueError("Overlapping item references")
                 seen.update(indices)
+        if len(self.layout) == 1:
+            # A single numbered list must account for all retained items.
+            # Unrelated, unnumbered suggestions could imply a different order.
+            if {i for i, _ in seen} != {i for i, item in enumerate(self.items) if item}:
+                raise ValueError("Unverified single-list item")
 
     @property
     def options(self) -> tuple[ReplyOption | None, ...]:
@@ -267,18 +272,31 @@ _POSITION = re.compile(
     r"|(?:第([一二三四五六七八九十]|\d{1,3})|最后一)[项条个种款]", re.I)
 
 
+def valid_ordinal(ordinal: str | None) -> bool:
+    # Case-insensitive regex matches may include lookalikes not in the vocabulary.
+    if not ordinal or ordinal in _ORDINALS or ordinal == "last":
+        return True
+    if not re.fullmatch(r"\d{1,3}(?:st|nd|rd|th)", ordinal):
+        return False
+    n = int(ordinal[:-2])
+    suffix = "th" if 11 <= n % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return n > 0 and ordinal.endswith(suffix)
+
+
 def requested_items(question: str, count: int) -> set[int]:
     """Only use ordinals that explicitly refer to a list entry."""
     wanted = set()
     for match in _POSITION.finditer(question.casefold()):
         en, zh = match.groups()
-        if en in _ORDINALS:
+        if not valid_ordinal(en):
+            wanted.add(0)  # Invalid position. Withhold the ordered view.
+        elif en in _ORDINALS:
             wanted.add(1 + _ORDINALS.index(en))
         elif zh and not zh.isdecimal():
             wanted.add(1 + "一二三四五六七八九十".index(zh))
         elif zh or (en and en[0].isdigit()):
             wanted.add(int(zh or en[:-2]))
-        else:
+        elif en == "last" or match[0].startswith("最后一"):
             wanted.add(count)
     return wanted
 

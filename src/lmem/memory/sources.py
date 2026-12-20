@@ -39,7 +39,7 @@ CREATE INDEX IF NOT EXISTS idx_source_barrier_fact ON source_forget_barriers(fac
 CREATE TABLE IF NOT EXISTS source_revisions(
  revision_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, conversation_id TEXT,
  date TEXT NOT NULL, message_ids TEXT NOT NULL,
- captured_at TEXT DEFAULT CURRENT_TIMESTAMP
+ captured_at TEXT DEFAULT CURRENT_TIMESTAMP, choice_digest TEXT
 );
 CREATE TABLE IF NOT EXISTS source_heads(
  session_id TEXT PRIMARY KEY, revision_id TEXT NOT NULL
@@ -128,6 +128,10 @@ def _source_write(method):
     def wrapped(self, *args, **kwargs):
         return self.store.run_write(lambda: method(self, *args, **kwargs))
     return wrapped
+
+
+def _purge_id(session_id: str) -> str:
+    return "purge-" + hashlib.sha256(session_id.encode()).hexdigest()[:24]
 
 
 def message_id(session: Session, index: int) -> str:
@@ -298,9 +302,15 @@ class SourceRepository:
 
     def _initialize(self):
         store = self.store
+
+        def prepare_metadata():
+            self._bind_storage_mode()
+            if not any(r[1] == "choice_digest" for r in store.conn.execute("PRAGMA table_info(source_revisions)")):
+                store.conn.execute("ALTER TABLE source_revisions ADD COLUMN choice_digest TEXT")
+
         with store._lock:
             store.conn.executescript(_METADATA_DDL)
-            store.write_txn(self._bind_storage_mode)
+            store.write_txn(prepare_metadata)
             initialize_sources(store, derived_only=self.derived_only)
             columns = {r[1] for r in store.conn.execute("PRAGMA table_info(source_episodes)")}
             for column in ("revision_id", "current_attempt_id"):
@@ -317,6 +327,16 @@ class SourceRepository:
         identity = json.dumps([session.session_id, session.conversation_id,
                                session.date, ids], ensure_ascii=False)
         return hashlib.sha256(identity.encode()).hexdigest()
+
+    def choice_digest(self, session: Session) -> str | None:
+        """A replay of this exact user turn must not pick a different antecedent."""
+        if not session.conversation_id or len(session.turns) != 1 or session.turns[0].role != "user":
+            return None
+        revision = self._revision_id(session, [message_id(session, 0)])
+        with self.store._lock:
+            row = self.store.conn.execute(
+                "SELECT choice_digest FROM source_revisions WHERE revision_id=?", (revision,)).fetchone()
+        return row[0] if row else None
 
     def _set_revision(self, session: Session, ids: list[str], *, replace_head: bool) -> str:
         revision = self._revision_id(session, ids)
@@ -353,8 +373,11 @@ class SourceRepository:
                                    [row[0] for row in rows], replace_head=False)
 
     @_source_write
-    def capture(self, session: Session, episodes, *, record_attempts: bool = True) -> None:
+    def capture(self, session: Session, episodes, *, record_attempts: bool = True,
+                choice_digest: str | None = None) -> None:
         """Capture the content-addressed revision under this space's retention policy."""
+        if choice_digest is not None and not re.fullmatch("[a-f0-9]{64}", choice_digest):
+            raise ValueError("Invalid choice digest")
         sessions = {s.session_id: s for s in [*session.context, session]}
         with self.store.write_connection():
             now = time.time()
@@ -380,6 +403,10 @@ class SourceRepository:
                     previous = self.store.conn.execute(
                         "SELECT revision_id FROM source_heads WHERE session_id=?", (s.session_id,)).fetchone()
                 revision = self._set_revision(s, ids, replace_head=is_current_session)
+                if is_current_session and choice_digest:
+                    self.store.conn.execute(
+                        "UPDATE source_revisions SET choice_digest=? WHERE revision_id=? AND choice_digest IS NULL",
+                        (choice_digest, revision))
                 if previous and previous[0] != revision:
                     self.store.conn.execute(
                         "DELETE FROM source_retries WHERE session_id=? AND revision_id<>?",
@@ -441,6 +468,20 @@ class SourceRepository:
                     (ep.episode_id, session.session_id, ep.boundary_reason,
                      json.dumps([s.source_id for s in ep.spans]), context_ids,
                      revision, attempt_id))
+
+    def contains_purged_input(self, session: Session) -> bool:
+        """Reject replay of an explicitly purged message, not a new revision by ID alone."""
+        with self.store._lock:
+            for source in [*session.context, session]:
+                # Only a direct purge writes barriers without a card ID.
+                # Do not treat a shared citation or ordinary expiry as a purge.
+                rows = self.store.conn.execute(
+                    "SELECT message_id FROM source_forget_barriers WHERE request_id=? AND card_id=''",
+                    (_purge_id(source.session_id),))
+                erased = {mid for mid, in rows}
+                if erased and any(message_id(source, i) in erased for i in range(len(source.turns))):
+                    return True
+        return False
 
     def capture_episode(self, session: Session, episode) -> None:
         """Record the exact context selected for a model call, including read retries."""
@@ -847,10 +888,40 @@ class SourceRepository:
                 used += size
         return out
 
-    def context_for(self, session: Session) -> list[SourceSpan]:
+    def reply_retained(self, session: Session, reply: tuple[str, str, int]) -> bool:
+        """Check the selected turn's deadline without reading its body again."""
+        with self.store._lock:
+            return bool(session.context_spans) and all(
+                (span.session_id, span.revision_id, span.turn_index) == reply
+                and not retention.expired(self.store.conn, span.message_id, time.time())
+                for span in session.context_spans)
+
+    def refresh_context(self, session: Session) -> list[SourceSpan] | None:
+        """Reopen precisely the original context before a backup model request."""
+        refreshed = []
+        with self._extraction_filter(session) as blocked:
+            for span in session.context_spans:
+                row = self.store.conn.execute(
+                    "SELECT m.message_id,m.session_id,m.date,m.turn_index,m.content"
+                    " FROM source_messages m JOIN source_heads h USING(session_id)"
+                    " JOIN source_revisions r USING(session_id,revision_id)"
+                    " WHERE h.revision_id=? AND m.message_id=? AND m.session_id=? AND m.turn_index=?"
+                    " AND json_extract(r.message_ids,'$['||m.turn_index||']')=m.message_id",
+                    (span.revision_id, span.message_id, span.session_id, span.turn_index)).fetchone()
+                if not row or blocked(*row) or row[4][span.start:span.end] != span.text:
+                    return None
+                refreshed.append(replace(span, text=row[4][span.start:span.end]))
+        return refreshed
+
+    def context_for(self, session: Session, *, reply: tuple[str, str, int] | None = None) -> list[SourceSpan]:
         if self.derived_only or self.retention_minutes == 0 or not session.conversation_id:
             return []
         with self._extraction_filter(session) as blocked:
+            if reply:
+                sid, revision, turn = reply
+                found = self._read_revision_spans(sid, blocked, revision_id=revision,
+                                                  as_of=session.date, max_chars=4000)
+                return [span for span in found if span.turn_index == turn]
             # Retrying an older write must not see a later same-day reply,
             # including one that was marked pending or subsequently backdated.
             horizon = capture_horizon(self.store.conn, session)
@@ -1061,7 +1132,7 @@ class SourceRepository:
                       "counts": counts, "affected_card_ids": sorted(cards)}
             if preview:
                 return result
-            request_id = "purge-" + hashlib.sha256(session_id.encode()).hexdigest()[:24]
+            request_id = _purge_id(session_id)
             day = today_iso()
             for mid in mids:
                 cur.execute("INSERT OR IGNORE INTO source_forget_barriers VALUES(?,?,?,?)",

@@ -446,3 +446,55 @@ def test_grouped_paired_scores_and_sensitivity_to_judging_identical_answers():
         compare_events.paired_scores([])
     with pytest.raises(ValueError, match="boolean"):
         compare_events.paired_scores([(0, False, "no", False)])
+
+
+def test_event_comparison_audits_development_overlap_through_unscored_rows(tmp_path, monkeypatch, capsys):
+    # The bridge connects a development ID and an alias by normalized content.
+    # Neither needs to be present in the scored snapshots.
+    records = [dict(question_id=q, question_type="single-session-user", haystack_session_ids=[key],
+                    haystack_sessions=[[dict(role=speaker, content=text)]])
+               for q, key, speaker, text in [
+                   ("dev", "shared", "user", "Original"),
+                   ("bridge", "shared", "user", "Ｆern  trees"),
+                   ("alias", "other", "user", "fern trees"),
+                   ("independent", "ok", "assistant", "Fern trees"),
+                   ("peer", "ok", "assistant", "Newer"),
+               ]]
+    data = tmp_path / "sample.json"
+    data.write_text(json.dumps(records), encoding="utf-8")
+    monkeypatch.setattr(compare_events.snap, "load_questions", lambda _: records)
+    config = dict(judge="same", reader="same", embedding="same")
+
+    def read(path, *args, **kwargs):
+        outputs = {q: (str(path) == "after", "sensitive answer") for q in ("alias", "independent", "peer")}
+        return "checksum", dict(base_sha256="", config=config), outputs
+
+    monkeypatch.setattr(compare_events, "_read", read)
+    original = compare_events.compare(data, "before", "after")
+    result = compare_events.compare(data, "before", "after", development_ids=["dev"])
+    audit = result.pop("session_audit")
+    assert result == original and result["all"]["n"] == 3
+    assert audit["direct"] == 0 and audit["shared"] == 1
+    assert audit["retained"] == 2 and audit["retained_clusters"] == 1
+    assert audit["scores"]["all"]["gains"] == 2
+    assert audit["scores"]["all"] == audit["scores"]["single-session-user"]
+    assert not any(s in json.dumps(audit) for s in ("sensitive answer", "alias", "independent", "trees"))
+    empty = compare_events.compare(data, "before", "after", development_ids=["dev", "peer"])["session_audit"]
+    assert empty["direct"] == 1 and empty["shared"] == 2
+    assert not empty["retained"] and empty["scores"] == {}
+    path = tmp_path / "development.txt"
+    path.write_text(" dev \n\n", encoding="utf-8-sig")
+    monkeypatch.setattr(compare_events.sys, "argv", [
+        "compare", "before", "after", "--data", str(data), "--development-ids", str(path),
+    ])
+    compare_events.main()
+    assert json.loads(capsys.readouterr().out) == {**original, "session_audit": audit}
+
+
+@pytest.mark.parametrize("ids", [[], ["missing"], ["x", "x"], "x", [None], [""]])
+def test_session_audit_rejects_invalid_development_ids(ids):
+    row = dict(question_type="single-session-user", haystack_session_ids=["session"],
+               haystack_sessions=[[dict(role="user", content="Sample")]])
+    results = {"x": (True, "answer")}
+    with pytest.raises(ValueError, match="development"):
+        compare_events.session_audit({"x": row}, results, results, ids)
