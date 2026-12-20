@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from collections.abc import Iterator
 from dataclasses import fields, replace
 from pathlib import Path
@@ -20,6 +21,33 @@ from lmem.memory.source_copy import SourceCopyGuard
 from scripts.benchmark_product_oracle import session_alias
 
 _CARD_FIELDS = {field.name for field in fields(MemoryCard)}
+
+
+def shared_sessions(rows):
+    """Cluster transitively by original session ID or normalized transcript."""
+    parent = list(range(len(rows)))
+    seen = {}
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i, row in enumerate(rows):
+        histories = row["haystack_sessions"]
+        ids = row.get("haystack_session_ids")
+        if ids is not None and len(ids) != len(histories):
+            raise ValueError("Inconsistent session metadata")
+        for j, turns in enumerate(histories):
+            text = " ".join(t["role"] + " " + t["content"] for t in turns)
+            normalized = " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+            keys = [("content", hashlib.sha256(normalized.encode()).hexdigest())] if normalized else []
+            if ids is not None and ids[j]:
+                keys.append(("id", ids[j]))
+            for key in keys:
+                parent[find(i)] = find(seen.setdefault(key, i))
+    return [find(i) for i in range(len(rows))]
 
 
 def _decode(card):

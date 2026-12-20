@@ -17,7 +17,7 @@ from lmem.memory.memory_types import rank_memory_types
 from lmem.memory.timebase import normalize_day
 from scripts.benchmark_memory_types import _legacy_rank
 from scripts.benchmark_product_oracle import gold_turns, write_json
-from scripts.frozen_oracle import load_packets
+from scripts.frozen_oracle import load_packets, shared_sessions
 from systems import interactive
 from systems.prompts import build_prompt
 from systems.query import analyze_query_rules
@@ -46,6 +46,29 @@ def sample60(holdout):
         if counts[key] < (3 if abstain else 8):
             counts[key] += 1
             yield packet
+
+
+def session_audit(dev, holdout, details):
+    """Recount existing first hits after excluding entire shared-history components."""
+    rows = [p[0] for p in (*dev, *holdout)]
+    clusters = {row["question_id"]: group for row, group in zip(rows, shared_sessions(rows), strict=True)}
+    scores = {item["id"]: item for item in details}
+    development = {p[0]["question_id"] for p in dev}
+    pilot = {p[0]["question_id"] for p in sample60(holdout)}
+    candidates = {p[0]["question_id"] for p in holdout}
+
+    def counts(sample, seen):
+        blocked = {clusters[q] for q in seen}
+        retained = {q for q in sample if clusters[q] not in blocked}
+        return dict(excluded_questions=len(sample) - len(retained),
+                    excluded_clusters=len({clusters[q] for q in sample} & blocked),
+                    retained_questions=len(retained),
+                    retained_clusters=len({clusters[q] for q in retained}),
+                    first_hits={name: sum(scores[q][name]["first"] == 1 for q in retained)
+                                for name in ARMS})
+
+    return dict(holdout=counts(candidates, development),
+                remaining=counts(candidates - pilot, development | pilot))
 
 
 def _paired(pairs):
@@ -181,7 +204,7 @@ def main():
     parser.add_argument("--run", type=Path, required=True, help="Historical run containing questions/*/answer-evidence.json")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--local-reader", choices=["sample", "remaining"],
-                        help="Also read and grade the 60-question sample or its disjoint complement on loopback")
+                        help="Also read and grade the 60-question sample or the remaining question IDs on loopback")
     parser.add_argument("--ranking-only", action="store_true", help="Use the same original reader hints in all arms")
     parser.add_argument("--reindex", action="store_true", help="Also run real BM25 search and answer selection on the held-out facts")
     args = parser.parse_args()
@@ -198,6 +221,8 @@ def main():
             "holdout": retrieval(holdout, column, rows),
             "all": retrieval(packets, column, []),
         }
+        if label == "facts":
+            report["facts_session_audit"] = session_audit(dev, holdout, rows)
         write_json(args.out / (label + ".json"), rows)
     if args.reindex:
         orders = [_reindex(row, facts) for row, _, facts in holdout]

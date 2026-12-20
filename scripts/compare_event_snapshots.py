@@ -13,7 +13,6 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import sys
-import unicodedata
 
 import numpy as np
 
@@ -22,35 +21,9 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
 
 from scripts import oracle_snapshot as snap
 from scripts.fact_overlap import measure_overlap
+from scripts.frozen_oracle import shared_sessions
 from scripts.quantity_coverage import tally
 from systems.three_arm import mcnemar_exact_p
-
-
-def shared_sessions(rows):
-    """Cluster transitively by original session ID or normalized transcript."""
-    parent = list(range(len(rows)))
-    seen = {}
-
-    def find(i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    for i, row in enumerate(rows):
-        histories = row["haystack_sessions"]
-        ids = row.get("haystack_session_ids")
-        if ids is not None and len(ids) != len(histories):
-            raise ValueError("Inconsistent session metadata")
-        for j, turns in enumerate(histories):
-            text = " ".join(t["role"] + " " + t["content"] for t in turns)
-            normalized = " ".join(unicodedata.normalize("NFKC", text).casefold().split())
-            keys = [("content", snap.digest(normalized.encode()))] if normalized else []
-            if ids is not None and ids[j]:
-                keys.append(("id", ids[j]))
-            for key in keys:
-                parent[find(i)] = find(seen.setdefault(key, i))
-    return [find(i) for i in range(len(rows))]
 
 
 def paired_scores(pairs):
