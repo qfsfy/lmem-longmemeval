@@ -7,7 +7,7 @@ import unicodedata
 from dataclasses import dataclass, replace
 
 from lmem.memory.input_pipeline import _token_units, estimate_tokens
-from lmem.memory.events import requested_items as _requested_items
+from lmem.memory.events import _ORDINALS, requested_items as _requested_items
 from lmem.textutils import tokenize
 
 EVIDENCE_VERSION = "bounded-evidence-v3"
@@ -46,30 +46,53 @@ class _Choice:
     title: str
 
 
-_TIME_UNIT = re.compile(r"\s*(?:月|周|星期|礼拜|季度|学期|工作日|交易日|小时|钟头|年|节假日)")
+_TIME_UNIT = re.compile(r"\s*(?:(?:自然|工作|交易)\s*[年月周日]|[年月周]|星期|礼拜|季度|学期|小时|钟头|节假日)")
+_NUMBER = r"[\d一二三四五六七八九十]+"
+_ZH_ORDINAL = rf"(?:第\s*{_NUMBER}|最后\s*一)"
+_ZH_POSITIONS = re.compile(
+    rf"({_ZH_ORDINAL}(?:\s*(?:或者|[和或与及、,/])\s*(?:{_ZH_ORDINAL}|{_NUMBER}))*)\s*([项条个种款组組])")
+_EN_ORDINAL = r"\b(?:" + "|".join(_ORDINALS) + r"|last|\d{1,3}(?:st|nd|rd|th))\b"
+_EN_SERIES = re.compile(
+    rf"({_EN_ORDINAL}(?:\s*(?:(?:,\s*)?(?:and|or)\b|[,&/])\s*(?:the\s+)?{_EN_ORDINAL})+)\s+(\w+)", re.I)
 
 
 def _position_text(text: str) -> str:
     """Normalize read-side typography without broadening the write grammar."""
     from lmem.memory.event_dates import calendar_number
 
-    def compact(match):
-        number, unit = match.groups()
-        # In 第一个月 the classifier belongs to the time expression.
-        if unit == "个" and _TIME_UNIT.match(match.string, match.end()):
-            return " "
-        if not number:
-            return "最后一" + unit
+    def ordinal(number):
+        if number.startswith("最后"):
+            return "最后一"
         if len(number) > 3:
-            return "第0" + unit
+            return "第0"
         try:
             n = int(number) if number.isdecimal() else calendar_number(number)
         except ValueError:
             n = 0
-        return f"第{n}{unit}"
+        return f"第{n}"
 
-    return re.sub(r"(?:第\s*([\d一二三四五六七八九十]+)|最后\s*一)\s*([项条个种款])",
-                  compact, unicodedata.normalize("NFKC", text))
+    # Expand a shared classifier before resolving positions. Several options
+    # can be protected together, but several groups do not identify one list.
+    def chinese(match):
+        words, unit = match.groups()
+        if unit == "个" and _TIME_UNIT.match(match.string, match.end()):
+            return " "
+        numbers = re.findall(r"最后\s*一|" + _NUMBER, words)
+        if unit in "组組":
+            return "第0组" if len(numbers) > 1 else match[0]
+        return "".join(ordinal(number) + unit for number in numbers)
+
+    def english(match):
+        words, noun = match.groups()
+        noun = "entry" if noun.casefold() == "entries" else noun.casefold().removesuffix("s")
+        if noun in {"group", "section"}:
+            return "group 0"
+        if not _requested_items("first " + noun, 1):
+            return match[0]
+        return " ".join(word + " option" for word in re.findall(_EN_ORDINAL, words, re.I))
+
+    text = _ZH_POSITIONS.sub(chinese, unicodedata.normalize("NFKC", text))
+    return _EN_SERIES.sub(english, text)
 
 
 def _original_positions(card, question) -> tuple[_Choice, ...] | None:
@@ -113,6 +136,49 @@ def _original_positions(card, question) -> tuple[_Choice, ...] | None:
             title = frame.items[index][start:end]
             targets.append(_Choice(index, g if len(frame.layout) > 1 else None, n, title))
     return tuple(targets)
+
+
+_RECENT_LIST = re.compile(r"\byou just (?:recommended|suggested|listed|gave)\b", re.I)
+_CROSS_REPLY = re.compile(
+    r"\b(?:both|two|earlier|previous|older|other|last)\s+(?:lists?|replies|responses?|turns?)\b"
+    r"|上次|上(?:一)?(?:轮|份|个)清单|两(?:份|次|个)清单|之前的(?:清单|列表|回答)", re.I)
+_COMPARE = re.compile(r"\b(?:compar\w*|versus|vs|differ\w*|between|both)\b|对比|比较|区别|差异|分别", re.I)
+
+
+def numbered_reference(question, *, host=False, scoped_history=False):
+    """Only explicit list references need the pre-ranking visibility set."""
+    from lmem.memory.memory_types import refers_to_working_memory
+
+    recent = refers_to_working_memory(question) or bool(_RECENT_LIST.search(question))
+    compare = bool(_CROSS_REPLY.search(question) and _COMPARE.search(question))
+    if (recent or compare or host or scoped_history) and _requested_items(_position_text(question), 1):
+        return "compare" if compare else "recent" if recent else "lookup"
+    return ""
+
+
+def bind_numbered_replies(store, cards, question, conversation_id, cutoff, reference, visible_ids):
+    """Restrict a recent reference before a gap or the budget can hide its source."""
+    from lmem.memory.fact_context import select_reply_cards
+    from lmem.memory.timebase import today_iso
+
+    if not reference:
+        return cards, False
+    compare = reference == "compare"
+    lists = [c for c in cards if c.is_assistant_statement and c.event and c.event.items]
+    if not any(c.event.layout or c.event.group for c in lists):
+        return cards, False
+    folded = question.casefold()
+    named = [c for c in lists if c.event.focus.casefold() in folded]
+    candidates = named or lists
+    selected = select_reply_cards(store, candidates, conversation_id, cutoff or today_iso(), visible_ids,
+                                  compare=compare, recent=reference == "recent")
+    if compare and len({c.event.focus.casefold() for c in selected}) != 1:
+        return [], True
+    turns = {(c.session_id, c.turn_start) for c in selected}
+    # Only an already permitted excerpt of the same reply may add detail.
+    ids = {c.id for c in selected}
+    return [c for c in cards if c.id in ids or (
+        c.kind == "source_excerpt" and (c.session_id, c.turn_start) in turns)], compare
 
 
 def option_hint(card, question: str) -> str:

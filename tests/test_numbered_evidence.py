@@ -62,6 +62,7 @@ def test_original_numbering_beats_summary_order(question, slot):
 
 @pytest.mark.parametrize("question", [
     "第十二个月你推荐了什么？", "第一个星期有哪几家？", "最后一个周末的价格呢？",
+    "第十二个自然月能用吗？", "第一和第二个自然周呢？",
     "离开后的第 3 个工作日还有座位吗？", "第二个小时的价格呢？", "What was the price in the first month?",
 ])
 def test_time_units_do_not_refer_to_list_positions(question):
@@ -77,6 +78,33 @@ def test_time_and_option_can_coexist_without_protecting_a_second_item():
     assert selected == [projection(card, 0)]
     line, = evidence_lines(selected, question=question)
     assert 'original option 2="Beta Mall"' in line and "Alfa Park" not in line
+
+
+@pytest.mark.parametrize("question", [
+    "第一项适合哪个年龄组？", "你推荐的第一项包含小组课吗？", "第一项包不包括第二个自然月？",
+    "How much was the first option for a group of four?",
+    "Does the first option include the group discount?",
+])
+def test_descriptive_nouns_do_not_change_the_requested_position(question):
+    from systems.evidence import host_fact
+
+    card = reversed_list()
+    assert budget_evidence([card], question, per_card_tokens=87)[0] == [projection(card, 1)]
+    assert host_fact(card, question).startswith('[original option 1="Alfa Park"] ')
+
+
+@pytest.mark.parametrize("question", [
+    "第一或第二项选哪个？", "第 １、２ 项价格呢？", "第一和最后一项哪个好？",
+    "Was the first or second one cheaper?", "Compare the 1st and 2nd options.",
+    "How much were the first and the last entries?",
+])
+def test_parallel_ordinals_share_the_classifier_and_keep_all_targets(question):
+    card = reversed_list()
+    assert not budget_evidence([card], question, per_card_tokens=87)[0]
+    selected, _ = budget_evidence([card], question)
+    assert selected == [card]
+    line, = evidence_lines(selected, question=question)
+    assert 'original option 1="Alfa Park"' in line and 'original option 2="Beta Mall"' in line
 
 
 def test_overflow_never_falls_back_to_an_unrequested_sibling():
@@ -140,6 +168,8 @@ def grouped():
 
 @pytest.mark.parametrize("question,slot", [
     ("What was the last option of group 2?", 0),
+    ("What was the last option of group 2 for a group of six?", 0),
+    ("第一组的最后一项适合哪个年龄组？", 4),
     ("What is the first entry in the second section?", 1),
     ("第一组的最后一个是什么？", 4),
     ("第２组第二项的条件是什么？", 3),
@@ -201,6 +231,11 @@ def test_exact_total_includes_dates_citations_and_newlines(leading, superseded):
     "What was the first one in the 12nd group?", "What was the second one from group Z?",
     "What was the first option from group 1 or group 2?", "第十三组的第二个是什么？",
     "What was the first option from group 1 or group Z?", "第一组或第十五组的第二项是什么？",
+    "第一或第二组的第一项是什么？", "第1、2组的第一项是什么？",
+    "What was the first option in the first or second group?",
+    "What were the first and last options in the 1st and 2nd groups?",
+    "What was the first option in the eleventh group?", "第一和第十项总价多少？",
+    "What about the 1st and 2st items?", "Were the first and 8th options equally expensive?",
     "What was the first option from group 1 or 2?", "第 0 项是什么？", "第十二项是什么？",
     "第 1 组第十二项是什么？",
 ])
