@@ -3,6 +3,7 @@ from datetime import date, timedelta
 
 import pytest
 
+from scripts import benchmark_event_dates
 from lmem.memory.events import EventFrame, anchored_time, event_time, retain_relative_week
 from scripts.benchmark_event_dates import measure
 
@@ -116,3 +117,32 @@ def test_calendar_probe_counts_ambiguous_duplicate_and_incomplete_data_separatel
     assert counts["results"] == 5 and counts["duplicates"] == counts["excluded"] == 1
     assert counts["unambiguous"] == 2 and counts["correct_day"] == counts["unknown"] == 1
     assert counts["ambiguous"] == 1 and counts["ambiguous_specific_day"] == 0
+
+
+def test_weekday_probe_checks_all_forms_on_both_sides_of_leap_day():
+    days = (date(2024, 2, 26) + timedelta(days=i) for i in range(7))
+    report = benchmark_event_dates.measure_weekdays(days)
+    assert set(report) == {"standard", "parenthetical"}
+    for groups in report.values():
+        assert set(groups) == {"consistent", "conflict"}
+        for counts in groups.values():
+            assert dict(counts) == {"cases": 56, "complete_errors": 0, "omitted_errors": 0, "proposed_errors": 0}
+
+
+def test_weekday_probe_detects_blind_acceptance_of_a_suggested_date(monkeypatch):
+    def trust_suggestion(event, reference, text, action, proposed, **kwargs):
+        return event, proposed
+
+    monkeypatch.setattr(benchmark_event_dates, "reconcile_event", trust_suggestion)
+    report = benchmark_event_dates.measure_weekdays([date(2026, 1, 1)])
+    for groups in report.values():
+        assert groups["consistent"]["omitted_errors"] == groups["conflict"]["proposed_errors"] == 8
+        assert groups["consistent"]["proposed_errors"] == groups["conflict"]["omitted_errors"] == 0
+
+
+@pytest.mark.parametrize("options", [[], ["--weekday-year", "999"], ["--weekday-year", "10000"]])
+def test_calendar_probe_rejects_missing_input_or_invalid_year(monkeypatch, options):
+    monkeypatch.setattr("sys.argv", ["benchmark_event_dates.py", *options])
+    with pytest.raises(SystemExit) as exc:
+        benchmark_event_dates.main()
+    assert exc.value.code == 2
