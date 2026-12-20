@@ -317,7 +317,7 @@ class OpenAICompatBackend(BaseBackend):
                     if code is None:
                         raise
                     detail = redact_detail(str(exc), model_cfg.api_key() or "")
-                    if code not in (400, 422) or not _adapt_chat_request(kwargs, detail):
+                    if code not in (400, 422) or not _adapt_chat_request(kwargs, detail, exc):
                         raise ProtocolStatusError(code, detail) from None
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
@@ -370,9 +370,16 @@ def _may_reject_json_mode(detail: str) -> bool:
         r"密钥|鉴权|模型不存在|无效模型", detail, flags=re.I)
 
 
-def _adapt_chat_request(kwargs: dict, detail: str) -> bool:
+def _adapt_chat_request(kwargs: dict, detail: str, error: Exception) -> bool:
     """Negotiation only removes each compatibility option once."""
-    detail = detail.lower()
+    # SDKs may show just the message in str(error). Use structured fields
+    # for classification only, never append them to the public diagnostic.
+    fields = []
+    for name in ("code", "type", "param"):
+        value = getattr(error, name, None)
+        if isinstance(value, (str, int)):
+            fields.append(f"{name}={str(value)[:128]}")
+    detail = " ".join([*fields, detail]).lower()
     if not _may_reject_json_mode(detail):
         return False
     changed = False
