@@ -229,6 +229,22 @@ def _latest_assistant_turn(conn, params):
         " ORDER BY r.date DESC,r.rowid DESC LIMIT 1", params).fetchone()
 
 
+def latest_reply_key(store, session: Session) -> tuple[str, str, int] | None:
+    """Identify the actual last reply before filtering. Never skip a hidden reply."""
+    with store.read_snapshot():
+        conn = store.conn
+        horizon = capture_horizon(conn, session)
+        last = _latest_assistant_turn(conn, (session.conversation_id, session.session_id,
+                                             session.date, horizon, horizon))
+        if not last:
+            return None
+        row, turn = last
+        return conn.execute(
+            "SELECT session_id,revision_id,? FROM source_revisions r WHERE rowid=?"
+            " AND NOT EXISTS (SELECT 1 FROM source_forget_barriers b"
+            " WHERE b.message_id=json_extract(r.message_ids,?))", (turn, row, f"$[{turn}]")).fetchone()
+
+
 def short_user_followup(session: Session, *, numbered: bool = False) -> bool:
     from .events import _POSITION
 

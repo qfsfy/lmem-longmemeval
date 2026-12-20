@@ -612,13 +612,10 @@ def _bind_choice(session, item, context):
     return atom
 
 
-def _choice_digest(pair: tuple[str, str] | None) -> str:
+def _choice_digest(pair: tuple[str, str] | tuple[str, str, int] | None) -> str:
     # Bind both the card ID and the exact, already validated projection.
     # A later revision can keep an ID while replacing its list.
     return hashlib.sha256(json.dumps(pair, ensure_ascii=False).encode()).hexdigest()
-
-
-_NO_SELECTION = _choice_digest(None)
 
 
 @dataclass(frozen=True)
@@ -627,6 +624,7 @@ class _VerifiedChoice:
     digest: str
     ordinal: str
     claim: dict | None
+    reply: tuple[str, str, int] | None = None
 
     def reconcile(self, atom: dict) -> dict:
         """Only resolve a bare ordinal or a name from this exact list."""
@@ -660,7 +658,7 @@ class _VerifiedChoice:
 
 def _verified_choice(store, session: Session, facts=None) -> _VerifiedChoice | None:
     """Use only a complete, positive choice that the publication rules can resolve."""
-    from lmem.memory.fact_context import followup_facts
+    from lmem.memory.fact_context import followup_facts, latest_reply_key
 
     for item in rule_facts(session):
         if not _direct_choice(session, item):
@@ -668,9 +666,10 @@ def _verified_choice(store, session: Session, facts=None) -> _VerifiedChoice | N
         claim = _bind_choice(session, item, followup_facts(store, session) if facts is None else facts)
         if claim and len(claim["_fact_dependencies"]) == 1:
             return _VerifiedChoice(_choice_digest(claim["_fact_dependencies"][0]), item.card.value, claim)
-        # A gap is also a decision. Purging this list must not uncover a
-        # complete, older list and make that one eligible on replay.
-        return _VerifiedChoice(_NO_SELECTION, item.card.value, None)
+        # Two incomplete lists can have the same gap. Only the original
+        # revision and assistant turn may provide its missing detail.
+        reply = latest_reply_key(store, session)
+        return _VerifiedChoice(_choice_digest(reply), item.card.value, None, reply)
     return None
 
 
@@ -1452,20 +1451,18 @@ class AtomStore:
         choice = None
         if self.guard_updates and not self.derived_only and short_user_followup(session, numbered=True):
             choice = self.sources.choice_digest(session)
-            if choice is None and not retry:
-                match = _verified_choice(self.store, session)
-                choice = match.digest if match else None
-            # An unresolved position may still need the original context.
-            # If its target changed, do not send that new context on replay.
-            if choice and (choice != _NO_SELECTION or not self.choice_is_current(session)):
-                return replace(session, context=[], context_spans=[]), choice
+            if choice or not retry:
+                plain = replace(session, context=[], context_spans=[])
+                match = _verified_choice(self.store, plain if choice else session)
+                if match and match.reply and (not choice or choice == match.digest):
+                    spans = self.sources.context_for(plain, reply=match.reply)
+                    return replace(plain, context_spans=spans), match.digest
+                if choice or match:
+                    return plain, choice or match.digest
         return replace(session, context_spans=self.sources.context_for(session)), choice
 
-    def choice_is_current(self, session: Session, facts=None) -> bool:
+    def checked_choice(self, session: Session, facts=None) -> tuple[bool, _VerifiedChoice | None]:
         """A missing choice must not fall through to an older list or a bare ordinal."""
-        return self._check_choice(session, facts)[0]
-
-    def _check_choice(self, session: Session, facts=None) -> tuple[bool, _VerifiedChoice | None]:
         from lmem.memory.fact_context import short_user_followup
 
         if not session.conversation_id or not short_user_followup(session, numbered=True):
@@ -1476,6 +1473,9 @@ class AtomStore:
         plain = replace(session, context=[], context_spans=[])
         match = _verified_choice(self.store, plain, facts)
         if not match or match.digest != choice:
+            return False, None
+        if (not match.claim and self.sources.retention_minutes != 0
+                and (not match.reply or not self.sources.reply_retained(session, match.reply))):
             return False, None
         return True, match
 
@@ -1527,7 +1527,7 @@ class AtomStore:
             self.sources.capture(session, contextual_episodes(session), record_attempts=False)
         stats = AtomApplyStats()
         if self.guard_updates:
-            current, choice = self._check_choice(session)
+            current, choice = self.checked_choice(session)
             if not current:
                 stats.atoms_withdrawn = len(atom_dicts)
                 stats.choice_unavailable = True

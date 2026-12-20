@@ -522,18 +522,28 @@ class InteractiveMemory:
         """Use the same update and evidence policies for foreground, backup and replay."""
         # A saved conversation may outlive every message in its source buffer.
         # Do not supplement a live overlap with a second copy of its facts.
-        facts = ()
+        facts = None
         if session.conversation_id and not session.context_spans and not session.context:
             from lmem.memory.fact_context import followup_facts
             facts = followup_facts(self.store, session)
-            if not self.atoms.choice_is_current(session, facts):
+        current, choice = self.atoms.checked_choice(session, facts)
+        if not current:
+            return ExtractionResult([], "valid_empty", {})
+        if choice and not choice.claim and not choice.reply:
+            facts = ()  # Never supply a different list when the selected entry is missing.
+        if episodes is None and session.context_spans:
+            refreshed = self.sources.refresh_context(session)
+            if refreshed is None:
                 return ExtractionResult([], "valid_empty", {})
+            session = replace(session, context_spans=refreshed)
+        # A pinned choice can only use the selected reply. A model-requested
+        # second lookup must not substitute another list for a missing entry.
         return extract_atoms_with_status(
             backend, config, session, fast_fail=True, retry_empty=False,
-            fact_context=facts, detailed_events=self.detailed_events, repair_replies=self.repair_replies,
-            context_lookup=self._lookup_update_history,
-            update_slot_lookup=self._lookup_update_slot if self.semantic_updates else None,
-            prior_states=self._prior_states if self.contrastive_updates else None,
+            fact_context=facts or (), detailed_events=self.detailed_events, repair_replies=self.repair_replies,
+            context_lookup=None if choice else self._lookup_update_history,
+            update_slot_lookup=self._lookup_update_slot if self.semantic_updates and not choice else None,
+            prior_states=self._prior_states if self.contrastive_updates and not choice else None,
             on_episode=capture_episode, episodes=episodes)
 
     def _extract_via_fallback(self, session):

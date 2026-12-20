@@ -870,10 +870,40 @@ class SourceRepository:
                 used += size
         return out
 
-    def context_for(self, session: Session) -> list[SourceSpan]:
+    def reply_retained(self, session: Session, reply: tuple[str, str, int]) -> bool:
+        """Check the selected turn's deadline without reading its body again."""
+        with self.store._lock:
+            return bool(session.context_spans) and all(
+                (span.session_id, span.revision_id, span.turn_index) == reply
+                and not retention.expired(self.store.conn, span.message_id, time.time())
+                for span in session.context_spans)
+
+    def refresh_context(self, session: Session) -> list[SourceSpan] | None:
+        """Reopen precisely the original context before a backup model request."""
+        refreshed = []
+        with self._extraction_filter(session) as blocked:
+            for span in session.context_spans:
+                row = self.store.conn.execute(
+                    "SELECT m.message_id,m.session_id,m.date,m.turn_index,m.content"
+                    " FROM source_messages m JOIN source_heads h USING(session_id)"
+                    " JOIN source_revisions r USING(session_id,revision_id)"
+                    " WHERE h.revision_id=? AND m.message_id=? AND m.session_id=? AND m.turn_index=?"
+                    " AND json_extract(r.message_ids,'$['||m.turn_index||']')=m.message_id",
+                    (span.revision_id, span.message_id, span.session_id, span.turn_index)).fetchone()
+                if not row or blocked(*row) or row[4][span.start:span.end] != span.text:
+                    return None
+                refreshed.append(replace(span, text=row[4][span.start:span.end]))
+        return refreshed
+
+    def context_for(self, session: Session, *, reply: tuple[str, str, int] | None = None) -> list[SourceSpan]:
         if self.derived_only or self.retention_minutes == 0 or not session.conversation_id:
             return []
         with self._extraction_filter(session) as blocked:
+            if reply:
+                sid, revision, turn = reply
+                found = self._read_revision_spans(sid, blocked, revision_id=revision,
+                                                  as_of=session.date, max_chars=4000)
+                return [span for span in found if span.turn_index == turn]
             # Retrying an older write must not see a later same-day reply,
             # including one that was marked pending or subsequently backdated.
             horizon = capture_horizon(self.store.conn, session)

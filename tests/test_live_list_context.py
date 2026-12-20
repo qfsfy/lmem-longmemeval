@@ -1,6 +1,7 @@
 """A verified choice cannot depend on how long a transcript is kept."""
 
 from dataclasses import replace
+import re
 import sqlite3
 
 import pytest
@@ -187,6 +188,121 @@ def seed_lists(m, *, missing=False):
     assert {c.event.section_labels[0][1] for c in m.store.all_cards()} == {
         None if missing else "Lakewood", "Riverside"
     }
+
+
+def seed_incomplete_lists(m):
+    for sid, day, name in (("older", "2028-02-24", "Riverside"), ("places", PRIOR.date, "Lakewood")):
+        m.backend = Digest((ITEMS[0], "Pine Cove"))
+        m.ingest_session(replace(PRIOR, session_id=sid, date=day,
+                                 turns=[Turn("assistant", LIST.replace("Lakewood", name))]))
+
+
+class QuoteList(Digest):
+    """Cite the actual second name from the last available source, without inventing a handle."""
+
+    def complete(self, **kwargs):
+        self.prompts.append(kwargs["user"])
+        matches = re.findall(r"context=(span-\w+)[^\n]*\n[^\[]*?2\. \*\*(\w+)\*\*", kwargs["user"])
+        atoms = []
+        if matches:
+            sid, name = matches[-1]
+            atoms.append(dict(kind="event", predicate="booked", object=name, date="", importance=.8,
+                              quote="I booked the second option",
+                              supporting_quotes=[dict(source_id=sid, quote=name)]))
+        data = kwargs["schema"](atoms=atoms)
+        return Completion(data=data, text=data.model_dump_json())
+
+
+@pytest.mark.parametrize("change", ["unchanged", "purge", "forget", "replace", "expire"])
+def test_incomplete_lists_never_redirect_on_replay(tmp_path, change):
+    db = tmp_path / "incomplete.db"
+    turn = follow("I booked the second option.")
+    with open_memory(db, 30) as m:
+        seed_incomplete_lists(m)
+        m.ingest_session(turn)
+        parent, = [c for c in m.store.all_cards() if c.session_id == "places"]
+        if change == "purge":
+            m.sources.purge_session("places", preview=False)
+        elif change == "forget":
+            m.store.apply_forget("hide", [parent.id], [], turn.date)
+        elif change == "replace":
+            m.capture_source_session(replace(PRIOR, turns=[Turn("assistant", LIST.replace("Lakewood", "Bayview"))]))
+        elif change == "expire":
+            with m.store.write_connection():
+                m.store.conn.execute("UPDATE archive.source_retention SET expires_at=0 WHERE item_id IN "
+                                     "(SELECT message_id FROM source_messages WHERE session_id='places')")
+    with open_memory(db, 30) as m:
+        m.backend = QuoteList()
+        m.ingest_session(turn)
+        names = {c.value for c in m.store.all_cards() if c.session_id == "order"}
+        assert not names.intersection({"Riverside", "Bayview"})
+        assert ("Lakewood" in names) == (change == "unchanged")
+        assert all("Riverside" not in prompt and "Bayview" not in prompt for prompt in m.backend.prompts)
+
+
+def test_no_old_list_when_latest_reply_already_forgotten():
+    with open_memory(":memory:", 30, (ITEMS[0], "Riverside, Pine Cove")) as m:
+        seed_lists(m)
+        parent, = [c for c in m.store.all_cards() if c.session_id == "places"]
+        m.store.apply_forget("hide", [parent.id], [], "2028-03-01")
+        m.backend = QuoteList()
+        m.ingest_session(follow("I booked the second option."))
+        assert not [c for c in m.store.all_cards() if c.session_id == "order"]
+        assert not m.backend.prompts
+
+
+def test_expired_incomplete_reply_cannot_publish_an_uncited_name():
+    with open_memory(":memory:", 30) as m:
+        seed_incomplete_lists(m)
+        text = "I booked the second option."
+
+        class Expire(Selection):
+            def complete(self, **kwargs):
+                with m.store.write_connection():
+                    m.store.conn.execute("UPDATE archive.source_retention SET expires_at=0 WHERE item_id IN "
+                                         "(SELECT message_id FROM source_messages WHERE session_id='places')")
+                return super().complete(**kwargs)
+
+        m.backend = Expire(text, "Lakewood")
+        report = m.ingest_session(follow(text))
+        assert "Lakewood" in m.backend.prompts[0]
+        assert report["atoms_withdrawn"] == 1 and not report["cards_added"]
+
+
+@pytest.mark.parametrize("text", ["I booked the second option.", "What was near the station?"])
+@pytest.mark.parametrize("forget", [False, True])
+def test_backup_refreshes_original_context_after_timeout(tmp_path, monkeypatch, text, forget):
+    db = tmp_path / "timeout.db"
+    with open_memory(db, 30) as m:
+        seed_incomplete_lists(m)
+        parent, = [c for c in m.store.all_cards() if c.session_id == "places"]
+    with worker(db, Interrupted()) as m:
+        if forget:
+            m.backend.interrupt = lambda: m.store.apply_forget("hide", [parent.id], [], "2028-03-01")
+        backup = QuoteList()
+        monkeypatch.setattr(m, "_fallback_cfg", lambda: ModelConfig(name="local-backup"))
+        monkeypatch.setattr(m, "_fallback_backend", lambda cfg: backup)
+        m.ingest_session(follow(text))
+        assert "Lakewood" in m.backend.prompts[0]
+        if forget:
+            assert all("Lakewood" not in prompt and "Riverside" not in prompt for prompt in backup.prompts)
+        else:
+            assert backup.prompts == m.backend.prompts
+
+
+def test_retry_cannot_lift_an_older_incomplete_list(tmp_path):
+    db = tmp_path / "recovery.db"
+    with open_memory(db, 30) as m:
+        seed_incomplete_lists(m)
+    with worker(db, Interrupted()) as m:
+        m.ingest_session(follow("I booked the second option."))
+        m.sources.purge_session("places", preview=False)
+        with m.store.write_connection():
+            assert m.store.conn.execute("UPDATE source_retries SET ready_at=0").rowcount == 1
+    with worker(db, QuoteList()) as m:
+        assert m._recover_one()
+        assert not m.backend.prompts
+        assert not any(c.value == "Riverside" for c in m.store.all_cards())
 
 
 @pytest.mark.parametrize("minutes", [0, 30, None])
