@@ -14,7 +14,8 @@ import unicodedata
 
 from .event_dates import (CLOCK, DAY_PATTERNS, JOINED_DAY, MONTH_END, MONTH_PATTERNS, PARTIAL_DAY,
                           PERIOD, PERIOD_RANGE, WEEK_PHRASE, absolute_day, absolute_month, calendar_number,
-                          date_in_period, numeric_stamp, qualified_clock, weekday_shift)
+                          date_in_period, numeric_stamp, paired_weekday, qualified_clock, weekday_commas,
+                          weekday_shift)
 from .fact_relations import DATE_PREFIX, MONTH_NAMES
 from .timebase import parse_day
 
@@ -437,11 +438,14 @@ def _at_quote(text: str, quote: str) -> str:
     # following event. Other clauses must not lend their dates to this one.
     sentence = left
     example = text[max(0, left - 4):left].lower() in {"e.g.", "i.e."}
+    date_commas = weekday_commas(text, left)
     for boundary in _CLAUSE.finditer(text, left):
         if boundary["coord"] and not (_MARKER.search(text, left, boundary.start())
                                       and _MARKER.search(text, boundary.end())):
             continue  # A coordinated subject can share a single occurrence.
         if boundary[0] in {",", "，"}:
+            if boundary.start() in date_commas:
+                continue
             prefix = text[left:boundary.start()].strip()
             # A leading clock can date the first predicate, not a second
             # action or the owner of a relative clause further in the text.
@@ -476,6 +480,33 @@ def _qualified(text: str, start: int, end: int) -> bool:
                             r"[以之]?[前后]|左右|上下|的|那[笔场天次份个张件批])", text[end:]))
 
 
+def _blocked_weekday(clause: str, anchor: str) -> bool:
+    """Check the complete pair even if the model selected only the date."""
+    pair, conflict = paired_weekday(clause)
+    if not pair:
+        return False
+    before = clause[:pair.start()]
+    if (conflict or _qualified(clause, *pair.span()) or PERIOD_RANGE.match(clause, pair.end())
+            or re.search(r"\bof\s+$|\b(?:by|until)\s+", before)
+            or (before.strip() and _INITIAL_SUBJECT.match(clause, pair.end()))):
+        return True
+    # Joining a weekday to a date across a comma can join two predicates.
+    # After an action accept a direct date, or an explicit date preposition
+    # after its object. Only a clock may extend this terminal timestamp.
+    pos = clause.find(anchor)
+    if anchor and before.strip() and 0 <= pos < pair.start():
+        # A whole-clause quote may start with the subject of a pre-verbal date.
+        if pos + len(anchor) > pair.start() and (
+                before.rstrip().endswith(("于", "在")) or _INITIAL_SUBJECT.fullmatch(before)):
+            return False
+        gap = before[pos + len(anchor):].strip()
+        if gap and not (pair[0].startswith("on ") or gap.endswith(("于", "在"))):
+            return True
+        tail = clause[pair.end():].strip(" \t.。!?！？;；")
+        return bool(tail and not CLOCK.fullmatch(_clock_notation(tail)))
+    return False
+
+
 def anchored_time(frame: EventFrame, reported: str, evidence: str, quote: str = "") -> str:
     """Resolve an explicitly selected, literal deictic expression, if unambiguous.
 
@@ -495,7 +526,7 @@ def anchored_time(frame: EventFrame, reported: str, evidence: str, quote: str = 
     text = _calendar_text(evidence)
     anchor = _calendar_text(quote)
     clause = _at_quote(text, anchor)
-    if not clause or (anchor and len(_markers(clause)) > 1):
+    if not clause or (anchor and len(_markers(clause)) > 1) or _blocked_weekday(clause, anchor):
         return ""
     # A bare 'yesterday' inside 'the day before yesterday' or a clipped
     # '2 days ago' inside '12 days ago' is not the same reference.
@@ -791,8 +822,9 @@ def event_time(frame: EventFrame, reported: str, evidence: str, quote: str, prop
         return when
     if not frame.when and any(a.role.casefold() in _WHEN for a in frame.arguments):
         return ""  # Conflicting occurrence arguments.
-    clause = _at_quote(_calendar_text(evidence), _calendar_text(quote))
-    if not clause:
+    anchor = _calendar_text(quote)
+    clause = _at_quote(_calendar_text(evidence), anchor)
+    if not clause or _blocked_weekday(clause, anchor):
         return ""
     phrase = _calendar_text(frame.when)
     if phrase:
@@ -802,13 +834,13 @@ def event_time(frame: EventFrame, reported: str, evidence: str, quote: str, prop
             return ""
         if _INDIRECT.search(phrase):
             return ""
-    local = _local_time(clause, _calendar_text(quote), reported)
+    local = _local_time(clause, anchor, reported)
     if local and (not phrase or local == proposed or (
-            not proposed and len(local) == 10 and _combined_stamp(phrase, clause, _calendar_text(quote)))):
+            not proposed and len(local) == 10 and _combined_stamp(phrase, clause, anchor))):
         return local
     if proposed and any(PERIOD.fullmatch(m[0]) for m in _markers(clause)):
         return ""  # Do not rescue an impossible day using another year.
-    if proposed and _supports_precision(clause, proposed, _calendar_text(quote) if not phrase else "") and (
+    if proposed and _supports_precision(clause, proposed, anchor if not phrase else "") and (
             not _INDIRECT.search(clause) or phrase and phrase in clause and _supports_precision(phrase, proposed)):
         return proposed
     return ""
@@ -910,8 +942,10 @@ def reconcile_event(frame: EventFrame, reported: str, evidence: str, quote: str,
     label = _calendar_text(frame.when)
     claimed = anchored_time(frame, reported, label) if label else ""
     if linked or len(claimed) == 10:
-        clause = _at_quote(_calendar_text(evidence), _calendar_text(quote))
         anchor = _calendar_text(quote)
+        clause = _at_quote(_calendar_text(evidence), anchor)
+        if _blocked_weekday(clause, anchor):
+            return frame, ""
         actual = _local_time(clause, anchor, reported, correcting=True)
         # A link can identify an object while the NEW turn dates the action.
         # Override contextual time only on an independently supported day,

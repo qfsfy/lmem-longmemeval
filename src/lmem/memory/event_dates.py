@@ -36,6 +36,19 @@ _NAMED_MONTH_ZH = re.compile(rf"([0-9零〇一二三四五六七八九]{{4}})年
 _YEAR_FIRST = re.compile(r"([0-9]{4})([-/.])([0-9]{1,2})\2([0-9]{1,2})")
 _YEAR_LAST = re.compile(r"([0-9]{1,2})([-/])([0-9]{1,2})\2([0-9]{4})")
 
+# An adjacent weekday is independent evidence for a complete date. Never
+# use a weekday to choose between two plausible numeric date conventions.
+_ZH_WEEK_LABEL = r"(?:周|星期|礼拜)[一二三四五六日天]"
+_WEEK_LABEL = re.compile(rf"(?:{_WEEKDAY}|{_ZH_WEEK_LABEL})", re.I)
+_COMPLETE_DAY = (rf"(?:{_NAMED.pattern}|{_NAMED_ZH.pattern}|\d{{4}}[-/.]\d\d?[-/.]\d\d?"
+                 r"|\d\d?[-/]\d\d?[-/]\d{4})")
+_WEEKDAY_DATE = re.compile(
+    rf"(?<![a-z0-9])(?:on )?(?:{_WEEK_LABEL.pattern}(?![a-z])[ \t]*(?:,[ \t]*)?"
+    rf"(?:{_COMPLETE_DAY}|\([ \t]*{_COMPLETE_DAY}[ \t]*\))"
+    rf"|{_COMPLETE_DAY}[ \t]*(?:\([ \t]*{_WEEK_LABEL.pattern}[ \t]*\)|{_ZH_WEEK_LABEL}"
+    rf"|(?:,[ \t]*)?{_WEEK_LABEL.pattern}(?=[ \t]*(?:$|[.。!?！？,;；]))))"
+    r"(?![a-z0-9])", re.I)
+
 _RELATIVE = r"(last|this|next)"
 _MONTH_DAY = rf"(?:{_MONTH} (?:the )?{_DAY}|(?:the )?{_DAY} (?:of )?{_MONTH})"
 _DAY_IN_MONTH_ZH = re.compile(rf"(上|下|本|这)个?月({_NUM})[日号]")
@@ -181,7 +194,7 @@ def qualified_clock(value: str, clause: str, anchor: str) -> str:
 
 # The same grammar is used to find potential anchors and to resolve a selected
 # phrase. More than one anchor in the local clause usually means abstention.
-DAY_PATTERNS = (PERIOD, _WEEK_EN, _WEEK_ZH, _NAMED, _NAMED_ZH,
+DAY_PATTERNS = (PERIOD, _WEEK_EN, _WEEK_ZH, _WEEKDAY_DATE, _NAMED, _NAMED_ZH,
                 re.compile(r"(?:on )?[0-9]{1,2}[-/][0-9]{1,2}[-/][0-9]{4}"))
 MONTH_PATTERNS = (_NAMED_MONTH, _NAMED_MONTH_ZH)
 
@@ -210,6 +223,38 @@ def absolute_month(phrase: str) -> str:
 
 def absolute_day(phrase: str) -> str:
     """Parse a fully specified day. Never assume a numeric date convention."""
+    if _WEEKDAY_DATE.fullmatch(phrase):
+        day = _WEEK_LABEL.search(phrase)
+        name = day[0].casefold()
+        if name in _WEEKDAYS:
+            number = _WEEKDAYS.index(name)
+        elif re.fullmatch(_ZH_WEEK_LABEL, name):
+            number = "一二三四五六日".index(name[-1].replace("天", "日"))
+        else:
+            return ""  # Unicode case-insensitive matches need not be valid weekday names.
+        literal = (phrase[:day.start()] + phrase[day.end():]).removeprefix("on ").strip(" ,()\t")
+        resolved = _plain_day(literal)
+        return resolved if resolved and date.fromisoformat(resolved).weekday() == number else ""
+    return _plain_day(phrase)
+
+
+def weekday_commas(text: str, left: int) -> set[int]:
+    """Keep punctuation internal to a weekday/date pair inside its clause."""
+    if text.find(",", left) < 0 or not _WEEK_LABEL.search(text, left):
+        return set()
+    return {i for pair in _WEEKDAY_DATE.finditer(text, left)
+            for i in range(pair.start(), pair.end()) if text[i] == ","}
+
+
+def paired_weekday(clause: str) -> tuple[re.Match | None, bool]:
+    """A paired weekday must be unique and consistent with the absolute date."""
+    pair = _WEEKDAY_DATE.search(clause) if _WEEK_LABEL.search(clause) else None
+    conflict = bool(pair and (not absolute_day(pair[0]) or len(_WEEK_LABEL.findall(clause)) != 1
+                              or re.search(r"(?:\b(?:next|this|last)\s+|[上下本这]个?\s*)$", clause[:pair.start()])))
+    return pair, conflict
+
+
+def _plain_day(phrase: str) -> str:
     try:
         if m := _YEAR_FIRST.fullmatch(phrase.removeprefix("on ")):
             return date(int(m[1]), int(m[3]), int(m[4])).isoformat()

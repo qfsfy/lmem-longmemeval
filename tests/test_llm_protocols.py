@@ -389,22 +389,35 @@ def test_responses_reasoning_models_can_reject_temperature(endpoint):
     assert calls[1][2]["reasoning"] == {"effort": "low"}
 
 
-def test_chat_compatibility_retry_shares_operation_deadline(monkeypatch):
+@pytest.mark.parametrize(("elapsed", "exception", "budgets"), [
+    (0.005, ProtocolStatusError, [0.015, 0.010]),
+    (0.015, TimeoutError, [0.015]),
+    (0.025, TimeoutError, [0.015]),
+])
+def test_chat_compatibility_retry_shares_operation_deadline(monkeypatch, elapsed, exception, budgets):
+    # Only the simulated transport advances the request clock. Building the
+    # schema or waiting for the CI scheduler cannot consume the first attempt.
+    now = 100.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+    monkeypatch.setattr("lmem.llm.client.time", clock)
     with make_protocol_backend("openai") as backend:
         calls = []
         monkeypatch.setattr(backend, "_client", lambda cfg: None)
+
         def reject(*args, **kwargs):
-            calls.append(kwargs)
-            time.sleep(0.025)
+            nonlocal now
+            calls.append(kwargs["total_budget_s"])
+            now += elapsed
             raise ProtocolStatusError(422, "unsupported response_format")
+
         monkeypatch.setattr(backend, "_create_with_retry", reject)
-        token = operation_deadline.set(time.monotonic() + 0.015)
+        token = operation_deadline.set(now + 0.015)
         try:
-            with pytest.raises(TimeoutError, match="budget"):
+            with pytest.raises(exception, match="budget" if exception is TimeoutError else "422"):
                 backend.complete(task="test", model_cfg=ModelConfig(), schema=Answer, fast_fail=True)
         finally:
             operation_deadline.reset(token)
-        assert len(calls) == 1
+        assert calls == pytest.approx(budgets)
 
 
 @pytest.mark.parametrize("effort", [None, "high"])
