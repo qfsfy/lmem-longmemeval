@@ -186,6 +186,7 @@ class _TwoWrites(MockBackend):
         self.requests = []
         self.before_reply = None
         self.handles = ["T0", "F0"]
+        self.supporting_quotes = []
         self.anchor = "four days"
         self.kind = "event"
 
@@ -198,7 +199,7 @@ class _TwoWrites(MockBackend):
             if self.before_reply:
                 self.before_reply()
             atom = dict(predicate="rental_length", object="Atlas trailer | duration=4 days",
-                        quote=self.anchor, source_ids=self.handles)
+                        quote=self.anchor, source_ids=self.handles, supporting_quotes=self.supporting_quotes)
         result = schema(atoms=[dict(atom, kind=self.kind, importance=0.8, date="")])
         return Completion(text=result.model_dump_json(), data=result)
 
@@ -241,6 +242,53 @@ def test_revalidate_antecedent_when_a_forget_happens_during_extraction():
         out = memory.ingest_text(FOLLOWUP, DAY, conversation_id="chat")
         assert out["atoms_withdrawn"] == 1
         assert not memory.store.active_at(DAY)
+
+
+@pytest.mark.parametrize("change", ["unchanged", "forget", "purge", "replace", "expire"])
+def test_revalidate_live_support_before_publishing_a_followup(change):
+    backend = _TwoWrites()
+    with InteractiveMemory(LLMChoice("mock"), EmbedChoice("none"), ":memory:", backend=backend) as memory:
+        memory.ingest_text(FIRST, DAY, conversation_id="thread")
+        original, = memory.store.all_cards()
+        span, = memory.sources.context_for(NEXT)
+        backend.handles = ["T0"]
+        backend.supporting_quotes = [dict(source_id=span.source_id, quote="Atlas trailer")]
+
+        def during_extraction():
+            if change == "forget":
+                memory.store.apply_forget("request", [original.id], [], DAY)
+            elif change == "purge":
+                memory.sources.purge_session(original.session_id, preview=False)
+            elif change == "replace":
+                memory.capture_source_session(Session(original.session_id, DAY, [Turn("user", "Amended.")], "thread"))
+            elif change == "expire":
+                memory.store.write_txn(lambda: memory.store.conn.execute(
+                    "UPDATE archive.source_retention SET expires_at=0 WHERE item_id=?", (span.message_id,)))
+
+        backend.before_reply = during_extraction
+        out = memory.ingest_text(FOLLOWUP, DAY, conversation_id="thread")
+        assert FIRST in backend.requests[1]
+        children = [c for c in memory.store.all_cards() if c.predicate == "rental_length"]
+        if change == "unchanged":
+            child, = children
+            refs = memory.sources.reference_locations(child.id)
+            assert {r["session_id"] for r in refs} == {original.session_id, child.session_id}
+            assert not memory.store.fact_dependents([original.id])
+        else:
+            assert out["atoms_withdrawn"] == 1
+            assert not children
+
+
+def test_explicit_lookup_can_still_cite_a_visible_prior_revision(db):
+    repo = SourceRepository(db)
+    ref = _add(repo, "s", "trailer")
+    _capture(repo, "s", text="Replacement failed to extract.")
+    span, = repo.lookup("", NEXT, card_ids=["s-card"])
+    session = replace(NEXT, context_spans=[span])
+    quote = dict(ref, turn_index=0, role="user", quote=span.text)
+    assert repo.supports_available(session, [quote])
+    db.apply_forget("request", ["s-card"], [], DAY)
+    assert not repo.supports_available(session, [quote])
 
 
 @pytest.mark.parametrize("chat,handles,anchor", [

@@ -460,6 +460,31 @@ class SourceRepository:
             self.capture_episode(session, episode)
         self.store.write_txn(record)
 
+    def supports_available(self, session: Session, refs: list[dict]) -> bool:
+        """Recheck historical quotations under the same write lock as publication."""
+        with self._message_filter() as blocked:
+            for ref in refs:
+                row = self.store.conn.execute(
+                    "SELECT m.message_id,m.session_id,m.date,m.turn_index,m.content,"
+                    " json_extract(r.message_ids,'$['||m.turn_index||']')=m.message_id"
+                    " FROM source_spans s JOIN source_messages m USING(message_id)"
+                    " JOIN source_heads h USING(session_id) JOIN source_revisions r USING(revision_id,session_id)"
+                    " WHERE s.source_id=? AND m.session_id=? AND m.turn_index=? AND m.role=?"
+                    " AND s.start<=? AND s.end>=?",
+                    (ref["source_id"], ref["session_id"], ref["turn_index"], ref["role"],
+                     ref["start"], ref["end"])).fetchone()
+                if not row or blocked(*row[:5]):
+                    return False
+                mid, _, _, _, text, current = row
+                if not self.derived_only and text[ref["start"]:ref["end"]] != ref["quote"]:
+                    return False
+                # Only an explicit evidence lookup can select an older revision
+                # after a failed amendment. Recent conversation context cannot.
+                if not current and not any(span.message_id == mid and span.focus_start >= 0
+                                           for span in session.context_spans):
+                    return False
+        return True
+
     @_source_write
     def record_evidence(self, card_id: str, refs: list[dict]) -> None:
         with self.store.write_connection():

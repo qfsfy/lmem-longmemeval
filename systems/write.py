@@ -561,6 +561,11 @@ def _antecedent_refs(sources, session, dependencies):
             for ref in sources.reference_locations(card_id, known_at=session.date)]
 
 
+def _historical_support(atom, session):
+    return [ref for ref in atom.get("source_refs", ())
+            if ref.get("evidence_kind") == "supporting" and ref["session_id"] != session.session_id]
+
+
 def _resolved_rule_event(store, session, item):
     """Bind an existing positive rule event to one verified option, or abstain."""
     if (not session.conversation_id or len(session.turns) != 1 or session.turns[0].role != "user"
@@ -1398,10 +1403,11 @@ class AtomStore:
         「同 fact_key updated」不成立——不设 updated 伪计数）；
         skipped_tombstone 单独计数。规则层全程只写这一次。
         """
-        if self.guard_updates:
+        if self.guard_updates or any(a.get("_fact_dependencies") or _historical_support(a, session)
+                                     for a in atom_dicts):
             return self.store.write_txn(lambda: self._apply_atoms(
                 session, atom_dicts, sources_captured=sources_captured, deferred_inputs=deferred_inputs,
-                semantic_updates=semantic_updates, retained_slots=retained_slots))
+                semantic_updates=self.guard_updates and semantic_updates, retained_slots=retained_slots))
         return self._apply_atoms(
             session, atom_dicts, sources_captured=sources_captured, deferred_inputs=deferred_inputs,
             semantic_updates=False)
@@ -1445,15 +1451,18 @@ class AtomStore:
                 admissible.append(atom)
             stats.atoms_skipped_source_copy = len(atom_dicts) - len(admissible)
             atom_dicts = admissible
-        if any(a.get("_fact_dependencies") for a in atom_dicts):
+        has_dependencies = any(a.get("_fact_dependencies") for a in atom_dicts)
+        if has_dependencies or any(_historical_support(a, session) for a in atom_dicts):
             # The model ran outside the transaction. Recheck each antecedent
             # under the publish lock, including validity, revision and erasure.
             from lmem.memory.fact_context import followup_facts
-            current = set(followup_facts(self.store, session))
+            current = set(followup_facts(self.store, session)) if has_dependencies else set()
             checked = []
             for atom in atom_dicts:
                 deps = atom.get("_fact_dependencies", ())
-                if not all(dep in current for dep in deps):
+                support = _historical_support(atom, session)
+                if (not all(dep in current for dep in deps)
+                        or (support and not self.sources.supports_available(session, support))):
                     stats.atoms_withdrawn += 1
                     continue
                 refs = list(atom.get("source_refs", ()))
