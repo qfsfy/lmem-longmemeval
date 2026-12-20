@@ -229,10 +229,18 @@ def _latest_assistant_turn(conn, params):
         " ORDER BY r.date DESC,r.rowid DESC LIMIT 1", params).fetchone()
 
 
+def short_user_followup(session: Session, *, numbered: bool = False) -> bool:
+    from .events import _POSITION
+
+    if len(session.turns) != 1 or session.turns[0].role != "user":
+        return False
+    text = session.turns[0].content
+    return (not numbered or _POSITION.search(text) is not None) and estimate_tokens(text) <= 120
+
+
 def followup_facts(store, session: Session) -> list[tuple[str, str]]:
     """Give a short user follow-up room for the *whole* immediately preceding reply."""
-    if (len(session.turns) == 1 and session.turns[0].role == "user"
-            and estimate_tokens(session.turns[0].content) <= 120):
+    if short_user_followup(session):
         return recent_facts(store, session, max_tokens=640, reply_reserve=280)
     return recent_facts(store, session)
 

@@ -39,7 +39,7 @@ CREATE INDEX IF NOT EXISTS idx_source_barrier_fact ON source_forget_barriers(fac
 CREATE TABLE IF NOT EXISTS source_revisions(
  revision_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, conversation_id TEXT,
  date TEXT NOT NULL, message_ids TEXT NOT NULL,
- captured_at TEXT DEFAULT CURRENT_TIMESTAMP
+ captured_at TEXT DEFAULT CURRENT_TIMESTAMP, choice_digest TEXT
 );
 CREATE TABLE IF NOT EXISTS source_heads(
  session_id TEXT PRIMARY KEY, revision_id TEXT NOT NULL
@@ -298,9 +298,15 @@ class SourceRepository:
 
     def _initialize(self):
         store = self.store
+
+        def prepare_metadata():
+            self._bind_storage_mode()
+            if not any(r[1] == "choice_digest" for r in store.conn.execute("PRAGMA table_info(source_revisions)")):
+                store.conn.execute("ALTER TABLE source_revisions ADD COLUMN choice_digest TEXT")
+
         with store._lock:
             store.conn.executescript(_METADATA_DDL)
-            store.write_txn(self._bind_storage_mode)
+            store.write_txn(prepare_metadata)
             initialize_sources(store, derived_only=self.derived_only)
             columns = {r[1] for r in store.conn.execute("PRAGMA table_info(source_episodes)")}
             for column in ("revision_id", "current_attempt_id"):
@@ -317,6 +323,16 @@ class SourceRepository:
         identity = json.dumps([session.session_id, session.conversation_id,
                                session.date, ids], ensure_ascii=False)
         return hashlib.sha256(identity.encode()).hexdigest()
+
+    def choice_digest(self, session: Session) -> str | None:
+        """A replay of this exact user turn must not pick a different antecedent."""
+        if not session.conversation_id or len(session.turns) != 1 or session.turns[0].role != "user":
+            return None
+        revision = self._revision_id(session, [message_id(session, 0)])
+        with self.store._lock:
+            row = self.store.conn.execute(
+                "SELECT choice_digest FROM source_revisions WHERE revision_id=?", (revision,)).fetchone()
+        return row[0] if row else None
 
     def _set_revision(self, session: Session, ids: list[str], *, replace_head: bool) -> str:
         revision = self._revision_id(session, ids)
@@ -353,8 +369,11 @@ class SourceRepository:
                                    [row[0] for row in rows], replace_head=False)
 
     @_source_write
-    def capture(self, session: Session, episodes, *, record_attempts: bool = True) -> None:
+    def capture(self, session: Session, episodes, *, record_attempts: bool = True,
+                choice_digest: str | None = None) -> None:
         """Capture the content-addressed revision under this space's retention policy."""
+        if choice_digest is not None and not re.fullmatch("[a-f0-9]{64}", choice_digest):
+            raise ValueError("Invalid choice digest")
         sessions = {s.session_id: s for s in [*session.context, session]}
         with self.store.write_connection():
             now = time.time()
@@ -380,6 +399,10 @@ class SourceRepository:
                     previous = self.store.conn.execute(
                         "SELECT revision_id FROM source_heads WHERE session_id=?", (s.session_id,)).fetchone()
                 revision = self._set_revision(s, ids, replace_head=is_current_session)
+                if is_current_session and choice_digest:
+                    self.store.conn.execute(
+                        "UPDATE source_revisions SET choice_digest=? WHERE revision_id=? AND choice_digest IS NULL",
+                        (choice_digest, revision))
                 if previous and previous[0] != revision:
                     self.store.conn.execute(
                         "DELETE FROM source_retries WHERE session_id=? AND revision_id<>?",

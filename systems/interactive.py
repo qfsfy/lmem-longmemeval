@@ -44,7 +44,7 @@ from lmem.memory.timebase import normalize_day_strict, query_dates, today_iso
 from lmem.memory.writer import delete_session_cards
 from lmem.network import normalize_base_url, redact_detail
 from systems.index import DenseIndex
-from systems.write import (AtomStore, _EXTRACT_REASON_CN, dedupe_atoms,
+from systems.write import (AtomStore, ExtractionResult, _EXTRACT_REASON_CN, dedupe_atoms,
                            extract_atoms_with_status)
 from systems.update_review import load_prior_states
 from systems.retrieval import retrieve_atoms
@@ -526,6 +526,8 @@ class InteractiveMemory:
         if session.conversation_id and not session.context_spans and not session.context:
             from lmem.memory.fact_context import followup_facts
             facts = followup_facts(self.store, session)
+            if not self.atoms.choice_is_current(session, facts):
+                return ExtractionResult([], "valid_empty", {})
         return extract_atoms_with_status(
             backend, config, session, fast_fail=True, retry_empty=False,
             fact_context=facts, detailed_events=self.detailed_events, repair_replies=self.repair_replies,
@@ -764,13 +766,12 @@ class InteractiveMemory:
     def ingest_session(self, session: Session) -> dict:
         """Save the source revision, extract outside the write transaction, then publish."""
         self._require_open()
-        if session.conversation_id:
-            session = replace(session, context_spans=self.sources.context_for(session))
+        session, choice = self.atoms.write_context(session)
         episodes = contextual_episodes(session)
         is_mock = self.llm_choice.protocol == "mock"
 
         def capture():
-            self.sources.capture(session, episodes)
+            self.sources.capture(session, episodes, choice_digest=choice)
             self.store.add_session(session.session_id, session.date, len(session.turns))
             if not self.atoms.derived_only and not is_mock and self.store.path != ":memory:" and episodes:
                 return self.sources.schedule_retry(
@@ -860,6 +861,8 @@ class InteractiveMemory:
                                                        deferred_inputs=pending,
                                                        retained_slots=retained_slots,
                                                        semantic_updates=self.semantic_updates)
+            if stats.choice_unavailable:
+                pending.clear()
             self.sources.defer(session, pending)
             self.sources.finish(session, effective_status)
             if revision:
@@ -958,6 +961,10 @@ class InteractiveMemory:
                 warning += f"已降级到{destination}。"
             if trace["fallback_extract_status"] not in ("", *_HEALTHY_EXTRACTION_REASONS):
                 warning += f"备用抽取失败（{trace['fallback_extract_status']}）。"
+            level = "warning"
+        if stats.choice_unavailable:
+            info = ""
+            warning = "原清单的选项已无法核实，本次选择未写入记忆。"
             level = "warning"
         if not self.atoms.derived_only and stats.atoms_skipped_source_copy:
             warning = "；".join(filter(None, [warning,
@@ -1061,8 +1068,7 @@ class InteractiveMemory:
         if job is None:
             return False
         session, revision, claim, offset = job
-        if session.conversation_id:
-            session = replace(session, context_spans=self.sources.context_for(session))
+        session, _ = self.atoms.write_context(session, retry=True)
         episodes = contextual_episodes(session)
 
         def capture_episode(current, episode):
@@ -1086,11 +1092,12 @@ class InteractiveMemory:
                 self.sources.finish_retry(session.session_id, revision, claim,
                                           time.time() + max(30, self.resilience.llm_cooldown_s))
                 return False
-            self.atoms.apply_atoms_with_stats(session, result.atoms, sources_captured=True,
-                                               deferred_inputs=result.pending,
-                                               retained_slots=getattr(result, "retained_slots", ()),
-                                               semantic_updates=self.semantic_updates)
-            self.sources.defer(session, result.pending)
+            stats = self.atoms.apply_atoms_with_stats(session, result.atoms, sources_captured=True,
+                                                      deferred_inputs=result.pending,
+                                                      retained_slots=getattr(result, "retained_slots", ()),
+                                                      semantic_updates=self.semantic_updates)
+            if not stats.choice_unavailable:
+                self.sources.defer(session, result.pending)
             final = offset + 1 >= len(episodes)
             if final:
                 self.sources.finish(session, result.reason)
