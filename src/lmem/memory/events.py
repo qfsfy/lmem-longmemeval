@@ -375,6 +375,35 @@ def _relative(value: str) -> tuple[str, int] | None:
     return ("day", direction * n * 7) if unit == "week" else (unit, direction * n)
 
 
+_INITIAL_SUBJECT = re.compile(
+    r"[ \t]*(?:(?:i|we|you|she|he|they)[ \t]+(?:(?:will|shall)[ \t]+)?"
+    r"|[我你他她](?:们|們)?[ \t]*(?:会|會|将|將)?[ \t]*)", re.I)
+
+
+def _clock_prefix(prefix: str) -> bool:
+    """Only a clock and, optionally, a calendar expression. No surrounding prose."""
+    if len(prefix) > 96:
+        return False
+    phrase = _calendar_text(_clock_notation(prefix))
+    if phrase.endswith((" am.", " pm.")):
+        phrase = phrase[:-1]
+    clocks = list(CLOCK.finditer(phrase))
+    if len(clocks) != 1:
+        return False
+    clock, = clocks
+    end = _CLOCK_SUFFIX.match(phrase, clock.end()).end() if clock["zh"] else clock.end()
+    before = phrase[:clock.start()].rstrip()
+    after = phrase[end:].strip()
+    if after.startswith(". ") and not clock["zh"] and clock[0].endswith(("am", "pm")):
+        after = after[1:].strip()
+    if not before and not after:
+        return True
+    if (before and after) or clock[0][:2] in _DAYS:
+        return False
+    day = before.removesuffix(",").strip() if before else after
+    return bool(_MARKER.fullmatch(day) or WEEK_PHRASE.fullmatch(day))
+
+
 def _at_quote(text: str, quote: str) -> str:
     """Limit calendar evidence to the unique clause containing the primary quote."""
     if not quote:
@@ -388,6 +417,14 @@ def _at_quote(text: str, quote: str) -> str:
         if (boundary[0] == "." and MONTH_END.search(text, 0, boundary.start())
                 and re.match(r"\s*\d", text[boundary.end():])):
             continue
+        # "At 9 a.m. yesterday, ..." is one introductory phrase. A clock at
+        # the end of a previous statement must never pass that boundary.
+        if (boundary[0] == "." and 4 <= boundary.start() - left <= 40
+                and text[boundary.start() - 1].lower() == "m"
+                and CLOCK.fullmatch(_clock_notation(text[left:boundary.start()].strip()))):
+            rest = text[boundary.end():boundary.end() + 96].lstrip(" \t")
+            if (day := _MARKER.match(rest)) and rest[day.end():].startswith(","):
+                continue
         if boundary.end() <= start:
             left = boundary.end()
         elif boundary.end() >= end:
@@ -397,12 +434,20 @@ def _at_quote(text: str, quote: str) -> str:
             return ""  # The anchor itself crosses a sentence boundary.
     # A fronted date and a comma inside a calendar date belong to the
     # following event. Other clauses must not lend their dates to this one.
+    sentence = left
+    example = text[max(0, left - 4):left].lower() in {"e.g.", "i.e."}
     for boundary in _CLAUSE.finditer(text, left):
         if boundary["coord"] and not (_MARKER.search(text, left, boundary.start())
                                       and _MARKER.search(text, boundary.end())):
             continue  # A coordinated subject can share a single occurrence.
         if boundary[0] in {",", "，"}:
             prefix = text[left:boundary.start()].strip()
+            # A leading clock can date the first predicate, not a second
+            # action or the owner of a relative clause further in the text.
+            if (not example and left == sentence and boundary.end() <= start
+                    and (subject := _INITIAL_SUBJECT.match(text, boundary.end()))
+                    and start <= subject.end() < end and _clock_prefix(prefix)):
+                continue
             if (_MARKER.fullmatch(prefix) or WEEK_PHRASE.fullmatch(prefix) or
                     ((MONTH_END.search(prefix) or re.search(r"\d(?:st|nd|rd|th)?$", prefix, re.I))
                      and re.match(r"\s*\d{4}\b", text[boundary.end():]))):
@@ -497,6 +542,12 @@ def _related(clause: str, quote: str, m: re.Match) -> bool:
     # Without an explicit binding from the extractor, abstain for ranges,
     # negation, competing actions and dates describing a nested object.
     gap = re.sub(r"^\s*and\s+", "", clause[:m.start()] + " " + clause[m.end():])
+    if m.re is CLOCK and _INDIRECT.search(gap):
+        # 前天 and 上周五 have their own occurrence. The directional
+        # words inside a complete timestamp do not qualify the clock.
+        comma = re.search(r"[,，]", clause[m.end():])
+        if comma and _clock_prefix(clause[:m.end() + comma.start()].strip()):
+            gap = clause[m.end() + comma.end():]
     # Two coordinated subject pronouns don't introduce a second predicate.
     gap = re.sub(r"^\s*(?:she|he|they|you|we) and (?:i|you|we|they)\s+", "", gap)
     between = clause[clause.index(quote) + len(quote):m.start()]
@@ -590,7 +641,10 @@ _CLOCK_MODIFIER = re.compile(
     r"[ \t]*(?:[过過差多余餘约約後]|(?:[刚剛]{1,2}|已[经經]?)[过過]|不到|[之以][前后後]"
     r"|和[ \t]*(?=[0-9零一二两兩三四五六七八九十]))")
 _LOCAL_ZONE = r"(?:北京|当地|當地|本地|标准|標準|格林尼治)(?:时间|時間)"
-_CLOCK_ZONE = (r"(?:[a-z]{1,3}[sd]t|[ecmp]t|utc|gmt|cet|eet|wet|"
+# "last week" ends the clock with a calendar date. The word "last"
+# must not itself count as an abbreviation ending in "ST".
+_CLOCK_ZONE = (r"(?!last\s+(?:week|month|year|night|[a-z]+day)\b)"
+               r"(?:[a-z]{1,3}[sd]t|[ecmp]t|utc|gmt|cet|eet|wet|"
                r"eastern|pacific|central|mountain|local)\b|" + _LOCAL_ZONE)
 _CLOCK_TAIL = re.compile(
     r"\.?[ \t]*(?:[-–—~至到前后±+或及]|(?:sharp\s+)?(?:and|or|to|through|until|instead|rather|"
@@ -632,7 +686,7 @@ def retain_time_labels(frame: EventFrame, evidence: str, quote: str, occurrence:
             if _CLOCK_MODIFIER.match(clause, end):
                 return ""
         if (not _related(clause, anchor, m) or _qualified(clause, m.start(), end)
-                or re.match(r"\s*(?:[-–—~至到前后]|to\b|until\b|(?:[a-z]{1,2}[sd]t|gmt|utc)\b)", clause[end:])):
+                or re.match(r"\s*(?:[-–—~至到前后]|to\b|until\b|" + _CLOCK_ZONE + r")", clause[end:])):
             return ""
         if pattern is CLOCK:
             # The final period can also precede a zone or range. Look past
