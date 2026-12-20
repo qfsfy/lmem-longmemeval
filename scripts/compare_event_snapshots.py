@@ -182,7 +182,44 @@ def _read(path, rows, data_sha256, pin, measurements=None, *, overlap=None, wind
     return seal, meta, results
 
 
-def compare(data, before, after, before_pin=None, after_pin=None, *, measurements=False, overlap_window=None):
+def _score_groups(rows, before, after, clusters):
+    groups = defaultdict(list)
+    for q, cluster in clusters.items():
+        pair = (cluster, before[q][0], after[q][0], before[q][1] == after[q][1])
+        groups["all"].append(pair)
+        kind = rows[q]["question_type"]
+        if kind in {
+            "temporal-reasoning",
+            "single-session-assistant",
+            "single-session-user",
+            "knowledge-update",
+            "single-session-preference",
+            "multi-session",
+        }:
+            groups[kind].append(pair)
+    return {key: paired_scores(items) for key, items in groups.items()}
+
+
+def session_audit(rows, before, after, development_ids):
+    """Exclude whole development components, including links through unscored rows."""
+    if (not isinstance(development_ids, (list, tuple, set, frozenset)) or not development_ids
+            or not all(isinstance(q, str) and q and q in rows for q in development_ids)
+            or len(set(development_ids)) != len(development_ids)):
+        raise ValueError("Expected unique development question IDs from this dataset")
+    if not before or before.keys() != after.keys() or not before.keys() <= rows.keys():
+        raise ValueError("Invalid scored question sets")
+    groups = dict(zip(rows, shared_sessions(list(rows.values())), strict=True))
+    blocked = {groups[q] for q in development_ids}
+    direct = len(before.keys() & set(development_ids))
+    keep = {q: c for q, c in groups.items() if q in before and c not in blocked}
+    return dict(development=len(development_ids), development_sha256=snap.digest(sorted(development_ids)),
+                direct=direct, shared=len(before) - direct - len(keep),
+                retained=len(keep), retained_clusters=len(set(keep.values())),
+                scores=_score_groups(rows, before, after, keep))
+
+
+def compare(data, before, after, before_pin=None, after_pin=None, *, measurements=False, overlap_window=None,
+            development_ids=None):
     if overlap_window is not None and (type(overlap_window) is not int or overlap_window < 1):
         raise ValueError("Expected a positive integer overlap window")
     checksum = snap.digest(data.read_bytes())
@@ -220,21 +257,9 @@ def compare(data, before, after, before_pin=None, after_pin=None, *, measurement
         raise ValueError("Reader, judge and embedding configurations must match")
     order = [q for q in rows if q in x]
     clusters = shared_sessions([rows[q] for q in order])
-    groups = defaultdict(list)
-    for q, cluster in zip(order, clusters, strict=True):
-        pair = (cluster, x[q][0], y[q][0], x[q][1] == y[q][1])
-        groups["all"].append(pair)
-        kind = rows[q]["question_type"]
-        if kind in {
-            "temporal-reasoning",
-            "single-session-assistant",
-            "single-session-user",
-            "knowledge-update",
-            "single-session-preference",
-            "multi-session",
-        }:
-            groups[kind].append(pair)
-    report = {key: paired_scores(items) for key, items in groups.items()}
+    report = _score_groups(rows, x, y, dict(zip(order, clusters, strict=True)))
+    if development_ids is not None:
+        report["session_audit"] = session_audit(rows, x, y, development_ids)
     if measurements:
         report["measurements"] = totals
     if overlap_window is not None:
@@ -250,6 +275,12 @@ def main():
     parser.add_argument("--before-pin", help="Trusted SHA-256 of the first manifest")
     parser.add_argument("--after-pin", help="Trusted SHA-256 of the second manifest")
     parser.add_argument(
+        "--development-ids",
+        type=Path,
+        help="Also score questions without a shared development conversation. "
+        "Supply a UTF-8 file with one development question ID per line. Full scores stay unchanged.",
+    )
+    parser.add_argument(
         "--measurements",
         action="store_true",
         help="Include turn-level matching of literal clocks, durations and quantities",
@@ -261,6 +292,10 @@ def main():
         "With --measurements, show what whole-card removal would retain. Scores stay unchanged.",
     )
     args = parser.parse_args()
+    development_ids = None
+    if args.development_ids is not None:
+        lines = args.development_ids.read_text(encoding="utf-8-sig").splitlines()
+        development_ids = [line.strip() for line in lines if line.strip()]
     report = compare(
         args.data,
         args.before,
@@ -269,6 +304,7 @@ def main():
         args.after_pin,
         measurements=args.measurements,
         overlap_window=args.overlap_window,
+        development_ids=development_ids,
     )
     print(json.dumps(report, indent=2))
 
