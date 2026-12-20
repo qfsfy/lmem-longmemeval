@@ -16,13 +16,20 @@ def resolve(text, quote, label="", proposed="", linked=False):
 @pytest.mark.parametrize("phrase,other", [
     ("Tuesday, February 29, 2028", "Thursday"),
     ("Tuesday 29 February 2028", "Monday"),
+    ("Tuesday (29 February 2028)", "Monday"),
+    ("Tuesday ( February 29, 2028 )", "Sunday"),
+    ("Tuesday (2028-02-29)", "Friday"),
     ("Tuesday, 2028-02-29", "Sunday"),
     ("29/02/2028 (Tuesday)", "Friday"),
+    ("29/02/2028 ( Tuesday )", "Friday"),
     ("February 29, 2028 (Tuesday)", "Monday"),
     ("2028年2月29日（周二）", "周五"),
     ("2028年2月29日星期二", "星期六"),
     ("2028年2月29日（禮拜二）", "禮拜四"),
     ("星期二，2028年2月29日", "星期三"),
+    ("星期二（2028年2月29日）", "星期五"),
+    ("周二（ 2028-02-29 ）", "周日"),
+    ("2028年2月29日（ 禮拜二 ）", "禮拜三"),
     ("周二，二〇二八年二月二十九日", "周五"),
     ("2028-02-29（周二）", "周日"),
 ])
@@ -64,3 +71,20 @@ def test_a_conflict_does_not_affect_another_sentence():
     assert resolve(text, "shipped")[1] == "2028-04-15"
     assert not resolve(text, "moved")[1]
     assert resolve("我在2028年2月29日（周五）搬家，昨天寄出。", "寄出")[1] == "2028-04-15"
+
+
+@pytest.mark.parametrize("phrase", [
+    "next Tuesday (February 29, 2028)",
+    "last Tuesday (February 29, 2028)",
+    "下星期二2028年2月29日",
+    "上个星期二（2028年2月29日）",
+    "本周二（2028年2月29日）",
+    "這禮拜二2028年2月29日",
+])
+def test_week_relative_to_report_cannot_be_dropped_from_full_date(phrase):
+    # February 29 is a Tuesday, but the report is in mid-April.
+    text = ("We shipped {}." if phrase.isascii() else "我们在{}寄出。").format(phrase)
+    action = "shipped" if phrase.isascii() else "寄出"
+    for linked in (False, True):
+        assert not resolve(text, action, "", "", linked)[1]
+        assert not resolve(text, action, DAY, DAY, linked)[1]

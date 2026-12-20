@@ -43,8 +43,9 @@ _WEEK_LABEL = re.compile(rf"(?:{_WEEKDAY}|{_ZH_WEEK_LABEL})", re.I)
 _COMPLETE_DAY = (rf"(?:{_NAMED.pattern}|{_NAMED_ZH.pattern}|\d{{4}}[-/.]\d\d?[-/.]\d\d?"
                  r"|\d\d?[-/]\d\d?[-/]\d{4})")
 _WEEKDAY_DATE = re.compile(
-    rf"(?<![a-z0-9])(?:on )?(?:{_WEEK_LABEL.pattern}(?![a-z])[ \t]*(?:,[ \t]*)?{_COMPLETE_DAY}"
-    rf"|{_COMPLETE_DAY}[ \t]*(?:\({_WEEK_LABEL.pattern}\)|{_ZH_WEEK_LABEL}"
+    rf"(?<![a-z0-9])(?:on )?(?:{_WEEK_LABEL.pattern}(?![a-z])[ \t]*(?:,[ \t]*)?"
+    rf"(?:{_COMPLETE_DAY}|\([ \t]*{_COMPLETE_DAY}[ \t]*\))"
+    rf"|{_COMPLETE_DAY}[ \t]*(?:\([ \t]*{_WEEK_LABEL.pattern}[ \t]*\)|{_ZH_WEEK_LABEL}"
     rf"|(?:,[ \t]*)?{_WEEK_LABEL.pattern}(?=[ \t]*(?:$|[.。!?！？,;；]))))"
     r"(?![a-z0-9])", re.I)
 
@@ -245,7 +246,7 @@ def paired_weekday(clause: str) -> tuple[re.Match | None, bool]:
     """A paired weekday must be unique and consistent with the absolute date."""
     pair = _WEEKDAY_DATE.search(clause) if _WEEK_LABEL.search(clause) else None
     conflict = bool(pair and (not absolute_day(pair[0]) or len(_WEEK_LABEL.findall(clause)) != 1
-                              or re.search(r"\b(?:next|this|last)\s+$", clause[:pair.start()])))
+                              or re.search(r"(?:\b(?:next|this|last)\s+|[上下本这]个?\s*)$", clause[:pair.start()])))
     return pair, conflict
 
 
