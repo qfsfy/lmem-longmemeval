@@ -35,6 +35,107 @@ def open_memory(path, minutes, items=ITEMS):
                              source_retention_minutes=minutes)
 
 
+class Selection(Digest):
+    def __init__(self, text, value, *, refs=False, change=None, extra=()):
+        super().__init__()
+        self.atom = dict(kind="event", predicate="booked", object=value, quote=text[:-1],
+                         date="", importance=.83, antecedents=["F0"] if refs else [])
+        self.atom.update(change or {})
+        self.extra = extra
+
+    def complete(self, **kw):
+        self.prompts.append(kw["user"])
+        data = kw["schema"](atoms=[self.atom, *self.extra])
+        return Completion(data=data, text=data.model_dump_json())
+
+
+@pytest.mark.parametrize("refs", [False, True])
+@pytest.mark.parametrize("minutes", [0, 30])
+@pytest.mark.parametrize(("text", "reported", "expected"), [
+    ("I booked the second option yesterday.", "Pine Cove", "Lakewood"),
+    ("I booked the second option yesterday.", "the second option", "Lakewood"),
+    ("我昨天预订了第二个。", "雾林", "Lakewood"),
+    ("我昨天预订了最后一项。", "枫湾", "枫湾"),
+    ("我昨天预订了最后一项。", "最后一项", "枫湾"),
+])
+def test_single_selected_name_agrees_with_its_verified_position(minutes, text, reported, expected, refs):
+    with open_memory(":memory:", minutes) as m:
+        m.ingest_session(PRIOR)
+        parent, = m.store.all_cards()
+        m.backend = Selection(text, reported, refs=refs)
+        report = m.ingest_session(follow(text))
+        assert len(m.backend.prompts) == 1 and "by the station" not in m.backend.prompts[0]
+        assert report["atoms_extracted"] == report["atoms_accounted"] == report["atoms_added"] == 1
+        child, = [c for c in m.store.all_cards() if c.session_id == "order"]
+        assert (child.kind, child.predicate, child.value, child.event.focus) == ("atom", "booked", expected, expected)
+        assert m.store.conn.execute("SELECT importance FROM atom_meta WHERE id=?", (child.id,)).fetchone()[0] == .83
+        assert (child.event_time, child.time_precision) == ("2028-02-29", "day")
+        assert m.store.fact_dependents([parent.id]) == {child.id: [parent.id]}
+        assert {r["session_id"] for r in m.sources.reference_locations(child.id)} == {"order", "places"}
+        m.sources.purge_session("places", preview=False)
+        assert not m.store.all_cards()
+
+
+@pytest.mark.parametrize(("value", "change"), [
+    ("Travel voucher", {}),
+    ("Pine Cove | room=small", {}),
+    ("Pine Cove", {"predicate": "visited"}),
+    ("Pine Cove", {"quote": "I booked"}),
+    ("Pine Cove", {"assertion_type": "plan"}),
+    ("Pine Cove", {"assertion_type": "negated"}),
+    ("Pine Cove", {"update_intent": "uncertain"}),
+    ("Pine Cove", {"scope": "work"}),
+    ("Pine Cove", {"condition": "pending confirmation"}),
+    ("Pine Cove", {"subject": "Alex"}),
+])
+def test_resolving_the_position_does_not_replace_a_distinct_model_claim(value, change):
+    text = "I booked the second option yesterday."
+    with open_memory(":memory:", 30) as m:
+        m.ingest_session(PRIOR)
+        m.backend = Selection(text, value, refs=True, change=change)
+        report = m.ingest_session(follow(text))
+        assert report["atoms_extracted"] == report["atoms_accounted"] == 1
+        assert value in [c.value for c in m.store.all_cards() if c.session_id == "order"]
+
+
+def test_choice_keeps_model_fields_even_if_the_base_name_is_a_sibling():
+    text = "I booked the second option yesterday."
+    with open_memory(":memory:", 0) as m:
+        m.ingest_session(PRIOR)
+        m.backend = Selection(text, "Pine Cove", change={"fields": ["room=small"]})
+        m.ingest_session(follow(text))
+        child, = [c for c in m.store.all_cards() if c.session_id == "order"]
+        assert child.value == "Pine Cove | room=small"
+
+
+@pytest.mark.parametrize("date", ["2028-02", "2028-02-26"])
+@pytest.mark.parametrize("text,expected", [
+    ("我昨天预订了最后一项。", "2028-02-29"),
+    ("I booked the last option two days ago.", "2028-02-28"),
+    ("I booked the last option.", ""),
+])
+def test_the_list_date_cannot_date_a_choice(text, date, expected):
+    with open_memory(":memory:", 30) as m:
+        m.ingest_session(PRIOR)
+        m.backend = Selection(text, "Pine Cove", refs=True, change={"date": date})
+        m.ingest_session(follow(text))
+        child, = [c for c in m.store.all_cards() if c.session_id == "order"]
+        assert (child.value, child.event_time) == ("枫湾", expected)
+        assert child.time_precision == ("day" if expected else "unknown")
+
+
+def test_no_choice_rewrite_with_multiple_claims():
+    text = "I booked the second option yesterday."
+    extra = [dict(kind="event", predicate="visited", object="Pine Cove", quote=text[:-1], date="", importance=.65)]
+    with open_memory(":memory:", 0) as m:
+        m.ingest_session(PRIOR)
+        m.backend = Selection(text, "Pine Cove", refs=True, extra=extra)
+        report = m.ingest_session(follow(text))
+        assert report["atoms_extracted"] == report["atoms_accounted"] == 2
+        assert sorted((c.predicate, c.value) for c in m.store.all_cards() if c.session_id == "order") == [
+            ("booked", "Pine Cove"), ("visited", "Pine Cove")]
+
+
 @pytest.mark.parametrize("minutes", [0, 30, None])
 @pytest.mark.parametrize("text", ["我昨天预订了第二个。", "I booked the second option yesterday."])
 def test_complete_choice_never_opens_the_previous_transcript(tmp_path, monkeypatch, text, minutes):

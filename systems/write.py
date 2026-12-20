@@ -621,7 +621,44 @@ def _choice_digest(pair: tuple[str, str] | None) -> str:
 _NO_SELECTION = _choice_digest(None)
 
 
-def _verified_choice(store, session: Session, facts=None) -> str | None:
+@dataclass(frozen=True)
+class _VerifiedChoice:
+    """An independently grounded choice, valid only for its original projection."""
+    digest: str
+    ordinal: str
+    claim: dict | None
+
+    def reconcile(self, atom: dict) -> dict:
+        """Only resolve a bare ordinal or a name from this exact list."""
+        claim = self.claim
+        if not claim or atom.get("action") != "record" or atom.get("update_intent") is not None:
+            return atom
+        if any(atom.get(k) for k in ("supporting_quotes", "intent_quote", "reviewed_incumbent",
+                                     "previous_value", "previous_source_id")):
+            return atom
+        # A single unqualified action must have the same speaker, verb and
+        # full source span. A second interpretation owns its own fields.
+        keys = ("kind", "subject", "scope", "predicate", "assertion_type", "condition",
+                "turn_start", "turn_end", "quote", "source_ids", "source_refs")
+        if any(atom.get(k) != claim[k] for k in keys):
+            return atom
+        deps = claim["_fact_dependencies"]
+        if atom.get("_fact_dependencies") and atom["_fact_dependencies"] != deps:
+            return atom
+        value = atom.get("object")
+        if value != self.ordinal and value not in json.loads(deps[0][1])["items"]:
+            return atom
+        if not value or atom.get("_event") != EventFrame(value).as_dict():
+            return atom
+        # The list supplies only the name. The user's complete action is the
+        # only evidence for its date, which may be unknown. A timestamp on
+        # the recommendation cannot date a later booking.
+        return dict(atom, object=claim["object"], _event=claim["_event"], date=claim["date"],
+                    time_precision=claim["time_precision"], antecedents=claim["antecedents"],
+                    _fact_dependencies=deps)
+
+
+def _verified_choice(store, session: Session, facts=None) -> _VerifiedChoice | None:
     """Use only a complete, positive choice that the publication rules can resolve."""
     from lmem.memory.fact_context import followup_facts
 
@@ -630,10 +667,10 @@ def _verified_choice(store, session: Session, facts=None) -> str | None:
             continue
         claim = _bind_choice(session, item, followup_facts(store, session) if facts is None else facts)
         if claim and len(claim["_fact_dependencies"]) == 1:
-            return _choice_digest(claim["_fact_dependencies"][0])
+            return _VerifiedChoice(_choice_digest(claim["_fact_dependencies"][0]), item.card.value, claim)
         # A gap is also a decision. Purging this list must not uncover a
         # complete, older list and make that one eligible on replay.
-        return _NO_SELECTION
+        return _VerifiedChoice(_NO_SELECTION, item.card.value, None)
     return None
 
 
@@ -1416,7 +1453,8 @@ class AtomStore:
         if self.guard_updates and not self.derived_only and short_user_followup(session, numbered=True):
             choice = self.sources.choice_digest(session)
             if choice is None and not retry:
-                choice = _verified_choice(self.store, session)
+                match = _verified_choice(self.store, session)
+                choice = match.digest if match else None
             # An unresolved position may still need the original context.
             # If its target changed, do not send that new context on replay.
             if choice and (choice != _NO_SELECTION or not self.choice_is_current(session)):
@@ -1425,15 +1463,21 @@ class AtomStore:
 
     def choice_is_current(self, session: Session, facts=None) -> bool:
         """A missing choice must not fall through to an older list or a bare ordinal."""
+        return self._check_choice(session, facts)[0]
+
+    def _check_choice(self, session: Session, facts=None) -> tuple[bool, _VerifiedChoice | None]:
         from lmem.memory.fact_context import short_user_followup
 
         if not session.conversation_id or not short_user_followup(session, numbered=True):
-            return True
+            return True, None
         choice = self.sources.choice_digest(session)
         if not choice:
-            return True
+            return True, None
         plain = replace(session, context=[], context_spans=[])
-        return _verified_choice(self.store, plain, facts) == choice
+        match = _verified_choice(self.store, plain, facts)
+        if not match or match.digest != choice:
+            return False, None
+        return True, match
 
     def ingest_session(self, backend, model_cfg: ModelConfig, session: Session,
                        use_llm: bool = True) -> dict:
@@ -1482,10 +1526,15 @@ class AtomStore:
         if not sources_captured:
             self.sources.capture(session, contextual_episodes(session), record_attempts=False)
         stats = AtomApplyStats()
-        if self.guard_updates and not self.choice_is_current(session):
-            stats.atoms_withdrawn = len(atom_dicts)
-            stats.choice_unavailable = True
-            return stats
+        if self.guard_updates:
+            current, choice = self._check_choice(session)
+            if not current:
+                stats.atoms_withdrawn = len(atom_dicts)
+                stats.choice_unavailable = True
+                return stats
+            if (choice and not self.derived_only and len(atom_dicts) == 1
+                    and not deferred_inputs and not retained_slots):
+                atom_dicts = [choice.reconcile(atom_dicts[0])]
         held: dict[str, dict] = {}
         blocked_turns: set[int] = set()
         semantic_turns: set[int] = set()
