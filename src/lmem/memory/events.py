@@ -272,12 +272,22 @@ _POSITION = re.compile(
     r"|(?:第([一二三四五六七八九十]|\d{1,3})|最后一)[项条个种款]", re.I)
 
 
+def valid_ordinal(ordinal: str | None) -> bool:
+    if not ordinal or not ordinal[0].isdecimal():
+        return True
+    n = int(ordinal[:-2])
+    suffix = "th" if 11 <= n % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return n > 0 and ordinal.endswith(suffix)
+
+
 def requested_items(question: str, count: int) -> set[int]:
     """Only use ordinals that explicitly refer to a list entry."""
     wanted = set()
     for match in _POSITION.finditer(question.casefold()):
         en, zh = match.groups()
-        if en in _ORDINALS:
+        if not valid_ordinal(en):
+            wanted.add(0)  # Invalid position. Withhold the ordered view.
+        elif en in _ORDINALS:
             wanted.add(1 + _ORDINALS.index(en))
         elif zh and not zh.isdecimal():
             wanted.add(1 + "一二三四五六七八九十".index(zh))

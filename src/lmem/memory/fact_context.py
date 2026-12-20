@@ -9,7 +9,7 @@ import json
 import re
 import unicodedata
 
-from .events import option_label, requested_items
+from .events import option_label, requested_items, valid_ordinal
 from .grounding import validated_time
 from .input_pipeline import estimate_tokens
 from .sources import capture_horizon
@@ -60,6 +60,8 @@ def _referenced_group(session: Session) -> int | None:
     if len(hits) != 1:
         return None
     english, number, chinese = hits[0]
+    if not valid_ordinal(english):
+        return 0
     if english in _GROUP_WORDS:
         return 1 + _GROUP_WORDS.index(english)
     if chinese and not chinese.isdecimal():
@@ -67,33 +69,28 @@ def _referenced_group(session: Session) -> int | None:
     return int(number or chinese or english[:-2])
 
 
-def direct_group_choice(value: str, dated: bool) -> bool:
+def direct_list_choice(value: str, dated: bool) -> bool:
     """A complete object reference, without a role change or a modifier.
 
-    Handles "the second item in group 1" and "第一组的第二项". This only
-    recognizes the shape. The actual group and position must both have
-    been unambiguously resolved by followup_facts on the same user turn.
+    A named group is optional in a single numbered list. Resolution of the
+    requested position still needs a verified pointer in followup_facts.
     """
     from .events import _POSITION, _relative
 
     value = " ".join(unicodedata.normalize("NFKC", value).casefold().split())
     position, group = _POSITION.search(value), _GROUP.search(value)
-    if not (position and group):
+    if not position or not valid_ordinal(position[1]) or (group and not valid_ordinal(group[1])):
         return False
-    # A digit alone cannot validate a malformed reference like "3nd".
-    for ordinal in position[1], group[1]:
-        if ordinal and ordinal[0].isdecimal():
-            n = int(ordinal[:-2])
-            suffix = "th" if 11 <= n % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
-            if not n or not ordinal.endswith(suffix):
-                return False
-    if group.start() < position.start():
+    if group and group.start() < position.start():
         return (not group.start() and value[group.end():position.start()].strip() in {"", "的"}
                 and position.end() == len(value))
-    prep = value[position.end():group.start()].strip().removesuffix(" the")
-    if value[:position.start()].strip() not in {"the", ""} or prep not in {"in", "of", "from"}:
+    if value[:position.start()].strip() not in {"the", ""}:
         return False
-    suffix = value[group.end():].strip()
+    if group:
+        prep = value[position.end():group.start()].strip().removesuffix(" the")
+        if prep not in {"in", "of", "from"}:
+            return False
+    suffix = value[(group or position).end():].strip()
     if not suffix:
         return True
     offset = _relative(suffix)
@@ -297,15 +294,26 @@ def recent_facts(store, session: Session, *, max_tokens: int = 360,
             speaker = _speaker(conn, card, session.conversation_id, horizon, cutoff.isoformat())
             if not speaker:
                 continue
+            section = None
             if reserve and speaker == "assistant" and card.event and card.event.layout:
                 total = len(card.event.layout)
-                if not group or not 1 <= group <= total:
+                if total == 1:
+                    if (group is not None or len(session.turns) != 1
+                            or session.turns[0].role != "user"):
+                        continue
+                    followup = session.turns[0].content
+                    if requested_items(followup, len(card.event.layout[0])):
+                        if previous != (revision, turn) or _GROUP.search(followup):
+                            continue
+                        section = (1, 1)
+                elif not group or not 1 <= group <= total:
                     continue
-                section = (group, total)
+                else:
+                    section = (group, total)
+            if section:
                 line = _render(card, speaker, cutoff.isoformat(), section=section,
                                followup=session.turns[0].content)
             else:
-                section = None
                 line = _render(card, speaker, cutoff.isoformat())
             if not line or line in seen:
                 continue

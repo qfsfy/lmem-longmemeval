@@ -571,11 +571,9 @@ def _resolved_rule_event(store, session, item):
     if (not session.conversation_id or len(session.turns) != 1 or session.turns[0].role != "user"
             or session.context or session.context_spans):
         return None
-    from lmem.memory.fact_context import _referenced_group, direct_group_choice, followup_facts
+    from lmem.memory.fact_context import direct_list_choice, followup_facts
     from lmem.memory.fact_relations import EVENT_KEYS
 
-    if not _referenced_group(session):
-        return None
     card = item.card
     text = session.turns[0].content.strip()
     if (item.quote != text.rstrip("。.!！").strip()
@@ -583,7 +581,7 @@ def _resolved_rule_event(store, session, item):
             or re.search(r"\b(?:we|decided to)\b|我们", item.quote, re.I)
             or card.predicate not in EVENT_KEYS or card.assertion_type != "fact"
             or card.predicate in {"ran", "walked", "cycled", "spent", "saved", "paid"}
-            or not direct_group_choice(card.value, bool(card.event_time))):
+            or not direct_list_choice(card.value, bool(card.event_time))):
         return None
     context = followup_facts(store, session)
     targets = [(i, data["mentioned_item"]["label"]) for i, (_, raw) in enumerate(context)
