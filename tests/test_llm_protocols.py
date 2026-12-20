@@ -307,6 +307,48 @@ def test_content_rejection_never_retries_as_a_format_change(endpoint, protocol, 
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("metadata", [
+    {"code": 1301},
+    {"code": "1301"},
+    {"code": "content_filter"},
+    {"type": "content_policy_violation"},
+    {"code": "model_not_found"},
+])
+def test_chat_sdk_refusals_can_omit_error_fields_from_message(monkeypatch, metadata):
+    # Newer SDKs keep the structured fields out of str(exc). Keep them out
+    # of the public diagnostics too, even when a parameter name is supplied.
+    calls = []
+    with make_protocol_backend("openai") as backend:
+        monkeypatch.setattr(backend, "_client", lambda cfg: None)
+
+        def reject(*args, **kwargs):
+            calls.append(1)
+            error = RuntimeError("Rejected")
+            error.status_code = 422
+            error.param = "temperature-private-marker"
+            for key, value in metadata.items():
+                setattr(error, key, value)
+            raise error
+
+        monkeypatch.setattr(backend, "_create_with_retry", reject)
+        with pytest.raises(ProtocolStatusError, match="Rejected") as caught:
+            backend.complete(task="extract", model_cfg=ModelConfig(), schema=Answer, fast_fail=True)
+    assert len(calls) == 1
+    assert "private-marker" not in str(caught.value)
+
+
+def test_chat_compatibility_preserves_json_mode_when_only_sdk_param_names_temperature(endpoint):
+    url, calls, replies = endpoint
+    replies.extend([(400, {"error": {"message": "Unsupported", "param": "temperature"}}, {}),
+                    (200, CHAT, {})])
+    cfg = ModelConfig(name="test", base_url=url)
+    with make_protocol_backend("openai") as backend:
+        backend.complete(task="extract", model_cfg=cfg, schema=Answer, fast_fail=True)
+    assert len(calls) == 2
+    assert "temperature" not in calls[1][2]
+    assert calls[1][2]["response_format"] == {"type": "json_object"}
+
+
 def test_gemini_downgrades_json_mode_without_losing_prompt(endpoint):
     url, calls, replies = endpoint
     replies.extend([(400, {"error": {"message": "responseMimeType not supported"}}, {}), (200, GEMINI, {})])
