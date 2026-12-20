@@ -24,7 +24,7 @@ from lmem.memory.schema import (UPDATE_PREDICATES, MemoryCard, Session, canonica
                                fact_tokens, fact_value_identity, same_fact)
 from lmem.memory.store import MemoryStore
 from lmem.memory.events import Argument, EventFrame, option_label, reconcile_event
-from lmem.memory.input_pipeline import (PIPELINE_VERSION, InputConfig, format_episode, estimate_tokens)
+from lmem.memory.input_pipeline import PIPELINE_VERSION, InputConfig, closed_time_scope, estimate_tokens, format_episode
 from lmem.memory.grounding import contextual_episodes, ground_atom
 from lmem.memory import grounding as grounding_protocol
 from lmem.memory.sources import SourceRepository, message_id
@@ -500,9 +500,16 @@ def _project_grounded_event(atom, reason, ep):
         return atom, reason
     primary = [r for r in atom["source_refs"] if r["evidence_kind"] == "primary"]
     if len(primary) == 1 and atom["kind"] == "event":
-        span = next(s for s in ep.spans if s.source_id == primary[0]["source_id"])
+        ref, = primary
+        span = next(s for s in ep.spans if s.source_id == ref["source_id"])
+        turn = ep.source_session.turns[span.turn_index]
+        if not closed_time_scope(turn.content, span, ref["start"], ref["end"]):
+            # Preserve explicit attributes, but a partial sentence cannot
+            # support a new date, precision upgrade or clock attachment.
+            atom.update(date="", time_precision="unknown")
+            return atom, reason
         enriched, when = reconcile_event(
-            frame, span.date, span.text, primary[0]["quote"], atom["date"],
+            frame, span.date, span.text, ref["quote"], atom["date"],
             max_chars=grounding_protocol.MAX_ATOM_OBJECT_CHARS,
             linked=bool(atom.get("_fact_dependencies") or atom.get("supporting_quotes")))
         if when != atom["date"]:

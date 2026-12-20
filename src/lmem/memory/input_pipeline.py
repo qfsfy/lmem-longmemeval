@@ -193,6 +193,28 @@ _CONTINUATION_RE = re.compile(
     r"(?:yes|no|actually|rather|instead|she|he|it|that|this|correction)\b)", re.I)
 
 
+def closed_time_scope(turn: str, span: SourceSpan, start: int, end: int) -> bool:
+    """Can both sides of this anchor be checked for clock/date qualifiers?
+
+    A budget cut can hide "until" before a day or "or later" after a
+    clock. Use offsets only to test boundaries, never to borrow evidence
+    from another span. A period in a.m. or p.m. may precede a time zone.
+    """
+    if not span.start and span.end == len(turn):
+        return True
+    left, right = not span.start, span.end == len(turn)
+    for boundary in _SENTENCE_BOUNDARY.finditer(turn, span.start, span.end + 1):
+        at = boundary.end()
+        if at > span.end or turn[max(0, at - 4):at].casefold() in {"a.m.", "p.m."}:
+            continue
+        if at <= start:
+            left = True
+        if at >= end:
+            right = True
+            break
+    return left and right
+
+
 def _structure_ranges(text: str) -> list[tuple[int, int]]:
     """Paragraph/sentence ranges; fenced blocks stay intact until budget split."""
     ranges: list[tuple[int, int]] = []
