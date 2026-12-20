@@ -251,9 +251,54 @@
           "title": "Evidence Tokens",
           "type": "integer"
         },
+        "answer_max_tokens": {
+          "default": 8192,
+          "maximum": 65536,
+          "minimum": 64,
+          "title": "Answer Max Tokens",
+          "type": "integer"
+        },
+        "answer_timeout_s": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "maximum": 600,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Answer Timeout S"
+        },
         "derived_only": {
           "default": false,
           "title": "Derived Only",
+          "type": "boolean"
+        },
+        "source_retention_minutes": {
+          "anyOf": [
+            {
+              "maximum": 10080,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": 30,
+          "title": "Source Retention Minutes"
+        },
+        "source_recall": {
+          "default": true,
+          "title": "Source Recall",
+          "type": "boolean"
+        },
+        "repair_replies": {
+          "default": false,
+          "title": "Repair Replies",
           "type": "boolean"
         },
         "source_excerpts": {
@@ -281,6 +326,11 @@
         "typed_memory": {
           "default": false,
           "title": "Typed Memory",
+          "type": "boolean"
+        },
+        "adaptive_retrieval": {
+          "default": false,
+          "title": "Adaptive Retrieval",
           "type": "boolean"
         },
         "capacity": {

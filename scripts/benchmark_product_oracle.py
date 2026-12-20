@@ -53,6 +53,26 @@ def source_hash(root):
     return digest.hexdigest()
 
 
+def check_benchmark_routes(parser, args):
+    # This driver can load older checkouts. Validate before importing their code.
+    coding = "https://open.bigmodel.cn/api/coding/paas/v4"
+
+    def uses(name, reserved):
+        if not name:
+            return False
+        value = os.getenv(name, "").strip()
+        return name.strip().upper() == reserved or bool(value and value == os.getenv(reserved, "").strip())
+
+    for name, url in ((args.api_key_env, args.url),
+                      (args.judge_api_key_env, args.judge_url or args.url)):
+        if uses(name, "ZHIPU_EMBED_KEY"):
+            parser.error("ZHIPU_EMBED_KEY is reserved for embeddings")
+        if uses(name, "ZAI_CODING_KEY") and url.rstrip("/") != coding:
+            parser.error("ZAI_CODING_KEY requires the Coding Plan endpoint")
+    if uses(args.embed_api_key_env, "ZAI_CODING_KEY"):
+        parser.error("ZAI_CODING_KEY cannot be used for embeddings")
+
+
 def use_endpoint(parser, args):
     endpoint = urlsplit(args.url)
     if endpoint.scheme not in ("http", "https") or not endpoint.hostname:
@@ -117,7 +137,7 @@ def guard_hits(row, cards):
     guards = [SourceCopyGuard(session) for session in _to_sessions(row)]
     hits = 0
     for card in cards:
-        atom = {**card, "object": card["value"]}
+        atom = {**card, "object": card["value"], "_event": card.get("event")}
         hits += any(guard.matches(atom) for guard in guards)
     return hits
 
@@ -149,6 +169,10 @@ def open_memory(args, *, path=None, derived=False):
     from systems.interactive import EmbedChoice, InteractiveMemory, LLMChoice
 
     mode = {"derived_only": True} if derived else {}
+    if args.detailed_events:
+        mode["detailed_events"] = True
+    if args.repair_replies:
+        mode["repair_replies"] = True
     llm = (LLMChoice(protocol="mock") if args.mode == "structure" else
            LLMChoice(protocol="openai", model=args.model, base_url=args.url, api_key=args.api_key or "local"))
     return InteractiveMemory(
@@ -349,7 +373,8 @@ def summary(records):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("structure", "ingest", "audit", "answer", "replay"),
+    parser.add_argument("mode", choices=("structure", "ingest", "audit", "answer", "replay",
+                                         "snapshot", "snapshot-replay"),
                         help="structure runs CPU-only mock write/search/answer and never judges QA")
     parser.add_argument("--data", type=Path, default=ROOT / "data/longmemeval/longmemeval_oracle.json")
     parser.add_argument("--out", type=Path, required=True)
@@ -363,11 +388,40 @@ def main():
     parser.add_argument("--operation-timeout", type=float, default=180)
     parser.add_argument("--question-id", action="append", help="Isolated diagnostic on named IDs")
     parser.add_argument("--full", action="store_true", help="All rows instead of the fixed pilot")
+    parser.add_argument("--snapshot-llm", choices=("mock", "openai"),
+                        help="snapshot defaults to mock. Replay is offline unless openai is explicitly selected.")
+    parser.add_argument("--snapshot-embedding", choices=("none", "hash", "openai"),
+                        help="Snapshot only. hash is a deterministic offline test double, not a semantic model.")
+    parser.add_argument("--embed-url")
+    parser.add_argument("--embed-model")
+    parser.add_argument("--embed-api-key-env")
+    parser.add_argument("--judge-url", help="Use a separate judge endpoint, with its own key if required")
+    parser.add_argument("--judge-model", help="Judge model for live snapshots. Defaults to the reader.")
+    parser.add_argument("--judge-api-key-env")
+    parser.add_argument("--snapshot-sha256", help="Trusted manifest SHA-256 to pin on snapshot-replay")
+    parser.add_argument("--typed-memory", action=argparse.BooleanOptionalAction, default=None)
+    writers = parser.add_mutually_exclusive_group()
+    writers.add_argument("--repair-replies", action="store_true",
+                         help="Enable one bounded extra call for missing structured assistant lists")
+    writers.add_argument("--detailed-events", action="store_true",
+                        help="Request explicit event arguments and ordered replies during extraction")
+    parser.add_argument("--adaptive-retrieval", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--reader-effort", choices=("low", "medium", "high"),
+                        help="Optional OpenAI-compatible reasoning_effort for first answers only")
+    parser.add_argument("--evidence-tokens", type=int)
     args = parser.parse_args()
+    if args.detailed_events and args.mode not in ("ingest", "structure", "snapshot"):
+        parser.error("--detailed-events selects a writer. Replay uses the existing cards.")
+    if args.repair_replies and args.mode not in ("ingest", "structure", "snapshot"):
+        parser.error("--repair-replies selects a writer. Replay uses the existing cards.")
+    check_benchmark_routes(parser, args)
+    root = args.source_root.resolve()
+    sys.path[:0] = [str(root / "src"), str(root), str(ROOT)]
+    if args.mode in ("snapshot", "snapshot-replay"):
+        from scripts.oracle_snapshot import run
+        return run(args)
     use_endpoint(parser, args)
     args.out.mkdir(parents=True, exist_ok=True)
-    root = args.source_root.resolve()
-    sys.path[:0] = [str(root / "src"), str(root)]
     from lmem.evals.longmemeval import load_questions
     from systems import interactive
     if not Path(interactive.__file__).resolve().is_relative_to(root):
@@ -407,7 +461,8 @@ def main():
               "question_ids": [r["question_id"] for r in rows],
               "local_model": "mock" if args.mode == "structure" else args.model,
               "request_timeout_s": args.request_timeout, "operation_timeout_s": args.operation_timeout,
-              "embedding": "none", "workers": args.workers, "mode": args.mode}
+              "embedding": "none", "workers": args.workers, "mode": args.mode,
+              "detailed_events": args.detailed_events, "repair_replies": args.repair_replies}
     result_dir = args.results or args.out
     result_dir.mkdir(parents=True, exist_ok=True)
     manifest = result_dir / (args.mode + ".json")

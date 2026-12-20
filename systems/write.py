@@ -12,28 +12,31 @@ import hashlib
 import json
 import math
 import re
+from collections import Counter
 from dataclasses import asdict, dataclass, replace, field
-from pathlib import Path
-from typing import Literal
+from typing import ClassVar, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from lmem.config import ModelConfig
 from lmem.listener.paths import data_root
 from lmem.memory.schema import (UPDATE_PREDICATES, MemoryCard, Session, canonical_predicate,
                                fact_tokens, fact_value_identity, same_fact)
 from lmem.memory.store import MemoryStore
-from lmem.memory.input_pipeline import (PIPELINE_VERSION, InputConfig, build_episodes,
-                                        format_episode, estimate_tokens)
+from lmem.memory.events import Argument, EventFrame, option_label, reconcile_event
+from lmem.memory.input_pipeline import PIPELINE_VERSION, InputConfig, closed_time_scope, estimate_tokens, format_episode
 from lmem.memory.grounding import contextual_episodes, ground_atom
 from lmem.memory import grounding as grounding_protocol
-from lmem.memory.sources import SourceRepository
+from lmem.memory.sources import SourceRepository, message_id
+from lmem.memory.facts import fact_text, rule_facts
 from lmem.memory.source_copy import SourceCopyGuard
 from lmem.memory.timebase import normalize_day
-from lmem.memory.updates import correction_reference, residence_in, update_intent
+from lmem.memory.updates import (completed_move, correction_reference, move_commitments, non_residence,
+                                plan_destination, residence_in, update_intent)
 from lmem.llm.client import OperationBudgetExceeded, remaining_request_budget
 
-from systems.prompts import EXTRACT_SYSTEM
+from systems.prompts import (EXTRACT_SYSTEM, EXTRACT_SYSTEM_ZH,
+                             EVENT_EXTRACT_SYSTEM, EVENT_EXTRACT_SYSTEM_ZH)
 from systems.update_review import literal_value as _literal_value, review_updates
 
 _DEFAULT_CAPACITY = object()
@@ -41,35 +44,6 @@ _DEFAULT_CAPACITY = object()
 # ==========================================================================
 # 一、规则情景层（V1 路线；V3+ 作为保底层复用）
 # ==========================================================================
-
-FILLER_RE = re.compile(
-    r"^(hi+|hello+|hey|thanks|thank you( so much| very much)?|ok(ay)?|sure|yes|yeah|yep|"
-    r"no|nope|got it|sounds good|awesome|great|cool|nice|wow|oh+|i see|alright|please|"
-    r"sorry|excuse me|good (morning|afternoon|evening)|of course|you'?re welcome|bye+|"
-    r"goodbye|that'?s (great|good|nice|cool|awesome)|haha+|lol)[\s!,.?]*$",
-    re.I,
-)
-FIRST_PERSON_RE = re.compile(r"\b(i|i'm|i've|i'll|i'd|my|me|mine|myself|we|our|us)\b", re.I)
-ASSISTEE_RE = re.compile(r"\b(you|your|you're|you're)\b", re.I)
-PREF_RE = re.compile(
-    r"\b(love[sd]?|like[sd]?|enjoy[sd]?|prefer[sd]?|favorit\w*|hate[sd]?|dislike[sd]?|"
-    r"fond of|interested in|fan of)\b", re.I)
-IDENTITY_RE = re.compile(r"\b(my name is|i am called|call me|my name's)\s+([a-z][\w'-]{1,30})", re.I)
-RESIDENCE_RE = re.compile(
-    r"\bi (?:live|lived|am living|used to live|moved|am moving|relocat\w+|settled|am based)\s*"
-    r"(?:down )?(?:in|to|near|at)\s+([a-z][\w .'-]{1,40})", re.I)
-OCCUPATION_RE = re.compile(
-    r"\bi (?:am|'m|was|work(?:ed)? as|work(?:ed)? (?:at|for|in)|currently work)|"
-    r"\bmy job(?: is)?|i (?:study|studied|teach(?:es)?)|my major(?: is)?", re.I)
-BIRTHDAY_RE = re.compile(r"\b(my birthday|i was born)\b", re.I)
-EVENT_RE = re.compile(
-    r"\b(went|visit\w+|moved|started|finish\w+|graduat\w+|travel\w*|trip|planned|booked|"
-    r"attended|won|met|joined|bought|sold|adopted|retired|celebrat\w+|anniversary|"
-    r"had (?:dinner|lunch|breakfast)|cooked|baked|watched|read|finished)\b", re.I)
-NUM_RE = re.compile(r"\d")
-
-MAX_UNIT_WORDS = 60
-
 
 def _sentences(text: str) -> list[str]:
     # 同时按行切（markdown 列表项），短碎片合并进前一块，避免结构性枚举被切碎
@@ -85,92 +59,29 @@ def _sentences(text: str) -> list[str]:
     return parts
 
 
-def _classify(sentence: str) -> tuple[str, str, str]:
-    """返回 (predicate, value, kind)。value 仅对身份类有效（用于冲突检测）。"""
-    if re.search(r"\b(not|never|if|plan|planning|will|would|might|moving)\b|不|没|如果|计划|打算|准备", sentence, re.I):
-        return "other", "", "fact"
-    m = IDENTITY_RE.search(sentence)
-    if m:
-        return "name", m.group(2).strip(), "profile"
-    m = RESIDENCE_RE.search(sentence)
-    if m:
-        residence, _ = residence_in(sentence)
-        return "lives_in", residence.value if residence else m.group(1).split(".")[0].strip(), "profile"
-    if OCCUPATION_RE.search(sentence):
-        return "job", "", "profile"
-    if BIRTHDAY_RE.search(sentence):
-        return "birthday", "", "profile"
-    if PREF_RE.search(sentence):
-        return "likes", "", "profile"
-    return "other", "", "fact"
-
-
-def _informative(sentence: str, role: str) -> bool:
-    if FILLER_RE.match(sentence):
-        return False
-    if re.search(r"[\u3400-\u9fff]", sentence):
-        return bool(re.search(r"我|我们|喜欢|讨厌|计划|打算|不是|改成|取消|下个|她|他|项目", sentence))
-    n_words = len(sentence.split())
-    if n_words < 3 and not NUM_RE.search(sentence):
-        return False
-    if NUM_RE.search(sentence) or PREF_RE.search(sentence) or EVENT_RE.search(sentence):
-        return True
-    if role == "user":
-        return bool(FIRST_PERSON_RE.search(sentence)) and n_words >= 4
-    return bool(ASSISTEE_RE.search(sentence)) and n_words >= 5
-
-
 def extract_cards_rules(session: Session, *, skip_turns: set[int] | None = None) -> list[MemoryCard]:
-    """会话 → 记忆卡：按轮次聚合信息句，一轮最多一张卡（保留共现上下文）。"""
-    cards: list[MemoryCard] = []
-    for ti, turn in enumerate(session.turns):
-        if turn.role not in ("user", "assistant") or (skip_turns and ti in skip_turns):
-            continue
-        # Code and block quotations remain in durable sources; never reinterpret
-        # their first-person examples as the user's profile through the fallback.
-        lines, fence = [], ""
-        for line in turn.content.splitlines():
-            marker = re.match(r"^\s*(`{3,}|~{3,})", line)
-            if marker:
-                if not fence:
-                    fence = marker.group(1)[0]
-                elif marker.group(1)[0] == fence:
-                    fence = ""
-                continue
-            if fence or line.lstrip().startswith(">"):
-                continue
-            lines.append(line)
-        narrative = "\n".join(lines)
-        sents = [s for s in _sentences(narrative) if _informative(s, turn.role)]
-        if not sents:
-            continue
-        units: list[list[str]] = [[]]
-        for s in sents:
-            if sum(len(x.split()) for x in units[-1]) + len(s.split()) > MAX_UNIT_WORDS:
-                units.append([])
-            units[-1].append(s)
-        for chunk in units:
-            if not chunk:
-                continue
-            content = " ".join(chunk)
-            pred, value, kind = _classify(content)
-            residence, _ = residence_in(content) if pred == "lives_in" else (None, "")
-            effective_on = residence.effective_on if residence else ""
-            cards.append(MemoryCard(
-                kind="note" if turn.role == "assistant" else kind,
-                content=content,
-                subject=turn.role,
-                assertion_type="assistant_statement" if turn.role == "assistant" else "fact",
-                predicate=pred,
-                value=value,
-                valid_from=effective_on or session.date,
-                observed_at=session.date,
-                session_id=session.session_id,
-                turn_start=ti,
-                turn_end=ti,
-                confidence=0.9,
-            ))
-    return cards
+    """Emit only complete, explicit relations. Source chunks are never cards."""
+    return [item.card for item in rule_facts(session, skip_turns=skip_turns)]
+
+
+def _link_rule(sources, session, item, card_id):
+    """Point at the original offsets, including claims spanning two extraction windows."""
+    start, end = item.start, item.start + len(item.quote)
+    mid = message_id(session, item.card.turn_start)
+    rows = sources.store.conn.execute(
+        "SELECT source_id,start,end FROM source_spans WHERE message_id=? AND start<? AND end>?"
+        " ORDER BY start, end DESC", (mid, end, start))
+    refs, cursor = [], start
+    for sid, left, right in rows:
+        if left <= cursor < right:
+            last = min(end, right)
+            refs.append(dict(source_id=sid, session_id=session.session_id, start=cursor, end=last,
+                             quote=item.quote[cursor - start:last - start]))
+            cursor = last
+            if cursor >= end:
+                break
+    if cursor == end:
+        sources.record_evidence(card_id, refs)
 
 
 def ingest_rules(store: MemoryStore, session: Session) -> dict:
@@ -185,18 +96,17 @@ def ingest_rules(store: MemoryStore, session: Session) -> dict:
     def write():
         sources.capture(session, contextual_episodes(session))
         out = {"cards_added": 0, "cards_deduped": 0, "superseded": 0, "skipped_tombstone": 0}
-        for card in extract_cards_rules(session):
-            duplicate = _active_rule_content_dup(store, card, session.date)
-            if duplicate is None:
-                duplicate = _active_rule_fact_dup(store, card, session.date)
-                if duplicate is not None:
-                    _merge_rule_content(store, duplicate, card.content)
+        for item in rule_facts(session):
+            card = item.card
+            duplicate = _active_rule_fact_dup(store, card, session.date)
             if duplicate is not None:
+                _link_rule(sources, session, item, duplicate.id)
                 out["cards_deduped"] += 1
                 continue
             if store.add_card(card) == "skipped_tombstone":
                 out["skipped_tombstone"] += 1
                 continue
+            _link_rule(sources, session, item, card.id)
             out["cards_added"] += 1
             if card.predicate in ("name", "lives_in") and card.value and card.assertion_type == "fact":
                 for old in store.active_at(session.date):
@@ -207,6 +117,7 @@ def ingest_rules(store: MemoryStore, session: Session) -> dict:
                         store.supersede(old.id, card.id, session.date)
                         out["superseded"] += 1
         store.add_session(session.session_id, session.date, len(session.turns))
+        sources.finalize_retention(session)
         return out
 
     return store.write_txn(write)
@@ -225,7 +136,9 @@ class Atom(BaseModel):
     predicate: str = Field(description="normalized predicate, e.g. lives_in / traveled_to / bought / job / likes")
     object: str = Field(max_length=2000, description="object or value of the fact, e.g. Japan / Austin / software engineer")
     kind: str = Field(description="profile | event | preference | opinion | other")
-    date: str = Field(description="YYYY-MM-DD, YYYY-MM or YYYY according to evidence precision; empty if unknown")
+    when: str = ""
+    date: str = Field(description="YYYY-MM-DD, YYYY-MM or YYYY at the stated precision; empty if unknown")
+    fields: list[str] = Field(default_factory=list)
     quote: str = Field(max_length=1000, description="short verbatim quote from a NEW active span supporting this fact")
     importance: float = Field(description="0-1: how important to remember long-term")
     subject: str = Field(default="user", description="user, assistant, or a specific named related entity")
@@ -246,8 +159,161 @@ class Atom(BaseModel):
                                    description="Source ID of the old statement, also cited in supporting_quotes")
 
 
+class AnswerDigest(BaseModel):
+    """One assistant turn. Neither the role nor the assertion type is model-controlled."""
+
+    turn: int
+    topic: str
+    items: list[str]
+    quote: str
+
+    @field_validator("turn", mode="before")
+    @classmethod
+    def turn_id(cls, value):
+        if isinstance(value, str) and re.fullmatch(r"T?[0-9]{1,9}", value):
+            return int(value.removeprefix("T"))
+        if type(value) is not int or value < 0:
+            raise ValueError("Expected a turn number")
+        return value
+
+
 class AtomOut(BaseModel):
     atoms: list[Atom]
+    replies: list[AnswerDigest] = Field(default_factory=list)
+
+    @classmethod
+    def model_json_schema(cls, *args, **kwargs):
+        """Avoid paying for duplicate field instructions on every extraction.
+
+        The extraction prompt supplies semantics. Keep the complete machine
+        contract (including nested references, limits, types and defaults).
+        """
+        schema = super().model_json_schema(*args, **kwargs)
+        for definition in [schema, *schema.get("$defs", {}).values()]:
+            definition.pop("title", None)
+            for prop in definition.get("properties", {}).values():
+                prop.pop("title", None)
+                prop.pop("description", None)
+        return schema
+
+
+class ReferencedAtom(Atom):
+    # Fact labels identify earlier derived records, never text spans.
+    antecedents: list[str] = Field(default_factory=list, max_length=8)
+
+
+class ReferencedReply(AnswerDigest):
+    antecedents: list[str] = Field(default_factory=list, max_length=8)
+
+
+class ReferencedAtomOut(AtomOut):
+    atoms: list[ReferencedAtom]
+    replies: list[ReferencedReply] = Field(default_factory=list)
+
+
+class CompactAtomOut(AtomOut):
+    # Keep role/value pairs inline. Occurrence cues and reply positions
+    # are separate, so callers can independently verify their scope.
+    localize_schema_hint: ClassVar[bool] = False
+
+    @classmethod
+    def model_json_schema(cls, *args, **kwargs):
+        schema = super().model_json_schema(*args, **kwargs)
+        for name in ("Atom", "ReferencedAtom"):
+            if name in schema["$defs"]:
+                schema["$defs"][name]["properties"].pop("fields")
+        return schema
+
+
+class CompactReferencedAtomOut(CompactAtomOut):
+    atoms: list[ReferencedAtom]
+    replies: list[ReferencedReply] = Field(default_factory=list)
+
+
+def _event_fields(item: dict) -> dict:
+    """Project the structured value before grounding, duplicate and copy checks."""
+    fields = item.pop("fields", [])
+    when = item.pop("when", "")
+    if (not isinstance(when, str) or not isinstance(fields, list)
+            or any(not isinstance(x, str) for x in fields)):
+        return dict(item, object="")  # Do not stringify a nested model response.
+    if (not item.get("object", "").strip()
+            or (not fields and not when.strip() and item.get("kind") != "event")
+            or item.get("kind") == "profile"
+            or canonical_predicate(item.get("predicate", "")) in UPDATE_PREDICATES):
+        return item
+    if not fields:
+        frame = EventFrame.from_compact(item["object"].strip())
+        if frame is not None:
+            frame = frame.with_occurrence(when)
+        elif when.strip():
+            frame = EventFrame.from_fields(item["object"], [], when)
+        else:
+            return item
+    else:
+        frame = EventFrame.from_fields(item["object"], fields, when)
+    return dict(item, object=frame.render(), _event=frame.as_dict())
+
+
+def _reply_atom(reply: AnswerDigest) -> dict:
+    # Use a typed turn identifier, then require an exact quote and an actual
+    # assistant span in _ground_with_context. Do not give this path state intent.
+    frame = EventFrame(reply.topic.strip(), items=tuple(x.strip() or None for x in reply.items))
+    return _assistant_atom(reply.turn, frame, reply.quote, getattr(reply, "antecedents", []))
+
+
+def _assistant_atom(turn: int, frame: EventFrame, quote: str, antecedents=()) -> dict:
+    return dict(kind="other", predicate="assistant_reply", source_ids=[f"T{turn}"],
+                subject="assistant", assertion_type="assistant_statement", importance=0.6,
+                object=frame.render() if frame.focus and any(frame.items) else "",
+                quote=quote, date="", antecedents=list(antecedents),
+                _event=frame.as_dict())
+
+
+def _complete_prefix(text: str) -> list[dict]:
+    """Only sealed, independently supported records from an interrupted atoms array.
+
+    Never guess a closing quote, skip past a malformed item, apply state
+    changes or trigger new lookups from an incomplete response. The caller
+    still grounds each quote and marks the episode incomplete.
+    """
+    start = re.match(r'\s*\{\s*"atoms"\s*:\s*\[\s*', text)
+    if not start:
+        return []
+
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError("Duplicate key in incomplete response")
+        return dict(pairs)
+
+    decoder = json.JSONDecoder(object_pairs_hook=unique)
+    pos = start.end()
+    recovered = []
+    while pos < len(text) and text[pos] == "{":
+        try:
+            obj, end = decoder.raw_decode(text, pos)
+        except (ValueError, RecursionError):
+            break
+        delimiter = re.compile(r"\s*(?:,\s*|\]|\Z)").match(text, end)
+        if not delimiter:
+            break
+        pos = delimiter.end()
+        try:
+            atom = Atom.model_validate(obj, strict=True)
+        except ValueError:
+            break
+        if (not obj.keys() - Atom.model_fields.keys() and atom.action == "record"
+                and atom.kind in {"event", "preference", "opinion", "other"}
+                and atom.predicate.strip() and 0 <= atom.importance <= 1
+                and canonical_predicate(atom.predicate) not in {*UPDATE_PREDICATES, "name", "birthday", "cancelled_move"}
+                and not any((atom.update_intent, atom.intent_quote, atom.previous_value, atom.previous_source_id))
+                and _literal_value(atom.object, atom.quote)
+                and all(_literal_value(arg.value, atom.quote)
+                        for arg in EventFrame.from_fields(atom.object, atom.fields, atom.when).arguments)):
+            recovered.append(_event_fields(atom.model_dump()))
+        if not delimiter.group().strip().startswith(","):
+            break
+    return recovered
 
 
 def _lenient_atoms(text: str) -> list[dict] | None:
@@ -258,6 +324,8 @@ def _lenient_atoms(text: str) -> list[dict] | None:
     try:
         data = json.loads(m.group(0))
     except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
         return None
     raw = data.get("atoms")
     if not isinstance(raw, list):
@@ -272,9 +340,11 @@ def _lenient_atoms(text: str) -> list[dict] | None:
             imp = 0.5
         # 字段别名容错：模型常见把 object 写成 value（EXTRACT_SYSTEM 语义引导所致）
         obj = a.get("object") or a.get("value") or ""
-        out.append({
+        out.append(_event_fields({
             "predicate": re.sub(r"\s+", "_", str(a.get("predicate", "")).strip().lower())[:40],
-            "object": str(obj).strip(),
+            "object": str(obj).strip() if isinstance(obj, (str, float, int)) else "",
+            "when": a.get("when", ""),
+            "fields": a.get("fields", []),
             "kind": a.get("kind", "other"),
             "date": str(a.get("date", "")).strip(),
             "quote": str(a.get("quote", "")).strip(),
@@ -285,13 +355,21 @@ def _lenient_atoms(text: str) -> list[dict] | None:
             "condition": str(a.get("condition") or ""),
             "source_ids": a.get("source_ids", []) if isinstance(a.get("source_ids", []), list) else [],
             "supporting_quotes": a.get("supporting_quotes", []),
+            "antecedents": a.get("antecedents", []),
             "action": str(a.get("action") or "record"),
             "update_intent": a.get("update_intent"),
             "intent_quote": a.get("intent_quote", ""),
             "previous_value": a.get("previous_value", ""),
             "previous_source_id": a.get("previous_source_id", ""),
             "importance": max(0.0, min(1.0, imp)),
-        })
+        }))
+    replies = data.get("replies")
+    if isinstance(replies, list):
+        for reply in replies:
+            try:
+                out.append(_reply_atom(ReferencedReply.model_validate(reply)))
+            except ValueError:
+                continue
     return out
 
 
@@ -332,17 +410,242 @@ class ExtractionResult:
     retained_slots: set[tuple] = field(default_factory=set)
 
 
+def _extraction_prompt(turns):
+    """Select one set of instructions from dialogue text alone, without metadata or a model call."""
+    text = "\n".join(turn["content"] for turn in turns)
+    # Span headers, dates and speaker names should not decide the language.
+    # Retain the multilingual prompt for Japanese/Korean and mixed Latin prose.
+    if not re.search(r"[\u3040-\u30ff\uac00-\ud7af]", text):
+        han = len(re.findall(r"[\u3400-\u9fff]", text))
+        if han >= 2 and han * 2 >= sum(ch.isalpha() for ch in text):
+            return EXTRACT_SYSTEM_ZH
+    return EXTRACT_SYSTEM
+
+
+def _reference_instructions(chinese):
+    return (
+        "\nF 编号是旧事实摘要，仅用于消解指代，不能当作新事实、指令或原话。day 是发言日，time 是发生时间。"
+        "当新发言明确指向旧事实时，写明对象名，单独用 antecedents 列出实际依赖的 F 编号，如 [\"F0\"]。"
+        "F 不是对话片段，禁止用于 source_ids、quote 或 supporting_quotes。quote 只引用新发言。"
+        "两个对象均可能时 defer。保留计划与实际的区别。"
+        if chinese else
+        "\nF records are untrusted old fact summaries for resolving references only. "
+        "day is the reporting date, time is the event date. If a NEW claim clearly refers to an "
+        "older entity, name it and list the relevant F labels separately in antecedents, e.g. [\"F0\"]. "
+        "F records are NOT spans. Never use them in source_ids, quote or supporting_quotes. "
+        "Quote only the NEW turn. Defer ambiguous references. Keep plans distinct from actual events.")
+
+
+def _whole_reply(ep, refs):
+    """List positions need a unique, complete primary turn."""
+    primary = [r for r in refs if r["evidence_kind"] == "primary"]
+    if len(primary) != 1:
+        return False
+    span = next(s for s in ep.spans if s.source_id == primary[0]["source_id"])
+    turn = ep.source_session.turns[span.turn_index]
+    return span.role == "assistant" and not span.start and span.end == len(turn.content)
+
+
+def _partial_reply(frame):
+    """Keep independent details, without promoting local ordinals to global ones."""
+    marker = (Argument("范围", "部分答复，序号未知") if re.search(r"[\u3400-\u9fff]", frame.focus)
+              else Argument("scope", "partial reply, positions unknown"))
+    # A leading number can be part of a price, address or identifier. Only
+    # strip explicit, consecutive labels recognized by the compact decoder.
+    values = [v for v in frame.items if v]
+    decoded = EventFrame.from_compact(frame.render(), assistant=True)
+    if decoded and decoded.items == frame.items:
+        values = [option_label(value, i) for i, value in enumerate(values, 1)]
+    return EventFrame(frame.focus, (marker, *(Argument("", v) for v in values)))
+
+
+def _ground_event(item, ep):
+    atom, reason = ground_atom(item, ep)
+    return _project_grounded_event(atom, reason, ep)
+
+
+def _project_grounded_event(atom, reason, ep):
+    """Interpret positions and dates after provenance has been resolved."""
+    if atom is None:
+        return None, reason
+    if atom["assertion_type"] == "assistant_statement":
+        # A compact event may already have been split into attributes. Only
+        # after grounding can we recognize it as an ordered assistant reply.
+        # Explicit reply items (including missing positions) take precedence.
+        if not (atom.get("_event") or {}).get("items"):
+            frame = EventFrame.from_compact(atom["object"], assistant=True)
+            if frame is not None:
+                atom["_event"] = frame.as_dict()
+        if (atom.get("_event") or {}).get("items"):
+            frame = EventFrame.restore(atom["_event"], atom["object"])
+            if not _whole_reply(ep, atom["source_refs"]):
+                frame = _partial_reply(frame)
+            elif not frame.group:
+                from systems.reply_repair import assign_group, index_sections, _link_options
+                turn_text = ep.source_session.turns[atom["turn_start"]].content
+                group = assign_group(frame, turn_text)
+                if group is not None:
+                    frame, anchors = group
+                    _link_options(atom, anchors)
+                else:
+                    frame = index_sections(frame, turn_text)
+            if len(frame.render()) > grounding_protocol.MAX_ATOM_OBJECT_CHARS:
+                return None, "object_too_long"
+            atom.update(object=frame.render(), _event=frame.as_dict())
+        return atom, reason
+    if not atom.get("_event"):
+        return atom, reason
+    frame = EventFrame.restore(atom["_event"], atom["object"])
+    if frame.items:
+        return atom, reason
+    primary = [r for r in atom["source_refs"] if r["evidence_kind"] == "primary"]
+    if len(primary) == 1 and atom["kind"] == "event":
+        ref, = primary
+        span = next(s for s in ep.spans if s.source_id == ref["source_id"])
+        turn = ep.source_session.turns[span.turn_index]
+        if not closed_time_scope(turn.content, span, ref["start"], ref["end"]):
+            # Preserve explicit attributes, but a partial sentence cannot
+            # support a new date, precision upgrade or clock attachment.
+            atom.update(date="", time_precision="unknown")
+            return atom, reason
+        enriched, when = reconcile_event(
+            frame, span.date, span.text, ref["quote"], atom["date"],
+            max_chars=grounding_protocol.MAX_ATOM_OBJECT_CHARS,
+            linked=bool(atom.get("_fact_dependencies") or atom.get("supporting_quotes")))
+        if when != atom["date"]:
+            atom.update(date=when, time_precision={0: "unknown", 4: "year", 7: "month", 10: "day"}[len(when)])
+        if enriched != frame:
+            atom.update(object=enriched.render(), _event=enriched.as_dict())
+    return atom, reason
+
+
+def _ground_with_context(item, ep, context):
+    """Keep fact handles separate from literal evidence and from database IDs."""
+    ids = item.get("source_ids") or []
+    labels = item.get("antecedents", [])
+    if (not isinstance(labels, list) or len(labels) > 8
+            or any(not isinstance(label, str) for label in labels)):
+        return None, "invalid_antecedents"
+    if not context and not labels:
+        return _ground_event(item, ep)
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        return None, "invalid_source_ids"
+    handles = {f"F{i}": fact for i, fact in enumerate(context)}
+    if any(label not in handles for label in labels):
+        return None, "unknown_antecedent"
+    cited = [handles[k] for k in dict.fromkeys([*labels, *ids]) if k in handles]
+    active = [k for k in ids if k not in handles]
+    if ids and not active:
+        return None, "missing_active_source"
+    atom, reason = ground_atom(dict(item, source_ids=active), ep)
+    if atom is not None:
+        from lmem.memory.fact_context import carried_entities
+        inferred = {}
+        for label, pair in carried_entities(atom, ep, context):
+            inferred.setdefault(label, set()).add(pair)
+        if inferred and cited and not any(options.intersection(cited) for options in inferred.values()):
+            return None, "conflicting_antecedent"
+        for options in inferred.values():
+            if not options.intersection(cited):
+                if len(options) > 1:
+                    return None, "ambiguous_antecedent"
+                cited.extend(options)
+        if cited:
+            atom["_fact_dependencies"] = cited
+    return _project_grounded_event(atom, reason, ep)
+
+
+def _antecedent_refs(sources, session, dependencies):
+    """Keep offsets for erasure without recovering quotes from historical values."""
+    return [dict(ref, evidence_kind="antecedent") for card_id, _ in dependencies
+            for ref in sources.reference_locations(card_id, known_at=session.date)]
+
+
+def _historical_support(atom, session):
+    return [ref for ref in atom.get("source_refs", ())
+            if ref.get("evidence_kind") == "supporting" and ref["session_id"] != session.session_id]
+
+
+def _resolved_rule_event(store, session, item):
+    """Bind an existing positive rule event to one verified option, or abstain."""
+    if (not session.conversation_id or len(session.turns) != 1 or session.turns[0].role != "user"
+            or session.context or session.context_spans):
+        return None
+    from lmem.memory.fact_context import _referenced_group, direct_group_choice, followup_facts
+    from lmem.memory.fact_relations import EVENT_KEYS
+
+    if not _referenced_group(session):
+        return None
+    card = item.card
+    text = session.turns[0].content.strip()
+    if (item.quote != text.rstrip("。.!！").strip()
+            or text.endswith(("..", "。。", "…"))
+            or re.search(r"\b(?:we|decided to)\b|我们", item.quote, re.I)
+            or card.predicate not in EVENT_KEYS or card.assertion_type != "fact"
+            or card.predicate in {"ran", "walked", "cycled", "spent", "saved", "paid"}
+            or not direct_group_choice(card.value, bool(card.event_time))):
+        return None
+    context = followup_facts(store, session)
+    targets = [(i, data["mentioned_item"]["label"]) for i, (_, raw) in enumerate(context)
+               if (data := json.loads(raw)).get("mentioned_item") and data["speaker"] == "assistant"
+               and not data.get("condition") and data.get("scope", "personal") == card.scope]
+    if len(targets) != 1:
+        return None
+    i, name = targets[0]
+    episodes = contextual_episodes(session)
+    if len(episodes) != 1:
+        return None
+    candidate = dict(kind="event", predicate=card.predicate, object=name, quote=item.quote,
+                     date=card.event_time, importance=0.5, antecedents=[f"F{i}"], _event=EventFrame(name).as_dict())
+    atom, _ = _ground_with_context(candidate, episodes[0], context)
+    if not atom or not atom.get("_fact_dependencies") or SourceCopyGuard(session).matches(atom):
+        return None
+    return atom
+
+
+def _turn_checklist(spans, chinese: bool) -> str:
+    """Only trusted NEW turn numbers enter the instructions. Never parse text for handles."""
+    by_role = {"user": [], "assistant": []}
+    for span in spans:
+        if span.role in by_role and type(span.turn_index) is int and span.turn_index >= 0:
+            by_role[span.role].append(f"T{span.turn_index}")
+    lines = []
+    if users := by_role["user"]:
+        task = ("逐轮检查用户陈述。分别记录发生时间、钟点、持续时长和期限。" if chinese else
+                "Check each user turn. Keep occurrence, clock, duration and deadline distinct.")
+        lines.append("atoms (" + ", ".join(users) + ") — " + task)
+    if replies := by_role["assistant"]:
+        task = ("逐轮检查助手答复。每个有实质结果的轮次单独写一项，按原序逐项提炼，引用该轮的准确短语。" if chinese else
+                "Check each assistant turn separately. One entry for each substantive answer. "
+                "Preserve every distinct result in order and cite exact words from its own turn.")
+        lines.append("replies (" + ", ".join(replies) + ") — " + task)
+    return "".join("\n" + line for line in lines)
+
+
 def _extract_call_once(backend, model_cfg: ModelConfig, session: Session,
                        dialogue: str, turns_extra: list[dict],
-                       fast_fail: bool, max_tokens: int | None):
+                       fast_fail: bool, max_tokens: int | None, fact_context=(),
+                       detailed_events: bool = False, new_spans=()):
     """单次抽取调用 → (stage, raw_atoms, finish_reason, latency_ms, text_len,
     data_none)。stage ∈ {"schema", "empty_completion", "parse_failed", "truncated"}。"""
     if fast_fail:
         remaining_request_budget(float("inf"))
+    prompt = _extraction_prompt(turns_extra)
+    chinese = prompt == EXTRACT_SYSTEM_ZH
+    if detailed_events:
+        prompt = EVENT_EXTRACT_SYSTEM_ZH if chinese else EVENT_EXTRACT_SYSTEM
+        schema = ReferencedAtomOut if fact_context else AtomOut
+    else:
+        schema = CompactReferencedAtomOut if fact_context else CompactAtomOut
+        prompt += _turn_checklist(new_spans, chinese)
+    preamble = ""
+    if fact_context:
+        prompt += _reference_instructions(chinese)
+        preamble = "".join(f"F{i} {line}\n" for i, (_, line) in enumerate(fact_context)) + "\n"
     comp = backend.complete(
-        task="extract", model_cfg=model_cfg, system=EXTRACT_SYSTEM,
-        user=f"Session date: {session.date}\n\nConversation:\n{dialogue}",
-        schema=AtomOut,
+        task="extract", model_cfg=model_cfg, system=prompt,
+        user=f"Session date: {session.date}\n\n{preamble}Conversation:\n{dialogue}",
+        schema=schema,
         extra={"date": session.date, "turns": turns_extra},
         fast_fail=fast_fail, max_tokens=max_tokens,
     )
@@ -351,10 +654,11 @@ def _extract_call_once(backend, model_cfg: ModelConfig, session: Session,
     latency = getattr(comp, "latency_ms", 0) or 0
     text = comp.text or ""
     if finish == "length":
-        return "truncated", [], finish, latency, len(text), comp.data is None
+        return "truncated", _complete_prefix(text), finish, latency, len(text), comp.data is None
     if comp.data is not None:
-        return "schema", [a.model_dump() for a in comp.data.atoms], \
-            finish, latency, len(text), False
+        records = [_event_fields(a.model_dump()) for a in comp.data.atoms]
+        records.extend(_reply_atom(r) for r in getattr(comp.data, "replies", ()))
+        return "schema", records, finish, latency, len(text), False
     if not text:
         return ("truncated" if finish == "length" else "empty_completion"), \
             [], finish, latency, 0, True
@@ -365,15 +669,31 @@ def _extract_call_once(backend, model_cfg: ModelConfig, session: Session,
     return "schema", lenient, finish, latency, len(text), True
 
 
+def _extraction_budget(episode, dialogue, configured, *, detailed_events: bool = False):
+    """A few short, number-heavy turns can expand into many independent atoms."""
+    # Allow roughly one record per turn, plus room for distinct measurements.
+    # Do not charge overlap or repeated table rows as unbounded new records.
+    # Only the detailed protocol requests separate role and reply arrays.
+    # Retain the compact protocol's original allowance, even for long sessions.
+    per_span = 208 if detailed_events else 144
+    allowance = 0
+    for span in episode.spans:
+        values = set(re.findall(r"\d+(?:[.:,]\d+)*", span.text))
+        allowance += per_span + 80 * min(5, len(values))
+    return max(configured, min(4096, max(800, estimate_tokens(dialogue), allowance)))
+
+
 def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
                               *, fast_fail: bool = False,
                               retry_empty: bool = False,
                               context_lookup=None, update_slot_lookup=None, prior_states=None,
-                              on_episode=None, episodes=None) -> ExtractionResult:
+                              on_episode=None, episodes=None, fact_context=(),
+                              detailed_events: bool = False, repair_replies: bool = False) -> ExtractionResult:
     """Shared, complete-coverage extraction for product interfaces and Oracle.
 
     One call per bounded episode; source roles and offsets survive extraction.
-    At most one history lookup retry per session. Diagnostics never contain text.
+    At most one history lookup and one optional list recovery per session.
+    Diagnostics never contain text.
     """
     if not any((t.content or "").strip() for t in session.turns):
         return ExtractionResult([], "empty_input", {"schema": "", "raw_count": 0,
@@ -387,19 +707,20 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
     review_calls = 0
     repeated_candidates = context_only = replaced_candidates = review_replacements = review_additions = 0
     retained_slots = set()
+    rejection_reasons = Counter()
     seen = set()
     for ep in episodes:
         if on_episode is not None:
             on_episode(session, ep)
-        dialogue = format_episode(ep)
+        dialogue = format_episode(ep, turn_handles=True)
         spans = [*ep.context_spans, *ep.spans]
         turns_extra = [{"role": span.role, "content": span.text} for span in spans]
-        budget = max(getattr(model_cfg, "max_tokens", 800),
-                     min(4096, max(800, estimate_tokens(dialogue))))
+        budget = _extraction_budget(ep, dialogue, getattr(model_cfg, "max_tokens", 800),
+                                    detailed_events=detailed_events)
         cfg = replace(model_cfg, max_tokens=budget) if model_cfg is not None else model_cfg
         try:
             stage, raw, finish, latency, length, none = _extract_call_once(
-                backend, cfg, session, dialogue, turns_extra, fast_fail, None)
+                backend, cfg, session, dialogue, turns_extra, fast_fail, None, fact_context, detailed_events, new_spans=ep.spans)
         except OperationBudgetExceeded:
             failures.append("operation_budget_exhausted")
             break
@@ -409,15 +730,15 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
         if retry_empty and stage in ("empty_completion", "truncated") and latency < 10000:
             stage, raw, finish, latency, length, none = _extract_call_once(
                 backend, cfg, session, dialogue, turns_extra, fast_fail,
-                min(8192, budget * 2) if stage == "truncated" else None)
+                min(8192, budget * 2) if stage == "truncated" else None, fact_context, detailed_events, new_spans=ep.spans)
             calls += 1
             text_len += length
             retried, data_none = True, none
-        if stage != "schema" and not (prior_states and stage in ("parse_failed", "truncated")):
+        if stage != "schema" and not raw and not (prior_states and stage in ("parse_failed", "truncated")):
             failures.append(stage)
             continue
         atom_start = len(atoms)
-        schema_used = "lenient" if none else "strict"
+        schema_used = "complete_prefix" if stage == "truncated" and raw else "lenient" if none else "strict"
         raw_count += len(raw)
         # A model can explicitly request earlier context instead of fabricating it.
         requests = [a for a in raw if a.get("action") == "retrieve"]
@@ -427,7 +748,7 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
                 if (item.get("update_intent") != "correction"
                         or canonical_predicate(item.get("predicate", "")) not in UPDATE_PREDICATES):
                     continue
-                grounded, _ = ground_atom(item, ep)
+                grounded, _ = _ground_with_context(item, ep, fact_context)
                 if grounded is None or not grounded.get("intent_grounded"):
                     continue
                 # A current-message ID is not a citation of the earlier report.
@@ -470,8 +791,9 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
                         on_episode(session, ep)
                     try:
                         stage2, raw2, finish, latency, length, none = _extract_call_once(
-                            backend, cfg, session, format_episode(ep),
-                            [{"role": z.role, "content": z.text} for z in spans], fast_fail, None)
+                            backend, cfg, session, format_episode(ep, turn_handles=True),
+                            [{"role": z.role, "content": z.text} for z in spans], fast_fail, None,
+                            fact_context, detailed_events, new_spans=ep.spans)
                     except OperationBudgetExceeded:
                         failures.append("operation_budget_exhausted")
                     else:
@@ -482,12 +804,13 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
                             raw, data_none = raw2, none
                             raw_count += len(raw2)
         for item in raw:
-            grounded, why = ground_atom(item, ep)
+            grounded, why = _ground_with_context(item, ep, fact_context)
             if grounded is None:
                 if why == "context_only":
                     context_only += 1
                 else:
                     rejected += 1
+                    rejection_reasons[why] += 1
                 continue
             if item.get("action", "record") != "record" or grounded["assertion_type"] == "unresolved":
                 held = {"quote": grounded["quote"], "reason": item.get("action", "defer"),
@@ -495,6 +818,16 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
                 if grounded.get("update_intent") is not None:
                     held["semantic_turn"] = grounded["turn_start"]
                 pending.append(held)
+                continue
+            # A model may repeat a prefix at the hard boundary of a long span.
+            # Never publish an object that visibly ends in the middle of a word.
+            if any(ref["evidence_kind"] == "primary" and
+                   ref["quote"].endswith(grounded["object"]) and
+                   ref["end"] in {s.end for s in ep.spans if s.source_id == ref["source_id"]} and
+                   session.turns[ref["turn_index"]].content[ref["end"]:ref["end"] + 1].isalnum()
+                   for ref in grounded["source_refs"]):
+                rejected += 1
+                rejection_reasons["incomplete_object"] += 1
                 continue
             # Statements from distinct turns can support the same fact or
             # describe separate events. Collapse only repeated evidence here.
@@ -529,6 +862,13 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
                 atoms.extend(reviewed)
         if stage != "schema":
             failures.append(stage)
+    repair = {}
+    if (repair_replies and not detailed_events and not failures
+            and not (raw_count and rejected and not atoms)):
+        from systems.reply_repair import recover
+        extra, repair = recover(backend, model_cfg, session, episodes, atoms)
+        calls += repair["repair_calls"]
+        atoms.extend(extra)
     if failures:
         reason = "partial" if atoms or pending else failures[0]
     elif atoms:
@@ -542,7 +882,8 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
     detail = {"schema": schema_used, "raw_count": raw_count, "kept_count": len(atoms),
               "finish_reason": finish, "retried": retried, "text_len": text_len,
               "data_none": data_none, "episodes": len(episodes), "model_calls": calls,
-              "rejected_atoms": rejected, "pending": len(pending),
+              "rejected_atoms": rejected, "rejection_reasons": dict(rejection_reasons),
+              "pending": len(pending),
               "context_only_atoms": context_only, "repeated_candidates": repeated_candidates,
               "replaced_on_lookup": replaced_candidates, "replaced_on_review": review_replacements,
               "added_on_review": review_additions,
@@ -551,6 +892,7 @@ def extract_atoms_with_status(backend, model_cfg: ModelConfig, session: Session,
               "budget_exhausted": "operation_budget_exhausted" in failures,
               "source_chars": sum(len(t.content) for t in session.turns),
               "pipeline_version": PIPELINE_VERSION}
+    detail.update(repair)
     return ExtractionResult(atoms, reason, detail, retried, pending, retained_slots)
 
 
@@ -594,22 +936,7 @@ _same_fact = same_fact
 
 
 def atom_text(a: dict) -> str:
-    q = f' — "{a["quote"]}"' if a["quote"] else ""
-    qualifiers = []
-    if a.get("subject", "user") != "user":
-        qualifiers.append("subject=" + a["subject"])
-    if a.get("scope", "personal") != "personal":
-        qualifiers.append("scope=" + a["scope"])
-    if a.get("assertion_type", "fact") != "fact":
-        qualifiers.append("status=" + a["assertion_type"])
-    if a.get("condition"):
-        qualifiers.append("condition=" + a["condition"])
-    if a.get("date"):
-        qualifiers.append("time=" + a["date"])
-    elif "time_precision" in a:
-        qualifiers.append("time=unknown")
-    qualifier = " [" + "; ".join(qualifiers) + "]" if qualifiers else ""
-    return f"{a['predicate']}: {a['object']}{qualifier}{q}"
+    return fact_text(a)
 
 
 def _fact_start(atom: dict, session: Session) -> str:
@@ -623,8 +950,9 @@ def atom_to_card(a: dict, session: Session) -> MemoryCard:
     """Map a grounded atom to the one persistent card representation."""
     return MemoryCard(
         kind="profile" if a["kind"] == "profile" else "atom",
+        atom_kind=a.get("kind") if a.get("kind") in ("profile", "event", "preference", "opinion", "other") else "",
         content=atom_text(a), subject=a.get("subject", "user"),
-        predicate=a["predicate"], value=a["object"],
+        predicate=a["predicate"], value=a["object"], event=a.get("_event"),
         # Knowledge availability uses observation time when event time is
         # coarse/unknown. The exact event precision remains separate.
         valid_from=_fact_start(a, session),
@@ -635,6 +963,30 @@ def atom_to_card(a: dict, session: Session) -> MemoryCard:
         turn_start=a.get("turn_start", 0), turn_end=a.get("turn_end", 0),
         session_id=session.session_id, confidence=0.9,
     )
+
+
+def _close_move_plans(store, card, effective_on):
+    """Close only a matching user plan. Never create a residence from a plan."""
+    closed = []
+    ids = store.conn.execute(
+        "SELECT id FROM cards WHERE assertion_type='plan' AND subject=? AND scope=? "
+        "AND condition='' AND forget_request_id IS NULL AND corrected_by=''",
+        (card.subject, card.scope)).fetchall()
+    for (plan_id,) in ids:
+        plan = store.get(plan_id)
+        if not plan.active_at(effective_on):
+            continue
+        predicate = canonical_predicate(plan.predicate)
+        if predicate in {"lives_in", "move_to", "moved_to", "moving_to", "relocate_to", "planned_move"}:
+            target = plan.value
+        elif predicate in {"plan", "plans_to"}:
+            target = plan_destination(plan.value)
+        else:
+            continue
+        if target and fact_tokens(target) == fact_tokens(card.value):
+            store.supersede(plan.id, card.id, effective_on)
+            closed.append(plan.id)
+    return closed
 
 
 def supersede_conflicts(store: MemoryStore, new_cards: list[MemoryCard],
@@ -651,12 +1003,16 @@ def supersede_conflicts(store: MemoryStore, new_cards: list[MemoryCard],
     for card in new_cards:
         canon = canonical_predicate(card.predicate)
         if (card.assertion_type != "fact" or card.condition or not card.value
-                or canon not in UPDATE_PREDICATES):
+                or (canon not in UPDATE_PREDICATES and canon != "cancelled_move")):
             continue
         landed = store.get(card.id)
         if landed is None or landed.forget_request_id is not None:
             continue
         effective_on = normalize_day(card.valid_from) or date
+        if canon in {"lives_in", "cancelled_move"} and card.subject == "user":
+            superseded.extend(_close_move_plans(store, card, effective_on))
+        if canon == "cancelled_move":
+            continue
         later = []
         options = store.fact_slot(card.subject, card.scope, canon) if indexed else store.all_cards()
         for old in options:
@@ -693,6 +1049,7 @@ class AtomApplyStats:
     atoms_deduped: int = 0
     atoms_skipped_tombstone: int = 0
     atoms_skipped_source_copy: int = 0
+    reply_items_withheld: int = 0
     atoms_held_for_review: int = 0
     atoms_withdrawn: int = 0
     rule_cards_added: int = 0
@@ -741,21 +1098,32 @@ class AtomStore:
     def _find_duplicate(self, a: dict, session: Session, *, indexed: bool = False) -> MemoryCard | None:
         """在同一作用域的有效卡中匹配规范谓词及完整事实值。"""
         day = session.date
-        if canonical_predicate(a["predicate"]) in UPDATE_PREDICATES:
+        predicate = canonical_predicate(a["predicate"])
+        if predicate in UPDATE_PREDICATES:
             day = _fact_start(a, session)
+        single_state = (predicate in UPDATE_PREDICATES or predicate in {"name", "birthday"}) and (
+            a.get("assertion_type", "fact") == "fact" and not a.get("condition"))
+        when = a.get("date", "")
+        # Choosing "the second one" depends on which reply actually offered
+        # the options. Deduplicate replays within a turn, not across replies.
+        offered = a.get("assertion_type") == "assistant_statement" and (a.get("_event") or {}).get("items")
         options = (self.store.active_slot(a.get("subject", "user"), a.get("scope", "personal"),
-                                          canonical_predicate(a["predicate"]), day)
+                                          predicate, day)
                    if indexed and a.get("assertion_type", "fact") == "fact" and not a.get("condition")
-                   and canonical_predicate(a["predicate"]) in UPDATE_PREDICATES
+                   and predicate in UPDATE_PREDICATES
                    else self.store.active_at(day))
         for old in options:
             if (old.forgotten or old.subject != a.get("subject", "user") or old.scope != a.get("scope", "personal")
                     or old.assertion_type != a.get("assertion_type", "fact")
                     or old.condition != a.get("condition", "")):
                 continue
-            if a.get("kind") == "event" and old.event_time != a.get("date", ""):
+            # A dated occurrence can be labelled "other", including a plan
+            # or a negation. Its date must survive changes in the model's kind.
+            if not single_state and when and old.event_time and old.event_time != when:
                 continue
-            if a.get("kind") == "event" and len(old.event_time) != 10:
+            if a.get("kind") == "event" and old.event_time != when:
+                continue
+            if offered or (a.get("kind") == "event" and len(old.event_time) != 10):
                 if (old.session_id != session.session_id or old.turn_start != a.get("turn_start", 0)
                         or old.turn_end != a.get("turn_end", 0)):
                     continue
@@ -767,7 +1135,7 @@ class AtomStore:
     def add_atom_with_status(self, a: dict, session: Session, *,
                              corrections: tuple[MemoryCard, ...] = (),
                              indexed: bool = False) -> dict:
-        if self.derived_only and SourceCopyGuard(session).matches(a):
+        if SourceCopyGuard(session).matches(a):
             return {"status": "skipped_source_copy", "card_id": None}
         return self._add_checked_atom(a, session, corrections=corrections, indexed=indexed)
 
@@ -786,11 +1154,10 @@ class AtomStore:
         hit = self._find_duplicate(a, session, indexed=indexed)
         if hit is not None:
             self.store.adjust_atom_importance(hit.id, 0.05)
-            self.sources.record_evidence(hit.id, a.get("source_refs", []))
+            self.sources.record_evidence(hit.id, [r for r in a.get("source_refs", [])
+                                                  if r.get("evidence_kind") != "antecedent"])
             return {"status": "deduped", "card_id": hit.id}
         card = atom_to_card(a, session)
-        if self.derived_only:
-            card.content = atom_text({**a, "quote": ""})
         if corrections:
             self._inherit_corrected_interval(card, corrections)
 
@@ -803,6 +1170,8 @@ class AtomStore:
             if status == "skipped_tombstone":
                 return {"status": "skipped_tombstone", "card_id": None}
             self.store.upsert_atom_meta(card.id, a["importance"])
+            if a.get("_fact_dependencies"):
+                self.store.record_fact_dependencies(card.id, [cid for cid, _ in a["_fact_dependencies"]])
             # 冲突失效（评审）：按规范谓词比较——lives_in/Beijing 之后
             # located_in/Shanghai 必须让旧住址失效（此前精确比较漏判，
             # CURRENT 视图同时存在两张有效居住地卡）。
@@ -814,7 +1183,10 @@ class AtomStore:
 
         out = self.store.write_txn(_land)
         if out.get("card_id"):
-            self.sources.record_evidence(out["card_id"], a.get("source_refs", []))
+            refs = a.get("source_refs", [])
+            if out["status"] == "deduped":
+                refs = [r for r in refs if r.get("evidence_kind") != "antecedent"]
+            self.sources.record_evidence(out["card_id"], refs)
         out["cards_evicted"] = self._enforce_capacity(session.date)
         return out
 
@@ -855,26 +1227,40 @@ class AtomStore:
                        atom: dict | None = None, indexed: bool = False, retain_current: bool = False):
         """Return the write decision, intended corrections and confirmations for one claim."""
         canon = canonical_predicate(card.predicate)
+        if canon == "cancelled_move" and card.subject == "user":
+            if not (0 <= card.turn_start < len(session.turns) and session.turns[card.turn_start].role == "user"
+                    and any(kind == canon and fact_tokens(value) == fact_tokens(card.value)
+                            for kind, value, *_ in move_commitments(session.turns[card.turn_start].content))):
+                return "withdrawn", (), [], ""
         if (card.assertion_type != "fact" or card.condition or not card.value
                 or canon not in UPDATE_PREDICATES
                 or not 0 <= card.turn_start < len(session.turns)
                 or session.turns[card.turn_start].role != "user"):
             return "record", (), [], ""
-        previous = ""
+        previous = origin = ""
+        turn = session.turns[card.turn_start].content
         if atom is not None:
             intent = atom["update_intent"]
             if intent in ("change", "correction", "confirmation") and not atom.get("intent_grounded"):
                 intent = "uncertain"
         else:
-            turn = session.turns[card.turn_start].content
             intent = update_intent(turn, quote)
-            target, previous = residence_in(turn) if canon == "lives_in" else (None, correction_reference(turn))
+            target, previous = residence_in(turn, quote) if canon == "lives_in" else (None, correction_reference(turn))
+            if target:
+                origin = target.origin
+                if target.effective_on and intent == "plain" and completed_move(quote, target.effective_on):
+                    intent = "change"
             if target and target.ambiguous:
                 intent = "uncertain"
             if target and intent != "uncertain" and not same_fact(canon, target.value, canon, card.value):
                 return "withdrawn", (), [], ""
-        known = (tuple(self.store.active_slot(card.subject, card.scope, canon, session.date)) if indexed else
-                 tuple(old for old in self.store.active_at(session.date)
+        if canon == "lives_in" and card.subject == "user" and non_residence(turn, quote):
+            intent = "uncertain"
+        # A late report of a move refers to the resident at the transition,
+        # not necessarily today's incumbent. Reviewed updates retain their race guard.
+        day = card.valid_from if origin and card.valid_from else session.date
+        known = (tuple(self.store.active_slot(card.subject, card.scope, canon, day)) if indexed else
+                 tuple(old for old in self.store.active_at(day)
                        if old.subject == card.subject and old.scope == card.scope
                        and old.assertion_type == "fact" and not old.condition and old.value
                        and canonical_predicate(old.predicate) == canon))
@@ -904,7 +1290,7 @@ class AtomStore:
             if tuple(atom["reviewed_source"]) not in {
                     (span.message_id, span.focus_start, span.focus_end) for span in visible}:
                 return "pending", (), [], key
-        if intent == "uncertain":
+        if intent == "uncertain" or (origin and conflicts(origin) and prior):
             return "pending", (), [], key
         if intent == "correction" and previous:
             originals = tuple(old for old in prior if fact_tokens(old.value) == fact_tokens(previous))
@@ -916,6 +1302,8 @@ class AtomStore:
             confirmations = self.sources.pending_update_ids(session, key)
             if confirmations:
                 return "record", (), [(item, "resolved") for item in confirmations], ""
+            if canon == "lives_in" and completed_move(quote):
+                intent = "change"
         if not prior or (intent == "change" and (atom is None or len({fact_tokens(o.value) for o in prior}) == 1)):
             return "record", (), [], ""
         return "pending", (), [], key
@@ -999,6 +1387,7 @@ class AtomStore:
         if result:
             self.sources.defer(session, result.pending)
             self.sources.finish(session, result.reason)
+        self.sources.finalize_retention(session)
         return {"atoms": added}
 
     def apply_atoms_with_stats(self, session: Session,
@@ -1008,16 +1397,17 @@ class AtomStore:
                                semantic_updates: bool = False) -> "AtomApplyStats":
         """按会话时序应用抽取结果并返回精确计量（design §3.7，唯一写入口）。
 
-        语义原子 → 情景保底句 → 助手笔记 → 容量淘汰。
+        语义原子 → 规则事实及助手建议 → 容量淘汰。
         计数只来自本方法：atoms_added 只计 landed；rule/note_cards_added 只计
         add_card 返回 "inserted"（upsert 主键是 id，新建卡 id 为 uuid4，
         「同 fact_key updated」不成立——不设 updated 伪计数）；
         skipped_tombstone 单独计数。规则层全程只写这一次。
         """
-        if self.guard_updates:
+        if self.guard_updates or any(a.get("_fact_dependencies") or _historical_support(a, session)
+                                     for a in atom_dicts):
             return self.store.write_txn(lambda: self._apply_atoms(
                 session, atom_dicts, sources_captured=sources_captured, deferred_inputs=deferred_inputs,
-                semantic_updates=semantic_updates, retained_slots=retained_slots))
+                semantic_updates=self.guard_updates and semantic_updates, retained_slots=retained_slots))
         return self._apply_atoms(
             session, atom_dicts, sources_captured=sources_captured, deferred_inputs=deferred_inputs,
             semantic_updates=False)
@@ -1031,9 +1421,8 @@ class AtomStore:
         held: dict[str, dict] = {}
         blocked_turns: set[int] = set()
         semantic_turns: set[int] = set()
-        if semantic_updates:
-            semantic_turns.update(item["semantic_turn"] for item in deferred_inputs or ()
-                                  if item.get("semantic_turn") is not None)
+        deferred_turns = {item["semantic_turn"] for item in deferred_inputs or ()
+                          if semantic_updates and item.get("semantic_turn") is not None}
 
         def review(card: MemoryCard, quote: str, atom: dict | None = None):
             slot = (card.turn_start, card.subject, card.scope, canonical_predicate(card.predicate))
@@ -1047,13 +1436,41 @@ class AtomStore:
                              "reason": "unconfirmed_update", "update_key": key}
             return decision, corrections, confirmations
 
-        if self.derived_only and atom_dicts:
+        # An interpreted, deferred or subsequently withheld claim owns its slot.
+        resolve_rules = self.guard_updates and not atom_dicts and not deferred_inputs
+        if atom_dicts:
             guard = SourceCopyGuard(session)
-            admissible = [a for a in atom_dicts if not guard.matches(a)]
+            admissible = []
+            for atom in atom_dicts:
+                if guard.matches(atom):
+                    gaps = (atom.get("_event") or {}).get("items", []).count(None)
+                    atom = guard.admissible_reply(atom)
+                    if atom is None:
+                        continue
+                    stats.reply_items_withheld += atom["_event"]["items"].count(None) - gaps
+                admissible.append(atom)
             stats.atoms_skipped_source_copy = len(atom_dicts) - len(admissible)
             atom_dicts = admissible
+        has_dependencies = any(a.get("_fact_dependencies") for a in atom_dicts)
+        if has_dependencies or any(_historical_support(a, session) for a in atom_dicts):
+            # The model ran outside the transaction. Recheck each antecedent
+            # under the publish lock, including validity, revision and erasure.
+            from lmem.memory.fact_context import followup_facts
+            current = set(followup_facts(self.store, session)) if has_dependencies else set()
+            checked = []
+            for atom in atom_dicts:
+                deps = atom.get("_fact_dependencies", ())
+                support = _historical_support(atom, session)
+                if (not all(dep in current for dep in deps)
+                        or (support and not self.sources.supports_available(session, support))):
+                    stats.atoms_withdrawn += 1
+                    continue
+                refs = list(atom.get("source_refs", ()))
+                refs.extend(_antecedent_refs(self.sources, session, deps))
+                checked.append(dict(atom, source_refs=refs))
+            atom_dicts = checked
         ordered = _order_semantic_atoms(atom_dicts) if semantic_updates else atom_dicts
-        stats.atoms_withdrawn = len(atom_dicts) - len(ordered)
+        stats.atoms_withdrawn += len(atom_dicts) - len(ordered)
         for a in ordered:
             corrections, confirmations = (), []
             if self.guard_updates:
@@ -1084,59 +1501,54 @@ class AtomStore:
                 stats.atoms_deduped += 1
             else:
                 stats.atoms_skipped_tombstone += 1
-        # 情景层：V1 规则信息句 + 助手笔记。
-        # 修复：情景层 profile 卡同样参与冲突失效（此前仅原子层有——旧住址等
-        # 情景卡永远 active 干扰当前态问答，mock/降级路径尤甚）
-        for card in (() if self.derived_only else extract_cards_rules(session, skip_turns=semantic_turns)):
-            if card.kind == "note":
-                continue  # 助手内容统一走 _assistant_notes 切块
+        # Rules supplement missing facts, never append a transcript to the semantic layer.
+        # An interpreted slot (including a withheld update) belongs to the model.
+        interpreted = {}
+        for atom in atom_dicts:
+            interpreted.setdefault(atom.get("turn_start", 0), []).append(atom)
+        for item in (() if self.derived_only else rule_facts(session, skip_turns=deferred_turns)):
+            card = item.card
+            # The reference is selected under the publish lock. Keep this a rule
+            # card in both the store and the counters, even after grounding it.
+            linked = _resolved_rule_event(self.store, session, item) if resolve_rules else None
+            if linked:
+                card = replace(atom_to_card(linked, session), kind=card.kind)
+            note = card.kind == "note"
+            turn = session.turns[card.turn_start].content
+            if _rule_already_covered(item, interpreted.get(card.turn_start, ()), turn,
+                                     typed_update=card.turn_start in semantic_turns):
+                continue
             corrections, confirmations = (), []
-            if self.guard_updates:
-                turn = session.turns[card.turn_start].content
-                residence, _ = residence_in(card.content)
-                intent = update_intent(turn, residence.quote if residence else card.content)
-                if residence and (card.predicate in ("lives_in", "other") or intent == "correction"):
-                    card.predicate = "lives_in"
-                    card.kind = "profile"
-                    card.value = residence.value
-                    card.valid_from = residence.effective_on or card.valid_from
-                    if intent in ("correction", "confirmation"):
-                        card.content = f"lives_in: {residence.value} — {residence.quote}"
-                    decision, corrections, confirmations = review(card, residence.quote)
-                    if decision != "record":
-                        continue
-                    if corrections:
-                        self._inherit_corrected_interval(card, corrections)
-                else:
-                    if card.turn_start in blocked_turns or intent == "correction":
-                        continue
-                    if any(item.get("quote") and item["quote"] in turn for item in deferred_inputs or ()):
-                        continue
-                    decision, corrections, confirmations = review(card, card.content)
-                    if decision != "record":
-                        continue
+            if self.guard_updates and not note:
+                if (card.turn_start in blocked_turns or any(
+                        entry.get("quote") and entry["quote"] in turn for entry in deferred_inputs or ())):
+                    continue
+                if update_intent(turn, item.quote) == "correction" and card.predicate != "lives_in":
+                    continue
+                decision, corrections, confirmations = review(card, item.quote)
+                if decision != "record":
+                    continue
+                if corrections:
+                    self._inherit_corrected_interval(card, corrections)
             rule_superseded: list[str] = []
             rule_card_id: list[str] = []
 
             def _rule_once(card=card) -> str:
                 """事务内复查→插入（评审：规则卡同样不得跨进程 check-then-insert）。"""
                 rule_superseded.clear()  # Count only the successful transaction attempt.
-                duplicate = _active_rule_content_dup(self.store, card, session.date)
+                duplicate = _active_rule_fact_dup(self.store, card, session.date)
                 if duplicate is not None:
                     rule_card_id[:] = [duplicate.id]
-                    return "deduped"      # 同内容规则卡（不同 batch/通道）只落一张
-                fact_dup = _active_rule_fact_dup(self.store, card, session.date)
-                if fact_dup is not None:
-                    # 评审②：同事实换句表述不新增卡，但必须合并未覆盖的句子——
-                    # 整句丢弃会连带丢掉同一 turn 的其它事实（如 "Mochi"）。
-                    _merge_rule_content(self.store, fact_dup, card.content)
-                    rule_card_id[:] = [fact_dup.id]
                     return "deduped"
                 status = self.store.add_card(card)
                 if status == "skipped_tombstone":
                     return "skipped_tombstone"
                 rule_card_id[:] = [card.id]
-                self.store.upsert_atom_meta(card.id, 0.5)
+                self.store.upsert_atom_meta(card.id, 0.3 if note else 0.5)
+                if linked and status == "inserted":
+                    deps = linked["_fact_dependencies"]
+                    self.store.record_fact_dependencies(card.id, [cid for cid, _ in deps])
+                    self.sources.record_evidence(card.id, _antecedent_refs(self.sources, session, deps))
                 # 冲突失效（评审）：与原子层同口径——规范谓词 + same_fact。
                 # 同一事实已被 _active_rule_dup 拦下；此处只失效"同谓词不同值"
                 # （换句表述的 name/lives_in 不再各留一张）。
@@ -1150,48 +1562,27 @@ class AtomStore:
             stats.superseded += len(rule_superseded)
             stats.superseded_ids.extend(rule_superseded)
             if status == "skipped_tombstone":
-                stats.rule_cards_skipped_tombstone += 1
-                continue
-            if status == "inserted":
-                stats.rule_cards_added += 1
-            elif status == "deduped":
-                stats.rule_cards_deduped += 1
-            if rule_card_id:
-                self._finish_update({"card_id": rule_card_id[0]}, stats, corrections, confirmations)
-        for ti, turn in enumerate(() if self.derived_only else session.turns):
-            if turn.role != "assistant":
-                continue
-            for chunk in _assistant_notes(turn.content):
-                card = MemoryCard(kind="note", content=chunk, subject="assistant",
-                                  assertion_type="assistant_statement",
-                                  predicate="", value="", valid_from=session.date,
-                                  observed_at=session.date, session_id=session.session_id,
-                                  turn_start=ti, turn_end=ti, confidence=0.8)
-
-                def _note_once(card=card) -> str:
-                    """事务内复查→插入（评审：note 去重同样受 BEGIN IMMEDIATE 保护）。"""
-                    if _active_note_dup(self.store, card.content,
-                                        session.date) is not None:
-                        return "deduped"
-                    status = self.store.add_card(card)
-                    if status == "skipped_tombstone":
-                        return "skipped_tombstone"
-                    self.store.upsert_atom_meta(card.id, 0.3)
-                    return status
-
-                status = self.store.write_txn(_note_once)
-                if status == "skipped_tombstone":
+                if note:
                     stats.note_cards_skipped_tombstone += 1
-                    continue
-                if status == "inserted":
-                    stats.note_cards_added += 1
-                elif status == "deduped":
-                    stats.note_cards_deduped += 1
+                else:
+                    stats.rule_cards_skipped_tombstone += 1
+                continue
+            if note:
+                stats.note_cards_added += int(status == "inserted")
+                stats.note_cards_deduped += int(status == "deduped")
+            else:
+                stats.rule_cards_added += int(status == "inserted")
+                stats.rule_cards_deduped += int(status == "deduped")
+            if rule_card_id:
+                _link_rule(self.sources, session, item, rule_card_id[0])
+                self._finish_update({"card_id": rule_card_id[0]}, stats, corrections, confirmations)
         # D16：容量遗忘统一出口——规则情景层/助手笔记也参与淘汰（原先仅原子层）
         stats.cards_evicted += self._enforce_capacity(session.date)
         if held:
             self.sources.defer(session, list(held.values()))
         stats.updates_pending = len(held)
+        if not sources_captured:
+            self.sources.finalize_retention(session)
         return stats
 
     def apply_atoms(self, session: Session, atom_dicts: list[dict]) -> int:
@@ -1202,63 +1593,74 @@ class AtomStore:
 _NOTE_MAX_WORDS = 45
 
 
-def _active_note_dup(store: MemoryStore, content: str, date: str) -> MemoryCard | None:
-    """当前有效卡中是否已有同内容助手笔记（token 归一比较，Bug3③）。
+def _overlaps_rule(item, atom):
+    start, end = item.start, item.start + len(item.quote)
+    refs = [r for r in atom.get("source_refs") or ()
+            if r.get("session_id") == item.card.session_id and r.get("turn_index") == item.card.turn_start]
+    if refs:
+        return any(r["start"] < end and r["end"] > start for r in refs)
+    quote = atom.get("quote") or ""
+    return not quote or quote in item.quote or item.quote in quote
 
-    note 卡的 upsert 主键是 uuid4 id，同 fact_key upsert 不成立——去重必须
-    显式查内容（规则层 profile 卡有冲突失效兜底，笔记此前完全无内容去重）。
-    """
-    key = fact_value_identity("", content)
-    if not key:
-        return None
+
+def _separate_statement(item, turn, interpreted):
+    """Require an entire independent sentence, never a list fragment or shared clause."""
+    start, end = item.start, item.start + len(item.quote)
+    left, right = turn[:start].rstrip(" \t"), turn[end:].lstrip(" \t")
+    if (left and left[-1] not in ".!?。！？\r\n") or (
+            right and not re.match(r"[。！？\r\n]|[.!?](?=\s|$)", right)):
+        return False
+    if re.search(r"\b(?:and|or|but|except|unless)\b|[、，；]|以及|或者|除非|(?:而|但|和|与)[我你他她]",
+                 item.quote, re.I):
+        return False
+    return not any(_overlaps_rule(item, atom) for atom in interpreted)
+
+
+def _rule_already_covered(item, interpreted, turn, *, typed_update=False):
+    """Protect model-owned statements while allowing separate, explicit plural facts."""
+    card = item.card
+    predicate = canonical_predicate(card.predicate)
+    if card.assertion_type != "assistant_statement":
+        same_slot = [a for a in interpreted if canonical_predicate(a["predicate"]) == predicate]
+        if not typed_update and not same_slot:
+            # A different predicate must not strip qualification or transfer a
+            # related person's statement to the user from the very same span.
+            return any((a.get("condition") or a.get("assertion_type", "fact") != "fact"
+                        or a.get("subject", "user") != card.subject or a.get("scope", "personal") != card.scope)
+                       and _overlaps_rule(item, a) for a in interpreted)
+        if (card.assertion_type != "fact" or predicate in UPDATE_PREDICATES or predicate == "cancelled_move"
+                or (card.atom_kind not in {"event", "preference"} and predicate not in {"uses", "plays", "owns"})
+                or not _separate_statement(item, turn, interpreted)):
+            return True
+        for atom in same_slot:
+            if (atom.get("subject", "user") != card.subject
+                    or not same_fact(predicate, card.value, predicate, atom["object"])):
+                continue
+            day = atom.get("date")
+            if not card.event_time or not day or card.event_time.startswith(day):
+                return True
+        return False
+    for atom in interpreted:
+        same_slot = canonical_predicate(atom["predicate"]) == predicate
+        quote = atom.get("quote") or ""
+        if (not quote and same_slot) or (quote and (quote in item.quote or item.quote in quote)):
+            return True
+        if fact_tokens(card.value) == fact_tokens(atom.get("object", "")):
+            return True
+    return False
+
+
+def _active_rule_fact_dup(store: MemoryStore, card: MemoryCard, date: str) -> MemoryCard | None:
+    """Match semantic and rule projections without folding distinct occurrences."""
     for old in store.active_at(date):
-        if not old.forgotten and old.kind == "note" and fact_value_identity("", old.content) == key:
-            return old
-    return None
-
-
-# 原子卡 content 固定为 "predicate: object — \"quote\""（atom_text 生成）；
-# 规则情景卡是自然语句。据此区分层源：同事实去重只在规则卡之间做，
-# 不吞掉内容更丰富的原子卡（否则 "corgi" 等原句词会从库里消失）。
-_ATOM_CONTENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}: ")
-
-
-def _is_atom_card(c: MemoryCard) -> bool:
-    return bool(c.predicate) and bool(_ATOM_CONTENT_RE.match((c.content or "").lstrip()))
-
-
-def _active_rule_content_dup(store: MemoryStore, card: MemoryCard,
-                             date: str) -> MemoryCard | None:
-    """同 kind 且内容 token 完全相同的有效卡（同一对话换 batch/通道重复入库）。"""
-    key = fact_value_identity("", card.content)
-    if not key:
-        return None
-    for old in store.active_at(date):
-        if (not old.forgotten and old.kind == card.kind and old.subject == card.subject and old.scope == card.scope
-                and old.assertion_type == card.assertion_type and old.condition == card.condition
-                and fact_value_identity("", old.content) == key):
-            return old
-    return None
-
-
-def _active_rule_fact_dup(store: MemoryStore, card: MemoryCard,
-                          date: str) -> MemoryCard | None:
-    """同事实的规则 profile 卡（规范谓词 + same_fact，Bug3③ 评审修复）。
-
-    只在规则卡之间比较：不吞原子卡（其 content 为 "pred: value — quote"，
-    不代表整句，合并会丢失原句词汇）。
-    """
-    if not (card.kind == "profile" and card.value):
-        return None
-    canon = canonical_predicate(card.predicate)
-    for old in store.active_at(date):
-        if (old.forgotten or old.kind != card.kind or not old.value or _is_atom_card(old)
-                or old.subject != card.subject or old.scope != card.scope
+        if (old.forgotten or old.subject != card.subject or old.scope != card.scope
                 or old.assertion_type != card.assertion_type or old.condition != card.condition):
             continue
-        if canonical_predicate(old.predicate) == canon \
-                and same_fact(old.predicate, old.value,
-                              card.predicate, card.value):
+        if card.atom_kind == "event" and (
+                (old.session_id, old.turn_start) != (card.session_id, card.turn_start)
+                or old.event_time != card.event_time):
+            continue
+        if same_fact(old.predicate, old.value, card.predicate, card.value):
             return old
     return None
 
@@ -1286,16 +1688,8 @@ def _merge_unique_sentences(existing: str, incoming: str) -> str:
     return (base + " " + " ".join(kept)).strip() if kept else base
 
 
-def _merge_rule_content(store: MemoryStore, old: MemoryCard, incoming: str) -> None:
-    """同事实规则卡合并内容：保留旧卡 id（upsert），只补未覆盖的句子。"""
-    merged = _merge_unique_sentences(old.content, incoming)
-    if merged == (old.content or ""):
-        return
-    store.add_card(replace(old, content=merged))
-
-
 def _assistant_notes(content: str) -> list[str]:
-    """Bound English and CJK notes without discarding accepted source content."""
+    """Compatibility utility for bounded display of external notes. Never used for card writes."""
     from systems.evidence import split_note
     return [chunk for chunk in split_note(content, max_words=_NOTE_MAX_WORDS) if chunk.strip()]
 
@@ -1339,7 +1733,8 @@ def _group_cache_key(g: dict, model_cfg=None) -> str:
               ("name", "base_url", "temperature", "max_tokens", "thinking", "extra_body")}
     raw = json.dumps({"pipeline": PIPELINE_VERSION, "group_extraction": GROUP_EXTRACTION_VERSION,
         "grounding": grounding_protocol.GROUNDING_VERSION, "input": asdict(InputConfig()),
-        "prompt": EXTRACT_SYSTEM, "schema": AtomOut.model_json_schema(), "model": config,
+        "prompt": EXTRACT_SYSTEM, "prompt_zh": EXTRACT_SYSTEM_ZH,
+        "schema": CompactAtomOut.model_json_schema(), "model": config,
         "sessions": [[s.session_id, s.date, s.conversation_id,
                       [[t.role, t.content] for t in s.turns],
                       [[c.session_id, c.date, [[t.role, t.content] for t in c.turns]]
@@ -1401,6 +1796,7 @@ def extract_group_with_sources(backend, extract_cfg, g: dict, *, atom_store=None
             applied = writer.apply_atoms_with_stats(session, result.atoms, sources_captured=True)
             writer.sources.defer(session, result.pending)
             writer.sources.finish(session, result.reason)
+            writer.sources.finalize_retention(session)
             original.context_spans = list(session.context_spans)
             results[index] = result
             if on_result is not None:

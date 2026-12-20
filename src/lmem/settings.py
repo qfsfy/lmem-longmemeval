@@ -153,11 +153,17 @@ class MemoryDocument(_StrictModel):
     verify: bool | None = None
     verification_strategy: VerificationStrategy = DEFAULT_VERIFICATION_STRATEGY
     evidence_tokens: Annotated[int, Field(ge=64, le=1000000)] = 6000
+    answer_max_tokens: Annotated[int, Field(ge=64, le=65536)] = 8192
+    answer_timeout_s: Annotated[float, Field(gt=0, le=600)] | None = None
     derived_only: bool = False
+    source_retention_minutes: Annotated[int, Field(ge=0, le=10080)] | None = 30
+    source_recall: bool = True
+    repair_replies: bool = False
     source_excerpts: bool = False
     excerpt_ranking: Literal["passage", "dialogue", "dialogue_fused"] = "passage"
     excerpt_limit: Annotated[int, Field(strict=True, ge=1, le=16)] = 6
     typed_memory: bool = False
+    adaptive_retrieval: bool = False
     capacity: Annotated[int, Field(ge=1)] | None = 400
     supersede_on_conflict: bool = True
     touch_on_answer: bool = True
@@ -585,7 +591,14 @@ def update_document(mutator: Callable[[dict], dict | None], path: str | os.PathL
                 raise ConfigValidationError("Redacted keys must be merged with the original document before saving")
             # The writer and loader must agree on the bound. Validate bytes
             # before backups/markers/replacement so rejected edits are inert.
-            serialized = json.dumps(document, ensure_ascii=False, indent=2)
+            # Older releases reject unknown keys. Omit default settings only.
+            # A null retention is explicit long-term storage, not a missing value.
+            memory = dict(document["memory"])
+            for name in ("adaptive_retrieval", "source_retention_minutes", "source_recall", "repair_replies"):
+                if memory[name] == MemoryDocument.model_fields[name].default:
+                    del memory[name]
+            persisted = {**document, "memory": memory}
+            serialized = json.dumps(persisted, ensure_ascii=False, indent=2)
             try:
                 size = len(serialized.replace("\n", os.linesep).encode("utf-8"))
             except UnicodeEncodeError:
@@ -603,7 +616,7 @@ def update_document(mutator: Callable[[dict], dict | None], path: str | os.PathL
                     os.fsync(handle.fileno())
                 diagnostics = (f"Previous invalid configuration backed up to {backup.name}",)
             mark_bound(target)
-            atomic_write_json(target, document, indent=2)
+            atomic_write_json(target, persisted, indent=2)
             # Hash actual bytes while still locked: text-mode writes can use
             # CRLF on Windows, and revisions must match a subsequent load.
             payload = target.read_bytes()

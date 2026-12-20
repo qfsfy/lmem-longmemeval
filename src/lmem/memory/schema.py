@@ -21,6 +21,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from .events import EventFrame
+
 if TYPE_CHECKING:
     from .input_pipeline import SourceSpan
 
@@ -33,7 +35,7 @@ CARD_COLUMNS = (
     "turn_start", "turn_end", "confidence", "version", "superseded_by",
     "last_accessed", "access_count", "utility", "forget_request_id", "forgotten_at",
     "scope", "assertion_type", "time_precision", "event_time", "condition", "corrected_by",
-    "retrieval_count", "use_count",
+    "retrieval_count", "use_count", "atom_kind", "event_data",
 )
 
 
@@ -211,6 +213,24 @@ class MemoryCard:
     corrected_by: str = ""
     retrieval_count: int = 0
     use_count: int = 0
+    # Extractor subtype. Keep kind stable for storage, deduplication and visibility.
+    atom_kind: str = ""
+    event: EventFrame | None = None
+
+    def __post_init__(self):
+        # JSON exports (including asdict snapshots) contain ordinary mappings.
+        if isinstance(self.event, dict):
+            self.event = EventFrame.restore(self.event, self.value)
+
+    @property
+    def is_assistant_statement(self) -> bool:
+        """A user may be the speaker of a fact about the assistant.
+
+        Grounded atoms derive assertion_type from the primary turn. Older
+        assistant notes and dialogue excerpts identify the speaker by role.
+        """
+        return self.assertion_type == "assistant_statement" or (
+            self.kind in {"note", "source_excerpt"} and self.subject == "assistant")
 
     # ------------------------------------------------------------ 状态派生
     @property
@@ -279,7 +299,8 @@ class MemoryCard:
             self.superseded_by, self.last_accessed, self.access_count,
             self.utility, self.forget_request_id, self.forgotten_at,
             self.scope, self.assertion_type, self.time_precision, self.event_time, self.condition,
-            self.corrected_by, self.retrieval_count, self.use_count,
+            self.corrected_by, self.retrieval_count, self.use_count, self.atom_kind,
+            self.event.serialize(self.value) if self.event else "",
         )
 
     @classmethod
@@ -300,6 +321,8 @@ class MemoryCard:
             corrected_by=(r[25] or "") if len(r) > 25 else "",
             retrieval_count=(r[26] or 0) if len(r) > 26 else 0,
             use_count=(r[27] or 0) if len(r) > 27 else 0,
+            atom_kind=(r[28] or "") if len(r) > 28 else "",
+            event=EventFrame.restore(r[29], r[5]) if len(r) > 29 and r[29] else None,
         )
 
     def brief(self, cite: int | None = None) -> dict:
@@ -313,6 +336,11 @@ class MemoryCard:
             "time_precision": self.time_precision, "event_time": self.event_time,
             "condition": self.condition,
         }
+        if self.event:
+            d["event"] = self.event.as_dict()
+            if self.event.group:
+                d["event"]["options"] = [opt.as_dict() if opt else None for opt in self.event.options]
+            d["value"] = self.value
         if cite is not None:
             d["cite"] = cite
         return d

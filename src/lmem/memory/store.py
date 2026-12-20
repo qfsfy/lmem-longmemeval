@@ -30,6 +30,7 @@ from . import bitemporal
 from .schema import (CARD_COLUMNS, PREDICATE_ALIASES, MemoryCard, canonical_predicate, current_interval_status,
                      normalize_card_dates, legacy_tombstone_match, card_fact_key)
 from .strength import DecayConfig, rerank_in_place, utility_ema
+from .source_archive import SourceRetentionConflict, archive_path, is_attached, reopen_archive
 from .timebase import normalize_day, query_dates, today_iso
 from ..textutils import tokenize
 
@@ -39,14 +40,26 @@ CREATE TABLE IF NOT EXISTS cards(
   valid_from TEXT, valid_to TEXT, observed_at TEXT, session_id TEXT,
   turn_start INTEGER, turn_end INTEGER, confidence REAL, version INTEGER, superseded_by TEXT,
   last_accessed TEXT DEFAULT '', access_count INTEGER DEFAULT 0, utility REAL,
-  forget_request_id TEXT, forgotten_at TEXT, corrected_by TEXT NOT NULL DEFAULT ''
+  forget_request_id TEXT, forgotten_at TEXT, corrected_by TEXT NOT NULL DEFAULT '',
+  atom_kind TEXT NOT NULL DEFAULT '', event_data TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS sessions(
   session_id TEXT PRIMARY KEY, date TEXT, n_turns INTEGER
 );
+CREATE TABLE IF NOT EXISTS fact_dependencies(
+  child_id TEXT NOT NULL, parent_id TEXT NOT NULL,
+  PRIMARY KEY(child_id, parent_id), CHECK(child_id<>parent_id)
+);
+CREATE INDEX IF NOT EXISTS idx_fact_dependents ON fact_dependencies(parent_id);
+CREATE TRIGGER IF NOT EXISTS unlink_fact_dependencies AFTER DELETE ON cards BEGIN
+  DELETE FROM fact_dependencies WHERE child_id=OLD.id OR parent_id=OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS source_storage_mode(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1), derived_only INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS source_archive_binding(
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1), archive_id TEXT NOT NULL, ready INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS forget_requests(
   request_id TEXT PRIMARY KEY, request_sha256 TEXT, request_len INTEGER,
@@ -119,6 +132,8 @@ _ADDED_COLUMNS = {
     "event_time": "TEXT DEFAULT ''",
     "condition": "TEXT DEFAULT ''",
     "corrected_by": "TEXT NOT NULL DEFAULT ''",
+    "atom_kind": "TEXT NOT NULL DEFAULT ''",
+    "event_data": "TEXT NOT NULL DEFAULT ''",
 }
 
 _SELECT_COLS = ", ".join(CARD_COLUMNS)
@@ -219,7 +234,10 @@ class MemoryStore:
         self.space = validate_space(space)
         self.base_path = str(path) if str(path) == ":memory:" else str(Path(path).expanduser().resolve())
         self.path = path = resolve_space_store(self.base_path, self.space)
+        self.archive_path = archive_path(path)
         if path != ":memory:":
+            if not Path(path).exists() and Path(self.archive_path).exists():
+                raise SourceRetentionConflict("缺少原文归档对应的记忆主库，请恢复同一份备份")
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         # check_same_thread=False：并行评测时建库在主线程、答题在工作线程。
         # Bug1③ 修复：sqlite3 连接不允许语句级并发（隐式事务与手工
@@ -236,11 +254,18 @@ class MemoryStore:
             # Bug1② 修复：首启/迁移窗口的建表要写锁，外部进程（监听写入风暴）
             # 持锁时不再裸抛 OperationalError 杀死 MCP main()，有界重试至锁释放。
             def _init_schema() -> None:
+                if self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='archive_identity'").fetchone():
+                    raise SourceRetentionConflict("当前路径是原文归档，请选择对应的记忆主库")
                 self.conn.execute("PRAGMA journal_mode=WAL")
                 self.conn.executescript(_DDL)
                 self._migrate()
                 self.conn.executescript(_INDEX_DDL)
-            _retry_on_locked(_init_schema)
+                reopen_archive(self)
+            try:
+                _retry_on_locked(_init_schema)
+            except BaseException:
+                self.conn.close()
+                raise
         else:
             self.conn.executescript(_DDL)
             self._migrate()
@@ -327,6 +352,41 @@ class MemoryStore:
         - 新卡：utility 缺省填 confidence，last_accessed 缺省填 observed_at。
         """
         return self.write_txn(lambda: self._add_card_locked(card))
+
+    def record_fact_dependencies(self, new_id: str, parent_ids: list[str]) -> None:
+        """Link a newly published fact to earlier facts explicitly used to resolve it.
+
+        Keep ancestor IDs as well so evicting an intermediate card cannot
+        disconnect surviving descendants. Reusing an independent card on a
+        deduplication hit must never make it depend on a later claim.
+        """
+        if not parent_ids:
+            return
+
+        def record():
+            self.conn.execute(
+                "WITH parents AS (SELECT p.id FROM cards p JOIN cards c ON c.id=?"
+                " WHERE p.id IN (SELECT value FROM json_each(?)) AND p.rowid<c.rowid"
+                " AND p.forget_request_id IS NULL AND c.forget_request_id IS NULL)"
+                " INSERT OR IGNORE INTO fact_dependencies(child_id,parent_id)"
+                " SELECT ?,id FROM parents UNION SELECT ?,d.parent_id FROM fact_dependencies d"
+                " JOIN parents p ON p.id=d.child_id",
+                (new_id, json.dumps(parent_ids), new_id, new_id))
+
+        self.write_txn(record)
+
+    def fact_dependents(self, parent_ids: list[str]) -> dict[str, list[str]]:
+        """Map each additional affected card to its matching active antecedents."""
+        with self._lock:
+            links = {}
+            for child, parent in self.conn.execute(
+                "SELECT d.child_id,d.parent_id FROM fact_dependencies d"
+                " JOIN cards c ON c.id=d.child_id JOIN cards p ON p.id=d.parent_id"
+                " WHERE c.forget_request_id IS NULL AND p.forget_request_id IS NULL"
+                " AND d.parent_id IN (SELECT value FROM json_each(?)) ORDER BY d.child_id,d.parent_id",
+                (json.dumps(parent_ids),)):
+                links.setdefault(child, []).append(parent)
+            return links
 
     def _add_card_locked(self, card: MemoryCard) -> str:
         card = normalize_card_dates(card)
@@ -435,6 +495,10 @@ class MemoryStore:
                 yield
             else:
                 with self.conn:
+                    # Reserve main and the attached archive in the same order,
+                    # including for writes that only affect pending_inputs.
+                    if not self.conn.in_transaction:
+                        self.conn.execute("BEGIN IMMEDIATE")
                     yield
 
     def write_txn(self, fn):
@@ -588,18 +652,25 @@ class MemoryStore:
     def reset(self) -> None:
         """全清（design §2.4）：按 sqlite_master 实际存在的表清空
         （atom_meta 由原子层建可能缺失），单事务、失败向上抛。"""
-        with self._lock:
+        def clear():
+            if self.conn.execute("SELECT 1 FROM source_archive_binding WHERE ready=0").fetchone():
+                raise SourceRetentionConflict("原文归档升级尚未完成，请先启动记忆系统")
+            if not is_attached(self.conn):
+                reopen_archive(self)
+            if is_attached(self.conn):
+                for t in ("source_messages", "pending_inputs", "legacy_cards"):
+                    self.conn.execute(f"DELETE FROM archive.{t}")
             tables = {r[0] for r in self.conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            with self.conn:
-                for t in ("cards", "sessions", "meta", "atom_meta",
-                          "forget_requests", "forget_items", "forget_plans",
-                          "forget_tombstones", "source_messages", "source_spans",
-                          "source_episodes", "memory_evidence", "pending_inputs",
-                          "source_revisions", "source_heads", "source_episode_attempts",
-                          "source_forget_barriers", "source_retries"):
-                    if t in tables:
-                        self.conn.execute(f"DELETE FROM {t}")
+            for t in ("cards", "sessions", "meta", "atom_meta", "fact_dependencies",
+                      "forget_requests", "forget_items", "forget_plans",
+                      "forget_tombstones", "source_messages", "source_spans",
+                      "source_episodes", "memory_evidence", "pending_inputs",
+                      "source_revisions", "source_heads", "source_episode_attempts",
+                      "source_forget_barriers", "source_retries"):
+                if t in tables:
+                    self.conn.execute(f"DELETE FROM {t}")
+        self.write_txn(clear)
 
     def temporal_cards(self, valid_at, known_at=None, *, legacy_as_of=False):
         """Return a fact-date snapshot from currently retained cards."""
@@ -733,7 +804,9 @@ class MemoryStore:
         revision = self.index_signature()
         if revision == self._lexical_revision:
             return
-        self._index.rebuild(self.conn.execute("SELECT id, content FROM cards").fetchall())
+        from .facts import index_text
+        self._index.rebuild([(cid, index_text(text, predicate)) for cid, text, predicate
+                             in self.conn.execute("SELECT id,content,predicate FROM cards")])
         self._lexical_revision = revision
 
     def rank_lexical(self, query, k, by_id):
@@ -869,8 +942,10 @@ class MemoryStore:
 
         def _op(cur) -> None:
             applied: list[str] = []
-            strict = self._derived_only()
-            for cid in card_ids:
+            # Reach only facts that explicitly depend on an approved target.
+            # Sharing a session, a turn or even a quotation creates no edge.
+            children = self.fact_dependents(card_ids)
+            for cid in dict.fromkeys([*card_ids, *children]):
                 row = cur.execute(
                     "SELECT forget_request_id FROM cards WHERE id=?", (cid,)).fetchone()
                 if row is None or row[0] is not None:
@@ -879,11 +954,12 @@ class MemoryStore:
                     "UPDATE cards SET forget_request_id=?, forgotten_at=? WHERE id=?",
                     (request_id, fd, cid))
                 applied.append(cid)
+            holder["inherited"] = [cid for cid in applied if cid not in card_ids]
             for cid, span in items:
                 if cid in applied:
                     cur.execute(
                         "INSERT OR REPLACE INTO forget_items VALUES(?,?,?)",
-                        (request_id, cid, hashlib.sha256(span.encode()).hexdigest() if strict else span))
+                        (request_id, cid, hashlib.sha256(span.encode()).hexdigest()))
             for cid in applied:
                 card = self.get(cid)
                 if card is None:
@@ -913,8 +989,11 @@ class MemoryStore:
 
         self._txn_immediate(_op)    # 评审：BEGIN 移出 try（锁错误不被 ROLLBACK 掩盖）+ 有界重试
         applied = holder["applied"]
-        return {"request_id": request_id, "forgotten": applied,
-                "forgotten_at": fd, "count": len(applied)}
+        result = {"request_id": request_id, "forgotten": applied,
+                  "forgotten_at": fd, "count": len(applied)}
+        if holder["inherited"]:
+            result["dependent_ids"] = holder["inherited"]
+        return result
 
     def restore_forget_cards(self, request_id: str) -> list[str]:
         """清除指定请求的全部 forget 字段与对应墓碑（restore 不动 valid_to/superseded_by）。"""
@@ -924,6 +1003,22 @@ class MemoryStore:
             restored: list[str] = []
             rows = cur.execute("SELECT id FROM cards WHERE forget_request_id=?", (request_id,)).fetchall()
             for (rid,) in rows:
+                # A child may still be private under a second parent. Transfer
+                # its existing barriers before lifting this request's hold.
+                other = cur.execute(
+                    "SELECT p.forget_request_id,p.forgotten_at FROM fact_dependencies d"
+                    " JOIN cards p ON p.id=d.parent_id WHERE d.child_id=? AND p.forget_request_id<>?"
+                    " ORDER BY p.forgotten_at,p.rowid LIMIT 1", (rid, request_id)).fetchone()
+                if other:
+                    card = self.get(rid)
+                    cur.execute("UPDATE cards SET forget_request_id=?,forgotten_at=? WHERE id=?",
+                                (*other, rid))
+                    cur.execute("UPDATE forget_tombstones SET request_id=?,forgotten_date=?"
+                                " WHERE request_id=? AND fact_key=?",
+                                (*other, request_id, card_fact_key(card)))
+                    cur.execute("UPDATE source_forget_barriers SET request_id=?"
+                                " WHERE request_id=? AND card_id=?", (other[0], request_id, rid))
+                    continue
                 cur.execute(
                     "UPDATE cards SET forget_request_id=NULL, forgotten_at=NULL "
                     "WHERE id=?", (rid,))

@@ -1,0 +1,351 @@
+"""Recent derived facts for resolving references while writing a conversation.
+
+These are hints, never quotations or evidence for a new statement. Only the
+caller sees card IDs. A selected hint must be revalidated before publication.
+"""
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+
+from .events import option_label, requested_items
+from .grounding import validated_time
+from .input_pipeline import estimate_tokens
+from .sources import capture_horizon
+from .schema import (CARD_COLUMNS, MemoryCard, Session, canonical_predicate,
+                     card_fact_key, legacy_tombstone_match)
+from .timebase import parse_day
+
+
+# Exclude display text, which may contain an old excerpt in a migrated space.
+_FIELDS = ",".join("''" if name == "content" else "c." + name for name in CARD_COLUMNS)
+
+# An argument can become the actor of a later statement. Only unambiguous
+# participant roles are eligible. A month, price, colour or place could
+# accidentally share a spelling with a name.
+_PARTICIPANTS = frozenset((
+    "person", "participant", "agent", "operator", "owner", "host", "organizer",
+    "sender", "recipient", "giver", "receiver", "buyer", "seller", "borrower",
+    "lender", "renter", "tenant", "landlord", "driver", "author", "speaker",
+    "当事人", "参与人", "参与者", "经办人", "负责人", "所有人", "主人", "组织者",
+    "寄件人", "发件人", "收件人", "赠与人", "接收人", "买家", "卖家", "借款人",
+    "借用人", "出借人", "承租人", "出租人", "房东", "司机", "作者", "发言人",
+))
+
+_NON_NAMES = frozenset({
+    "", "user", "assistant", "i", "you", "we", "they", "me", "us", "them", "he", "she", "it",
+    "her", "him", "myself", "someone", "somebody", "unknown", "用户", "助手", "我们", "你们", "他们",
+    "她们", "它们", "大家", "对方", "某人", "未知",
+})
+
+
+def _identity(value):
+    """Case and whitespace may vary. Hyphens, initials and accents are significant."""
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+_GROUP_WORDS = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth")
+_GROUP = re.compile(
+    r"\b(" + "|".join(_GROUP_WORDS) + r"|\d{1,2}(?:st|nd|rd|th))\s+(?:group|section)\b"
+    r"|\b(?:group|section)\s*#?(\d{1,2})\b|第\s*([一二三四五六七八九十]|\d{1,2})\s*[组組]", re.I)
+
+
+def _referenced_group(session: Session) -> int | None:
+    """Only a single explicit group reference can select among sibling lists."""
+    if len(session.turns) != 1 or session.turns[0].role != "user":
+        return None
+    text = unicodedata.normalize("NFKC", session.turns[0].content).casefold()
+    hits = _GROUP.findall(text)
+    if len(hits) != 1:
+        return None
+    english, number, chinese = hits[0]
+    if english in _GROUP_WORDS:
+        return 1 + _GROUP_WORDS.index(english)
+    if chinese and not chinese.isdecimal():
+        return 1 + "一二三四五六七八九十".index(chinese)
+    return int(number or chinese or english[:-2])
+
+
+def direct_group_choice(value: str, dated: bool) -> bool:
+    """A complete object reference, without a role change or a modifier.
+
+    Handles "the second item in group 1" and "第一组的第二项". This only
+    recognizes the shape. The actual group and position must both have
+    been unambiguously resolved by followup_facts on the same user turn.
+    """
+    from .events import _POSITION, _relative
+
+    value = " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+    position, group = _POSITION.search(value), _GROUP.search(value)
+    if not (position and group):
+        return False
+    # A digit alone cannot validate a malformed reference like "3nd".
+    for ordinal in position[1], group[1]:
+        if ordinal and ordinal[0].isdecimal():
+            n = int(ordinal[:-2])
+            suffix = "th" if 11 <= n % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+            if not n or not ordinal.endswith(suffix):
+                return False
+    if group.start() < position.start():
+        return (not group.start() and value[group.end():position.start()].strip() in {"", "的"}
+                and position.end() == len(value))
+    prep = value[position.end():group.start()].strip().removesuffix(" the")
+    if value[:position.start()].strip() not in {"the", ""} or prep not in {"in", "of", "from"}:
+        return False
+    suffix = value[group.end():].strip()
+    if not suffix:
+        return True
+    offset = _relative(suffix)
+    return bool(not dated and offset and offset[0] == "day" and offset[1] < 0)
+
+
+def carried_entities(atom, episode, context):
+    """Identify complete entity labels imported from old facts without a handle.
+
+    This only recovers provenance. Never copy a missing value into the claim.
+    A shared word, a numeric coincidence or an entity named anew is insufficient.
+    """
+    def tokens(value):
+        value = unicodedata.normalize("NFKC", value).casefold()
+        value = re.sub(r"([\u3400-\u9fff])", r" \1 ", value)
+        return " " + " ".join(re.findall(r"\w+", value)) + " "
+
+    claim = "\n".join(tokens(atom.get(k) or "") for k in ("subject", "object", "condition"))
+    actor = _identity(atom.get("subject") or "")
+    source = "\n".join(tokens(s.text) for s in [*episode.context_spans, *episode.spans])
+    for pair in context:
+        fact = json.loads(pair[1])
+        labels = [fact["value"].partition("|")[0], fact["subject"]]
+        if actor not in _NON_NAMES:
+            for argument in fact.get("fields", ()):
+                role, sep, value = argument.partition("=")
+                if sep and role.strip().casefold() in _PARTICIPANTS and _identity(value) == actor:
+                    labels.append(value)
+        # A reply's topic is not its only entity. Keep list entries distinct
+        # when the next turn refers to one of the alternatives by position.
+        for position, item in enumerate(fact.get("items", ()), 1):
+            if item:
+                if "group" in fact:
+                    labels.append(item.partition(" / ")[0])
+                    continue
+                entry = option_label(item, position) or item
+                labels.append(re.split(r"\s+\|\s+|\s+[—–=]\s+|[:：]\s*", entry, maxsplit=1)[0])
+        for label in labels:
+            name = tokens(label)
+            if (name.strip() in {"user", "assistant"} or sum(c.isalpha() for c in name) < 2
+                    or name in source or name not in claim):
+                continue
+            yield name, pair
+
+
+def _tombstoned(conn, card, observed):
+    """Mirror the write barrier without mutating its replay counters."""
+    predicate = canonical_predicate(card.predicate)
+    keys = (card_fact_key(card), card_fact_key(card, legacy=True))
+    rows = conn.execute(
+        "SELECT fact_key,forgotten_date,value FROM forget_tombstones WHERE fact_key IN (?,?)"
+        " OR (match_version=1 AND predicate=? AND subject=? AND scope=? AND assertion_type=? AND condition=?)",
+        (*keys, predicate, card.subject, card.scope, card.assertion_type, card.condition))
+    for key, day, value in rows:
+        if key in keys or legacy_tombstone_match(predicate, value, card.value):
+            cutoff = parse_day(day)
+            if cutoff is None or observed <= cutoff:
+                return True
+    return False
+
+
+def _speaker(conn, card, conversation, horizon, cutoff):
+    # Check every dependency, including supporting turns. A surviving primary
+    # offset cannot make a forgotten or amended antecedent safe to reuse.
+    refs = conn.execute(
+        "SELECT m.session_id,m.turn_index,m.role,r.rowid,r.conversation_id,r.date,"
+        " json_extract(r.message_ids,'$['||m.turn_index||']')=m.message_id"
+        " AND m.conversation_id=r.conversation_id AND m.date=r.date,"
+        " EXISTS (SELECT 1 FROM source_forget_barriers b WHERE b.message_id=s.message_id),"
+        " e.quote_start>=s.start AND e.quote_end<=s.end AND e.quote_start<e.quote_end"
+        " FROM memory_evidence e LEFT JOIN source_spans s USING(source_id)"
+        " LEFT JOIN source_messages m USING(message_id)"
+        " LEFT JOIN source_heads h ON h.session_id=m.session_id"
+        " LEFT JOIN source_revisions r ON r.revision_id=h.revision_id AND r.session_id=h.session_id"
+        " WHERE e.card_id=?", (card.id,))
+    speaker = None
+    for sid, turn, role, row, conv, day, current, blocked, valid in refs:
+        # Repetitions can add offsets to an existing card. They are valid
+        # only when those repetitions also precede the target write.
+        if (not current or not valid or blocked or conv != conversation
+                or (horizon is not None and row >= horizon)
+                or day > cutoff or role not in {"user", "assistant"}):
+            return None
+        if sid == card.session_id and turn == card.turn_start:
+            speaker = role
+    return speaker
+
+
+def _render(card, speaker, cutoff, *, section=None, followup=""):
+    data = dict(day=card.observed_at, speaker=speaker, subject=card.subject,
+                predicate=card.predicate, value=card.value)
+    if card.event:
+        data["value"] = card.event.focus
+        if card.event.items:
+            data["items"] = card.event.items
+        if card.event.group:
+            position, total = card.event.group
+            data["group"] = {"position": position, "total": total}
+        if section is not None:
+            position, total = section
+            names = card.event.section_labels[position - 1]
+            if not any(names):
+                return ""
+            data.update(group={"position": position, "total": total}, items=names)
+            mentioned = requested_items(followup, len(names))
+            if any(not 1 <= i <= len(names) or not names[i - 1] for i in mentioned):
+                return ""
+            if len(mentioned) == 1:
+                i, = mentioned
+                data["mentioned_item"] = dict(position=i, label=names[i - 1])
+        if card.event.arguments:
+            data["fields"] = [arg.render() for arg in card.event.arguments]
+    if card.scope != "personal":
+        data["scope"] = card.scope
+    if card.assertion_type != "fact":
+        data["assertion"] = card.assertion_type
+    if card.condition:
+        data["condition"] = card.condition
+    if card.event_time:
+        time, precision = validated_time(card.event_time, card.time_precision)
+        if not time or (time > cutoff[:len(time)] and card.assertion_type not in ("plan", "conditional")):
+            return ""
+        data.update(time=time, precision=precision)
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+def _latest_assistant_turn(conn, params):
+    """Use revision order and speaker metadata, even for expired or forgotten turns."""
+    return conn.execute(
+        "SELECT r.rowid, (SELECT MAX(t.key) FROM json_each(r.message_ids) t"
+        " JOIN source_messages m ON m.message_id=t.value AND m.session_id=r.session_id"
+        " WHERE m.role='assistant' AND m.turn_index=t.key) AS last_reply"
+        " FROM source_revisions r JOIN source_heads h USING(revision_id,session_id)"
+        " WHERE r.conversation_id=? AND r.session_id<>? AND r.date<=? AND (? IS NULL OR r.rowid<?)"
+        " AND last_reply IS NOT NULL"
+        " ORDER BY r.date DESC,r.rowid DESC LIMIT 1", params).fetchone()
+
+
+def followup_facts(store, session: Session) -> list[tuple[str, str]]:
+    """Give a short user follow-up room for the *whole* immediately preceding reply."""
+    if (len(session.turns) == 1 and session.turns[0].role == "user"
+            and estimate_tokens(session.turns[0].content) <= 120):
+        return recent_facts(store, session, max_tokens=640, reply_reserve=280)
+    return recent_facts(store, session)
+
+
+def recent_facts(store, session: Session, *, max_tokens: int = 360,
+                 reply_reserve: int = 0) -> list[tuple[str, str]]:
+    """Return bounded (card ID, JSON line) pairs, oldest first, with no raw text.
+
+    A date alone cannot order retries on the same day. Once the target exists,
+    freeze the horizon at its first capture, even if it has since been edited.
+    The optional reserve is inside max_tokens. Older hints cannot spend it.
+    """
+    cutoff = parse_day(session.date)
+    if not (session.conversation_id or "").strip() or not cutoff or max_tokens <= 0:
+        return []
+    with store.read_snapshot():
+        conn = store.conn
+        horizon = capture_horizon(conn, session)
+        # Separate bounded pools keep a long series of suggestions from
+        # pushing the user's most recent subject out of the candidate set.
+        query = (
+            f"SELECT r.date,r.rowid,c.turn_start,c.rowid,{_FIELDS} FROM source_revisions r"
+            " JOIN source_heads h USING(revision_id,session_id) JOIN cards c ON c.session_id=h.session_id"
+            " WHERE r.conversation_id=? AND r.session_id<>? AND r.date<=? AND (? IS NULL OR r.rowid<?)"
+            " AND c.kind IN ('atom','profile','fact','note') AND c.forget_request_id IS NULL"
+            " AND c.subject<>'' AND c.predicate<>'' AND c.value<>'' AND c.assertion_type<>'unresolved'"
+            " AND (c.assertion_type='assistant_statement')=?"
+            " ORDER BY r.date DESC,r.rowid DESC,c.turn_start DESC,c.rowid DESC LIMIT 16")
+        params = (session.conversation_id, session.session_id, cutoff.isoformat(), horizon, horizon)
+        candidates = [row for assistant in (False, True) for row in conn.execute(query, (*params, assistant))]
+        reserve = min(max_tokens, max(0, reply_reserve))
+        group = _referenced_group(session) if reserve else None
+        ordinary = max_tokens - reserve
+        previous = None
+        if reserve:
+            # Find the actual previous turn, even if the last write produced
+            # no cards. Revision metadata has no conversation body.
+            previous = conn.execute(
+                "SELECT r.rowid,json_array_length(r.message_ids)-1 FROM source_revisions r"
+                " JOIN source_heads h USING(revision_id,session_id)"
+                " WHERE r.conversation_id=? AND r.session_id<>? AND r.date<=? AND (? IS NULL OR r.rowid<?)"
+                " ORDER BY r.date DESC,r.rowid DESC LIMIT 1", params).fetchone()
+        # Positions belong to the latest assistant turn, including an empty
+        # or forgotten extraction. An older short list might otherwise fit
+        # the ordinary allowance and silently replace the missing reply.
+        latest_reply = None
+        positional = set()
+        grouped = {}
+        options = []
+        seen = set()
+        for day, revision, turn, _, *fields in sorted(candidates, reverse=True):
+            card = MemoryCard.from_row(fields)
+            observed = parse_day(card.observed_at)
+            if (not observed or observed > cutoff or observed != parse_day(day)
+                    or (card.valid_from and not parse_day(card.valid_from))
+                    or not card.active_at(cutoff) or card.current_status(cutoff.isoformat()) != "active"
+                    or _tombstoned(conn, card, observed)):
+                continue
+            speaker = _speaker(conn, card, session.conversation_id, horizon, cutoff.isoformat())
+            if not speaker:
+                continue
+            if reserve and speaker == "assistant" and card.event and card.event.layout:
+                total = len(card.event.layout)
+                if not group or not 1 <= group <= total:
+                    continue
+                section = (group, total)
+                line = _render(card, speaker, cutoff.isoformat(), section=section,
+                               followup=session.turns[0].content)
+            else:
+                section = None
+                line = _render(card, speaker, cutoff.isoformat())
+            if not line or line in seen:
+                continue
+            cost = estimate_tokens(line + "\n")
+            if reserve and speaker == "assistant" and card.event and card.event.items:
+                if latest_reply is None:
+                    latest_reply = (previous if previous == (revision, turn)
+                                    else _latest_assistant_turn(conn, params))
+                if latest_reply != (revision, turn):
+                    continue
+                positional.add(card.id)
+                if section or card.event.group:
+                    grouped[card.id] = section or card.event.group
+            elif cost > ordinary:
+                continue  # Never split an attribute or its qualifier.
+            seen.add(line)
+            options.append((card.id, line, speaker, cost))
+    # Preserve one user fact. An oversized reply must not cause an older
+    # list to occupy its place when the user refers to a choice by position.
+    first = next(((cid, cost) for cid, _, role, cost in options if role == "user"), None)
+    chosen = {first[0]} if first else set()
+    remaining = ordinary - (first[1] if first else 0)
+    target = positional
+    if positional:
+        if group is not None:
+            target = {cid for cid, (pos, _) in grouped.items() if pos == group}
+        elif any(total > 1 for _, total in grouped.values()):
+            target = set()  # The other group may already have expired or been forgotten.
+    reply_cost = sum(cost for cid, _, _, cost in options if cid in target)
+    # Two separately extracted lists cannot be combined into one ordinal
+    # sequence. The model cannot reliably reconstruct which one came first.
+    allowance = remaining + (reserve if latest_reply == previous else 0)
+    withheld = len(target) > 1 or reply_cost > allowance
+    if not withheld:
+        chosen.update(target)
+        remaining = max(0, remaining - reply_cost)
+    for cid, _, role, cost in options:
+        if cid in chosen or (positional and role == "assistant"):
+            continue
+        if cost <= remaining:
+            chosen.add(cid)
+            remaining -= cost
+    return [(cid, line) for cid, line, _, _ in reversed(options) if cid in chosen]

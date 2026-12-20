@@ -16,8 +16,8 @@ from datetime import date
 
 from .schema import Session, Turn
 
-INPUT_PIPELINE_VERSION = "episodes-v1"
-PIPELINE_VERSION = INPUT_PIPELINE_VERSION
+INPUT_PIPELINE_VERSION = "episodes-v2"
+PIPELINE_VERSION = INPUT_PIPELINE_VERSION + "-whole-turns-v1"
 
 
 @dataclass(frozen=True)
@@ -107,10 +107,11 @@ def source_span(session: Session, turn_index: int, start: int, end: int) -> Sour
     return _source_span(session, turn_index, start, end)
 
 
-def _render_span(span: SourceSpan, context: bool = False) -> str:
+def _render_span(span: SourceSpan, context: bool = False, *, turn_handle: bool = False) -> str:
     label = "context" if context else "source"
+    position = f"id=T{span.turn_index}" if turn_handle else f"chars={span.start}:{span.end}"
     return (f"[{label}={span.source_id} role={span.role} date={span.date} "
-            f"turn={span.turn_index} chars={span.start}:{span.end}]\n{span.text}")
+            f"turn={span.turn_index} {position}]\n{span.text}")
 
 
 def render_span(span: SourceSpan, context: bool = True) -> str:
@@ -170,10 +171,10 @@ def fit_span(span: SourceSpan, budget: int, *, keep: str = "tail") -> SourceSpan
     return best
 
 
-def format_episode(episode: Episode) -> str:
+def format_episode(episode: Episode, *, turn_handles: bool = False) -> str:
     """Render complete source text with explicitly marked historical context."""
     return "\n".join([*(_render_span(s, True) for s in episode.context_spans),
-                      *(_render_span(s) for s in episode.spans)])
+                      *(_render_span(s, turn_handle=turn_handles) for s in episode.spans)])
 
 
 def episode_token_count(episode: Episode) -> int:
@@ -181,7 +182,8 @@ def episode_token_count(episode: Episode) -> int:
 
 
 _FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
-_SENTENCE_BOUNDARY = re.compile(r"(?<=[。！？])|(?<=[.!?])(?=\s)")
+_SENTENCE_BOUNDARY = re.compile(r"(?<=[。！？；])(?:[”’」』》]+)?|(?<=[.!?;])(?=\s)")
+_CLAUSE_END = re.compile(r"[，、：,;:](?!\d)|\s+")
 _TOPIC_RE = re.compile(
     r"^(?:另外(?:一件事)?|换个话题|说回|关于另一个|接下来(?:我们)?|"
     r"(?:on another (?:topic|note)|switching (?:topics|gears)|"
@@ -189,6 +191,28 @@ _TOPIC_RE = re.compile(
 _CONTINUATION_RE = re.compile(
     r"^(?:不[是对]|对[，。！\s]|是[的，。！\s]|她|他|它|那个|这个|其实|更正|"
     r"(?:yes|no|actually|rather|instead|she|he|it|that|this|correction)\b)", re.I)
+
+
+def closed_time_scope(turn: str, span: SourceSpan, start: int, end: int) -> bool:
+    """Can both sides of this anchor be checked for clock/date qualifiers?
+
+    A budget cut can hide "until" before a day or "or later" after a
+    clock. Use offsets only to test boundaries, never to borrow evidence
+    from another span. A period in a.m. or p.m. may precede a time zone.
+    """
+    if not span.start and span.end == len(turn):
+        return True
+    left, right = not span.start, span.end == len(turn)
+    for boundary in _SENTENCE_BOUNDARY.finditer(turn, span.start, span.end + 1):
+        at = boundary.end()
+        if at > span.end or turn[max(0, at - 4):at].casefold() in {"a.m.", "p.m."}:
+            continue
+        if at <= start:
+            left = True
+        if at >= end:
+            right = True
+            break
+    return left and right
 
 
 def _structure_ranges(text: str) -> list[tuple[int, int]]:
@@ -205,7 +229,7 @@ def _structure_ranges(text: str) -> list[tuple[int, int]]:
             return
         start = a
         for match in _SENTENCE_BOUNDARY.finditer(text, a, b):
-            end = match.start()
+            end = match.end()
             if end > start:
                 ranges.append((start, end))
                 start = end
@@ -275,6 +299,54 @@ def _tail_context(spans: list[SourceSpan], session: Session, budget: int) -> lis
     return result
 
 
+def _episode_id(spans: list[SourceSpan]) -> str:
+    identity = INPUT_PIPELINE_VERSION + "\0" + "\0".join(s.source_id for s in spans)
+    return "episode-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+
+
+def _rejoin_turns(episodes: list[Episode], session: Session, cfg: InputConfig) -> list[Episode]:
+    """Prefer a whole turn to two fragments using the same number of windows.
+
+    Work backwards so moving a prefix to the next window can free space for
+    the previous one. A topic boundary is never moved. Reserve full overlap,
+    then rebuild it from the final active offsets, never from stale fragments.
+    """
+    if len(episodes) < 2:
+        return episodes
+    groups = [ep.spans for ep in episodes]
+    # Leave one token for the separator between CONTEXT and NEW.
+    context_budget = cfg.overlap_tokens + 1 if cfg.overlap_tokens else 0
+    active_budget = cfg.max_input_tokens - context_budget
+    changed = False
+    for i in range(len(groups) - 2, -1, -1):
+        left, right = groups[i], groups[i + 1]
+        if episodes[i].boundary_reason != "token_budget" or len(left) < 2:
+            continue
+        head, tail = left[-1], right[0]
+        if (head.turn_index != tail.turn_index or head.end != tail.start or head.start
+                or tail.end != len(session.turns[tail.turn_index].content)):
+            continue
+        whole = _append_span([head], tail, session)[0]
+        take_request = (len(left) > 2 and head.role == "assistant"
+                        and left[-2].role == "user" and not left[-2].start)
+        for size in ((2, 1) if take_request else (1,)):
+            merged = [*left[-size:-1], whole, *right[1:]]
+            if _payload_cost(merged, []) <= active_budget:
+                groups[i], groups[i + 1] = left[:-size], merged
+                changed = True
+                break
+    if not changed:
+        return episodes
+    context: list[SourceSpan] = []
+    packed = []
+    for ep, spans in zip(episodes, groups):
+        if _payload_cost(spans, context) > cfg.max_input_tokens:
+            return episodes
+        packed.append(Episode(_episode_id(spans), spans, context, session, ep.boundary_reason))
+        context = _tail_context([*context, *spans], session, cfg.overlap_tokens)
+    return packed
+
+
 def build_episodes(session: Session, config: InputConfig | None = None) -> list[Episode]:
     """Partition every source character, keeping bounded overlapping context.
 
@@ -291,9 +363,8 @@ def build_episodes(session: Session, config: InputConfig | None = None) -> list[
         nonlocal active, context
         if not active:
             return
-        identity = INPUT_PIPELINE_VERSION + "\0" + "\0".join(s.source_id for s in active)
         episodes.append(Episode(
-            episode_id="episode-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24],
+            episode_id=_episode_id(active),
             spans=active, context_spans=context, source_session=session,
             boundary_reason=reason,
         ))
@@ -344,16 +415,18 @@ def build_episodes(session: Session, config: InputConfig | None = None) -> list[
                 if best == start:
                     # Extremely long metadata must not cause a silent drop/loop.
                     raise ValueError("input budget cannot fit one source character and metadata")
-                # Prefer a nearby whitespace break, without losing any characters.
+                # A bounded extraction window is never a stored message. Prefer
+                # natural breaks in CJK as well as whitespace in Latin text.
                 if best < end:
-                    nearby = text.rfind(" ", max(start + 1, best - 80), best)
-                    if nearby > start and nearby - start >= (best - start) // 2:
-                        best = nearby + 1
+                    lower = max(start + (best - start) // 2, best - 96)
+                    nearby = max((m.end() for m in _CLAUSE_END.finditer(text, lower, best)), default=0)
+                    if nearby > start:
+                        best = nearby
                 active = [make_span(start, best)]
                 start = best
                 flush("token_budget")
     flush("session_end")
-    return episodes
+    return _rejoin_turns(episodes, session, config)
 
 
 _DATE_PREFIX = re.compile(r"^(\d{4}-\d{2}-\d{2})\s*\|\s?")

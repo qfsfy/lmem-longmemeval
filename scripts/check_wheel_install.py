@@ -44,7 +44,7 @@ for module in (lmem, systems.interactive):
     assert Path(module.__file__).resolve().is_relative_to(prefix), module.__file__
 assets = importlib.resources.files("lmem").joinpath("webui")
 for name in ("index.html", "app.js", "dial.js", "fx.js", "endfield.css", "fonts.css",
-             "lmem.css", "contours/contour-a.svg", "contours/contour-b.svg"):
+             "lmem.css", "memory-stack.svg", "contours/contour-a.svg", "contours/contour-b.svg"):
     assert assets.joinpath(name).is_file(), name
 resources = importlib.resources.files("lmem")
 from lmem import apiprofiles, settings

@@ -114,6 +114,163 @@ def test_protocol_round_trip(endpoint, protocol, path, response, finish, monkeyp
             assert body["response_format"] == {"type": "json_object"}
 
 
+@pytest.mark.parametrize(("protocol", "options", "response"), [
+    ("openai", {"reasoning_effort": "high", "max_completion_tokens": 4500}, CHAT),
+    ("openai_responses", {"reasoning": {"effort": "medium"}, "max_output_tokens": 10000},
+     {"status": "completed", "output_text": "ok"}),
+    ("anthropic", {"thinking": {"type": "enabled", "budget_tokens": 9000}},
+     {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn"}),
+    ("gemini", {"generationConfig": {"thinkingConfig": {"thinkingBudget": 4096}}},
+     {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}],
+      "usageMetadata": {"thoughtsTokenCount": 1000, "candidatesTokenCount": 5}}),
+    ("ollama", {"think": True, "options": {"num_ctx": 32768, "num_predict": -1}},
+     {"message": {"content": "ok"}, "done_reason": "stop"}),
+])
+def test_reader_options_keep_output_caps_and_nested_settings(endpoint, protocol, options, response):
+    from systems.interactive import InteractiveMemory, LLMChoice
+    from lmem.runtime import FallbackConfig
+    url, calls, replies = endpoint
+    original = json.dumps(options)
+    replies.append((200, response, {}))
+    with InteractiveMemory(llm=LLMChoice(protocol, "wire-test", url, extra_body=options),
+                           fallback=FallbackConfig(), answer_max_tokens=7500) as memory:
+        result = memory._complete(task="generate", user="test", system="", schema=Answer)
+    (_, _, body), = calls
+    assert result.model != "evidence" and json.dumps(options) == original
+    if protocol == "openai":
+        assert body["max_completion_tokens"] == 4500 and "max_tokens" not in body
+        assert body["reasoning_effort"] == "high"
+    elif protocol == "openai_responses":
+        assert body["max_output_tokens"] == 7500 and body["reasoning"] == options["reasoning"]
+    elif protocol == "anthropic":
+        assert body["max_tokens"] == 7500 and "temperature" not in body
+        assert 1024 <= body["thinking"]["budget_tokens"] < 7500
+    elif protocol == "gemini":
+        generation = body["generationConfig"]
+        assert generation["maxOutputTokens"] == 7500 and generation["responseMimeType"] == "application/json"
+        assert generation["thinkingConfig"]["thinkingBudget"] == 4096
+        assert result.usage["completion_tokens"] == 1005
+    else:
+        assert body["options"]["num_predict"] == 7500 and body["options"]["num_ctx"] == 32768
+        assert body["think"] is True
+
+
+@pytest.mark.parametrize("message", [
+    {"content": "", "reasoning_content": "private deliberation"},
+    {"content": "<think>private deliberation</think>"},
+    {"content": ' <think>{"answer":"private deliberation"}</think>'},
+    {"content": '<think>{"answer":"private deliberation"}'},
+])
+def test_reasoning_only_provider_reply_never_echoed_or_sent_back_on_retry(endpoint, message):
+    from systems.interactive import InteractiveMemory, LLMChoice
+    from lmem.memory.schema import MemoryCard
+    from lmem.runtime import FallbackConfig
+    url, calls, replies = endpoint
+    first = {**CHAT, "choices": [{"index": 0, "finish_reason": "stop",
+                                  "message": {"role": "assistant", **message}}],
+             "usage": {"prompt_tokens": 7, "completion_tokens": 920, "total_tokens": 927}}
+    replies.extend([(200, first, {}), (200, CHAT, {})])
+    with InteractiveMemory(llm=LLMChoice("openai", "wire-test", url),
+                           fallback=FallbackConfig(), verify=False) as memory:
+        memory.store.add_card(MemoryCard(id="s", content="I like baseball.", kind="fact"))
+        result = memory.answer("Do I like baseball?")
+    assert result["answer"] == "ok" and result["meta"]["usage"]["completion_tokens"] == 923
+    assert "private deliberation" not in json.dumps([result, calls])
+    assert [body["max_tokens"] for _, _, body in calls] == [1024, 8192 - 920]
+
+
+@pytest.mark.parametrize("task,text,visible", [
+    ("generate", '<think>{"answer":"draft"}</think> {"answer":"final"}', '{"answer":"final"}'),
+    ("generate", '{"answer":"<think>example</think>"}', '{"answer":"<think>example</think>"}'),
+    ("generate", "`<think>example</think>`", "`<think>example</think>`"),
+    ("extract", "<think>source</think>", "<think>source</think>"),
+])
+def test_only_leading_generation_thought_blocks_are_removed_before_parse(endpoint, task, text, visible):
+    url, _, replies = endpoint
+    response = {**CHAT, "choices": [{"index": 0, "finish_reason": "stop",
+                                     "message": {"role": "assistant", "content": text}}]}
+    replies.append((200, response, {}))
+    with make_protocol_backend("openai") as backend:
+        result = backend.complete(task=task, model_cfg=ModelConfig(name="test", base_url=url),
+                                  schema=Answer, fast_fail=True)
+    assert result.text == visible
+    if visible.startswith("{"):
+        assert result.data.answer == json.loads(visible)["answer"]
+
+
+def test_failed_responses_usage_debits_the_same_budget_before_backup(endpoint):
+    from systems.interactive import InteractiveMemory, LLMChoice
+    from lmem.memory.schema import MemoryCard
+    from lmem.runtime import FallbackConfig
+    url, calls, replies = endpoint
+    failed = {"status": "failed", "error": "test-key", "usage": {"input_tokens": 100, "output_tokens": 6100}}
+    complete = {"status": "completed", "output_text": '{"answer":"ok"}',
+                "usage": {"input_tokens": 102, "output_tokens": 400}}
+    replies.extend([(200, failed, {}), (200, complete, {})])
+    options = {"reasoning": {"effort": "high"}}
+    primary = LLMChoice("openai_responses", "primary", url, "test-key", options)
+    backup = FallbackConfig(True, "openai_responses", url, "backup", extra_body=options)
+    with InteractiveMemory(llm=primary, fallback=backup, verify=False) as memory:
+        memory.store.add_card(MemoryCard(id="s", content="I like baseball.", kind="fact"))
+        result = memory.answer("Do I like baseball?")
+    assert [body["max_output_tokens"] for _, _, body in calls] == [8192, 8192 - 6100]
+    assert result["degraded_to"] == "fallback" and result["answer"] == "ok"
+    assert result["meta"]["usage"] == {"prompt_tokens": 202, "completion_tokens": 6500}
+    assert "test-key" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("protocol,partial,complete", [
+    ("openai_responses", {"status": "incomplete", "output": None,
+                           "incomplete_details": {"reason": "max_output_tokens"}},
+     {"output_text": "ok", "status": "completed"}),
+    ("gemini", {"candidates": [{"finishReason": "MAX_TOKENS", "content": None}]},
+     {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}]}),
+    ("anthropic", {"content": None, "stop_reason": "max_tokens"},
+     {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn"}),
+    ("ollama", {"message": None, "done_reason": "length"},
+     {"message": {"content": "ok"}, "done_reason": "stop"}),
+])
+def test_native_length_finish_without_text_gets_one_bounded_retry(endpoint, protocol, partial, complete):
+    from systems.interactive import InteractiveMemory, LLMChoice
+    from lmem.runtime import FallbackConfig
+    url, calls, replies = endpoint
+    replies.extend([(200, partial, {}), (200, complete, {})])
+    with InteractiveMemory(llm=LLMChoice(protocol, "wire-test", url), fallback=FallbackConfig()) as memory:
+        result = memory._complete(task="generate", user="test", system="")
+        assert result.text == "ok" and len(calls) == 2 and memory._degrade_until == 0
+
+
+@pytest.mark.parametrize("shape", [{"choices": []}, {"choices": [{}]}, {}])
+def test_chat_missing_choice_returns_empty_completion_instead_of_transport_failure(endpoint, shape):
+    url, calls, replies = endpoint
+    replies.append((200, shape, {}))
+    with make_protocol_backend("openai") as backend:
+        result = backend.complete(task="generate", model_cfg=ModelConfig(name="test", base_url=url),
+                                  schema=Answer, fast_fail=True)
+    assert not result.text and result.data is None and len(calls) == 1
+
+
+@pytest.mark.parametrize("protocol,field", [("gemini", "generationConfig"), ("ollama", "options")])
+def test_malformed_nested_options_never_replace_the_generated_limits(endpoint, protocol, field):
+    url, calls, _ = endpoint
+    cfg = ModelConfig(name="test", base_url=url, extra_body={field: None})
+    with make_protocol_backend(protocol) as backend, pytest.raises(ValueError, match=field):
+        backend.complete(task="generate", model_cfg=cfg, fast_fail=True)
+    assert not calls
+
+
+@pytest.mark.parametrize("status", [200, 401])
+def test_error_redaction_survives_nested_generation_options(endpoint, status):
+    url, _, replies = endpoint
+    secret = "raw-secret-from-echo"
+    replies.append((status, {"error": "invalid " + secret}, {}))
+    cfg = ModelConfig(name="test", base_url=url, api_key_value=secret,
+                      extra_body={"generationConfig": {"thinkingConfig": {"thinkingBudget": 512}}})
+    with make_protocol_backend("gemini") as backend, pytest.raises(RuntimeError) as caught:
+        backend.complete(task="generate", model_cfg=cfg, fast_fail=True)
+    assert secret not in str(caught.value)
+
+
 def test_chat_retries_rejected_options_once_each(endpoint):
     url, calls, replies = endpoint
     for status, message in [(400, "unknown max_tokens, use max_completion_tokens"),
@@ -132,6 +289,64 @@ def test_chat_retries_rejected_options_once_each(endpoint):
     assert "temperature" not in bodies[2] and "response_format" not in bodies[3]
     assert all("JSON Schema" in body["messages"][0]["content"] for body in bodies)
     assert all(body["reasoning_effort"] == "low" for body in bodies)
+
+
+@pytest.mark.parametrize("protocol", ["openai", "gemini", "openai_responses"])
+@pytest.mark.parametrize("error", [
+    {"code": "1301", "message": "Rejected"},
+    {"code": 1301, "message": "Rejected"},
+    {"message": "content_filter rejection, temperature and response_format unchanged"},
+    {"message": "请求触发内容安全限制"},
+])
+def test_content_rejection_never_retries_as_a_format_change(endpoint, protocol, error):
+    url, calls, replies = endpoint
+    replies.append((400, {"error": error}, {}))
+    cfg = ModelConfig(name="test", base_url=url)
+    with make_protocol_backend(protocol) as backend, pytest.raises(ProtocolStatusError):
+        backend.complete(task="extract", user="test", model_cfg=cfg, schema=Answer, fast_fail=True)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("metadata", [
+    {"code": 1301},
+    {"code": "1301"},
+    {"code": "content_filter"},
+    {"type": "content_policy_violation"},
+    {"code": "model_not_found"},
+])
+def test_chat_sdk_refusals_can_omit_error_fields_from_message(monkeypatch, metadata):
+    # Newer SDKs keep the structured fields out of str(exc). Keep them out
+    # of the public diagnostics too, even when a parameter name is supplied.
+    calls = []
+    with make_protocol_backend("openai") as backend:
+        monkeypatch.setattr(backend, "_client", lambda cfg: None)
+
+        def reject(*args, **kwargs):
+            calls.append(1)
+            error = RuntimeError("Rejected")
+            error.status_code = 422
+            error.param = "temperature-private-marker"
+            for key, value in metadata.items():
+                setattr(error, key, value)
+            raise error
+
+        monkeypatch.setattr(backend, "_create_with_retry", reject)
+        with pytest.raises(ProtocolStatusError, match="Rejected") as caught:
+            backend.complete(task="extract", model_cfg=ModelConfig(), schema=Answer, fast_fail=True)
+    assert len(calls) == 1
+    assert "private-marker" not in str(caught.value)
+
+
+def test_chat_compatibility_preserves_json_mode_when_only_sdk_param_names_temperature(endpoint):
+    url, calls, replies = endpoint
+    replies.extend([(400, {"error": {"message": "Unsupported", "param": "temperature"}}, {}),
+                    (200, CHAT, {})])
+    cfg = ModelConfig(name="test", base_url=url)
+    with make_protocol_backend("openai") as backend:
+        backend.complete(task="extract", model_cfg=cfg, schema=Answer, fast_fail=True)
+    assert len(calls) == 2
+    assert "temperature" not in calls[1][2]
+    assert calls[1][2]["response_format"] == {"type": "json_object"}
 
 
 def test_gemini_downgrades_json_mode_without_losing_prompt(endpoint):
@@ -174,22 +389,35 @@ def test_responses_reasoning_models_can_reject_temperature(endpoint):
     assert calls[1][2]["reasoning"] == {"effort": "low"}
 
 
-def test_chat_compatibility_retry_shares_operation_deadline(monkeypatch):
+@pytest.mark.parametrize(("elapsed", "exception", "budgets"), [
+    (0.005, ProtocolStatusError, [0.015, 0.010]),
+    (0.015, TimeoutError, [0.015]),
+    (0.025, TimeoutError, [0.015]),
+])
+def test_chat_compatibility_retry_shares_operation_deadline(monkeypatch, elapsed, exception, budgets):
+    # Only the simulated transport advances the request clock. Building the
+    # schema or waiting for the CI scheduler cannot consume the first attempt.
+    now = 100.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+    monkeypatch.setattr("lmem.llm.client.time", clock)
     with make_protocol_backend("openai") as backend:
         calls = []
         monkeypatch.setattr(backend, "_client", lambda cfg: None)
+
         def reject(*args, **kwargs):
-            calls.append(kwargs)
-            time.sleep(0.025)
+            nonlocal now
+            calls.append(kwargs["total_budget_s"])
+            now += elapsed
             raise ProtocolStatusError(422, "unsupported response_format")
+
         monkeypatch.setattr(backend, "_create_with_retry", reject)
-        token = operation_deadline.set(time.monotonic() + 0.015)
+        token = operation_deadline.set(now + 0.015)
         try:
-            with pytest.raises(TimeoutError, match="budget"):
+            with pytest.raises(exception, match="budget" if exception is TimeoutError else "422"):
                 backend.complete(task="test", model_cfg=ModelConfig(), schema=Answer, fast_fail=True)
         finally:
             operation_deadline.reset(token)
-        assert len(calls) == 1
+        assert calls == pytest.approx(budgets)
 
 
 @pytest.mark.parametrize("effort", [None, "high"])

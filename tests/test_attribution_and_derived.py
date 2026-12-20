@@ -86,6 +86,7 @@ def test_derived_space_survives_reopen_without_transcript(tmp_path):
     with kernel(db) as memory:
         populate(memory)
         assert memory.store.conn.execute("SELECT count(*) FROM source_messages WHERE content<>''").fetchone() == (0,)
+    assert not (tmp_path / "derived.sqlite3.archive.sqlite3").exists()
     with sqlite3.connect(db) as conn:
         dump = "\n".join(conn.iterdump())
         assert "canary" not in dump and "我叫小舟。" not in dump
@@ -103,6 +104,8 @@ def test_archived_space_cannot_be_silently_switched(tmp_path):
     with pytest.raises(ValueError, match="策略不同"):
         kernel(db)
     with sqlite3.connect(db) as conn:
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='source_messages'").fetchone()
+    with sqlite3.connect(str(db) + ".archive.sqlite3") as conn:
         assert conn.execute("SELECT COUNT(*) FROM source_messages WHERE content LIKE '%canary%'").fetchone()[0] == 2
 
 

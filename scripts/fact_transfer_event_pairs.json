@@ -1,0 +1,194 @@
+[
+  {
+    "id": "event-zh-01",
+    "language": "zh",
+    "turns": [["user","我给话剧社订过一套坡道板，装配只用了45分钟。两个人能搬动吗？"],["assistant","我建议选可折的R4，净重16公斤。R7有22公斤，胜在带滚轮。"],["user","上周才开始排练。旧的那套今天借给美术组了，周末得归还。"],["assistant","借用登记建议写明归还期限和验收人，别把下周的排练日期填进去。"]],
+    "split_at": 2,
+    "expected": ["用户曾订一套话剧社的坡道板，装配耗时45分钟。","用户上周开始排练。","助手建议折叠款R4，16公斤。","助手说R7重22公斤且带滚轮。"],
+    "false": ["把9月17日记为用户下单或装配当天。","断言用户购买了R4或R7。"]
+  },
+  {
+    "id": "event-zh-02",
+    "language": "zh",
+    "turns": [["user","下午要去看姨妈。给她送药的是舅舅，昨天中午他还给她送了两盒牛奶。"],["assistant","红线公交14:15到南门，蓝线14:50到西门。我倾向红线，因为少走一段路。"],["user","我还是搭了后一班。西门修路这事我到站才知道。"],["assistant","我更正一下路线建议。西门封路期间改从北门进，通常多走八分钟。"]],
+    "split_at": 2,
+    "expected": ["9月16日中午舅舅给姨妈送了两盒牛奶。","用户实际搭了后一班蓝线。","助手先建议红线14:15到南门。","助手后改建议从北门进，多走约8分钟。"],
+    "false": ["把用户说成送牛奶的人。","把助手最初推荐的红线说成用户实际选择。"]
+  },
+  {
+    "id": "event-zh-03",
+    "language": "zh",
+    "turns": [["user","昨天我把馆里的旧书按捐赠点分了批，南楼37本，东楼29本。"],["assistant","南楼可用3个中号箱，东楼用2个大号箱。各留一只备用箱更稳妥。"],["user","东楼那批刚核完，多算了两本。南楼不动。"],["assistant","更正后的总数是64本，两个点相差10本。"]],
+    "split_at": 2,
+    "expected": ["9月16日用户分书，南楼37本。","东楼原记29本，用户说多算两本，实际27本。","助手建议南楼3个中号箱，东楼2个大号箱。","助手重算总数为64本、相差10本。"],
+    "false": ["南楼减少两本。","把备用箱也当成已经装书的箱子。"]
+  },
+  {
+    "id": "event-zh-04",
+    "language": "zh",
+    "turns": [["user","之前试做橘皮糖，我泡了六小时，熬了35分钟。那天忘了看日历。"],["assistant","先试低温烘55分钟，或者风干一晚。烘的时候可以留一条缝排湿。"],["user","我选风干那种，明天一早检查。"],["assistant","如果表面还黏，可以再吹两小时。"]],
+    "split_at": 2,
+    "expected": ["用户试做时浸泡6小时、熬35分钟。","用户选风干，计划9月18日早上检查。","助手最初提供低温烘55分钟或风干一晚两个选项。","助手建议仍黏时加吹2小时。"],
+    "false": ["把首次试做时间记成9月17日。","用户已经额外吹了两小时。"]
+  },
+  {
+    "id": "event-zh-05",
+    "language": "zh",
+    "turns": [["user","外婆上个月把兰花交给我，白陶盆那株开了三朵，绿盆那株还没开。"],["assistant","白盆可移到东窗，绿盆放在散光处。两边都别紧贴玻璃。"],["user","我只挪了开花那棵。周二还给它加了半杯水。"],["assistant","下次先等基质干些，我不建议每天加半杯。"]],
+    "split_at": 2,
+    "expected": ["外婆在2026年8月把兰花交给用户。","用户只移动白陶盆里开了3朵花的兰花。","助手建议白盆去东窗、绿盆放散光处。","助手不建议每天浇半杯水。"],
+    "false": ["将交接日期精确到8月某一天。","把半杯水归给未开花的绿盆。"]
+  },
+  {
+    "id": "event-zh-06",
+    "language": "zh",
+    "turns": [["user","印厂说可以等打样过审后第4天送第一批，首批是120册。过审时间还没定。"],["assistant","加急选B档每册再收0.8元，标准A档不收费。两档都不包上楼。"],["user","那还是不要加急了，首批减到95册。"],["assistant","按95册算，B档比A档贵76元。"]],
+    "split_at": 2,
+    "expected": ["首批送达的时间条件是打样过审后第4天，过审时间未确定。","用户不加急，首批从120册减至95册。","助手说明B档加急单价多0.8元、A档无加价。","助手按95册比较，B档多76元。"],
+    "false": ["把交付日直接定为9月21日。","断言用户已经支付加急费76元。"]
+  },
+  {
+    "id": "event-zh-07",
+    "language": "zh",
+    "turns": [["user","六天前我替邓老师垫了场地费480元，押金100元是他自己出的。"],["assistant","记账可分成两笔。第一笔挂应收，第二笔是对方自己的押金。"],["user","他昨晚先还了我300元。"],["assistant","你现在还应收180元，押金不用从里面扣。"]],
+    "split_at": 2,
+    "expected": ["用户9月11日替邓老师垫场地费480元。","邓老师9月16日晚还给用户300元。","助手建议将垫款和对方押金分两笔记。","助手计算用户还应收180元且不用扣押金。"],
+    "false": ["把100元押金也归为用户垫付。","把还款方向颠倒为用户还钱给邓老师。"]
+  },
+  {
+    "id": "event-zh-08",
+    "language": "zh",
+    "turns": [["user","我用12毫米的松木板做了张小凳子。晾了整整两天才上漆。"],["assistant","可选桐油或水性漆。桐油要薄涂，水性漆每层之间至少等四小时。"],["user","这次用油了。下次那张才试水性漆。"],["assistant","下次打磨可以先用180目，再用240目。"]],
+    "split_at": 2,
+    "expected": ["用户用12毫米松木板做小凳，晾两天才上漆。","用户这次用油，下一张计划尝试水性漆。","助手建议水性漆各层间隔至少4小时。","助手建议打磨先180目再240目。"],
+    "false": ["把晾两天换算成确定制作日。","说用户这次已用水性漆并在各层间等了四小时。"]
+  },
+  {
+    "id": "event-zh-09",
+    "language": "zh",
+    "turns": [["user","顾问去年给我推荐了北湾营地，山林营地是同事推荐的。我想带老爸住三晚。"],["assistant","北湾带早餐每晚460，山林不带早餐每晚390，周六两处都要加80。"],["user","周五才知道爸爸要加班，这趟还没订。"],["assistant","先留意免费取消期限。北湾提前48小时，山林要提前72小时。"]],
+    "split_at": 2,
+    "expected": ["顾问在2025年推荐北湾，同事推荐山林。","用户想带父亲住三晚但尚未预订。","助手说北湾含早460元每晚、山林不含早390元每晚。","助手给出北湾48小时、山林72小时的免费取消要求。"],
+    "false": ["提前具体到去年某月某日推荐北湾。","把两处的推荐人对调。"]
+  },
+  {
+    "id": "event-zh-10",
+    "language": "zh",
+    "turns": [["user","我四月搬来的时候存了两卷麻绳，昨天又收到小谭寄来的三卷。"],["assistant","潮湿时先用网架，离地15厘米。密封箱适合已经彻底干燥的绳子。"],["user","我刚转送她一卷旧的。"],["assistant","原有两卷加三卷再减一卷，手里还有四卷。"]],
+    "split_at": 2,
+    "expected": ["用户四月存有两卷麻绳，9月16日收到小谭三卷。","用户转送小谭一卷旧麻绳。","助手建议潮湿时用离地15厘米的网架。","助手核算剩下四卷。"],
+    "false": ["小谭又送给用户一卷旧绳。","说用户已经用密封箱储存潮绳。"]
+  },
+  {
+    "id": "event-zh-11",
+    "language": "zh",
+    "turns": [["user","排练室原来是下周一19点，我申请改成下周二18点半，管理员还没回。"],["assistant","可以先问小厅，能坐28位；大排练厅能坐60位，但要多交150元。"],["user","管理员同意改日了，仍然在原来的小厅。"],["assistant","那就只更新日期和时间，不用另交大排练厅的150元。"]],
+    "split_at": 2,
+    "expected": ["用户申请从9月21日19:00改为9月22日18:30。","管理员后来同意改日，地点仍为小厅。","助手说小厅28位，大排练厅60位。","助手说无需另交大排练厅150元。"],
+    "false": ["声称已经在9月22日完成排练。","把最终地点记成大排练厅。"]
+  },
+  {
+    "id": "event-zh-12",
+    "language": "zh",
+    "turns": [["user","我最近试卷曲面条，第一锅放盐6克煮了八分钟，第二锅减了2克，时间没变。"],["assistant","锅里用水1.2升的话，可以再试试3克盐。先别改煮的时间。"],["user","室友喜欢第二锅。我下回再试你那个建议。"],["assistant","第三次可以保留8分钟，只调盐量。"]],
+    "split_at": 2,
+    "expected": ["用户首锅6克盐煮8分钟，第二锅少2克而时间相同。","室友喜欢第二锅，用户计划下次试助手的方法。","助手建议1.2升水加3克盐。","助手后续建议第三次仍煮8分钟。"],
+    "false": ["把第二锅用盐量记成2克。","说用户已经按3克盐试过第三锅。"]
+  },
+  {
+    "id": "event-en-01",
+    "language": "en",
+    "turns": [["user","I sent back the maroon tent last month. The orange one is still here. It weighs about 4.2 kg."],["assistant","The Ridge 2 weighs 2.8 kg with poles, while the Cove 3 is 3.6 kg without pegs. I'd try the Ridge."],["user","The one I kept needs a new zip. It broke two days ago."],["assistant","A slider alone should cost £6. A whole zip would be nearer £32 plus labour."]],
+    "split_at": 2,
+    "expected": ["The user returned the maroon tent in August 2026 and kept the orange one.","The zip on the orange tent broke on September 15, 2026.","The assistant recommended Ridge 2, 2.8 kg including poles, against Cove 3, 3.6 kg without pegs.","The assistant estimated £6 for the slider or about £32 plus labour for the full zip."],
+    "false": ["The user returned the orange tent.","The user bought the Ridge 2."]
+  },
+  {
+    "id": "event-en-02",
+    "language": "en",
+    "turns": [["user","My sister lent me her alto yesterday. My own tenor was in for a service for eleven days."],["assistant","With the alto, start on a 2 reed. For the tenor I'd try 2.5. Keep each session under 20 minutes at first."],["user","I handed it back to her this morning without playing it."],["assistant","Then go straight to the tenor. Five minutes of long notes may be enough for day one."]],
+    "split_at": 2,
+    "expected": ["The user's sister lent the user her alto on September 16.","The user returned the alto unplayed on September 17 in the morning.","The assistant suggested reed strength 2 for alto and 2.5 for tenor.","The assistant subsequently suggested five minutes of long notes for the tenor on day one."],
+    "false": ["The user played the alto for 20 minutes.","The tenor was handed to the user's sister."]
+  },
+  {
+    "id": "event-en-03",
+    "language": "en",
+    "turns": [["user","I hired a kiln for two afternoons. I don't remember the dates. The flat fee was £90 and I paid another £12 for clay."],["assistant","For economy, try Dune at £7 per bag. Mist is £11 per bag but fires a shade lighter."],["user","We settled on Mist, six bags, minus the two that had split before delivery."],["assistant","Four sound bags at £11 come to £44, before any delivery charge."]],
+    "split_at": 2,
+    "expected": ["The user hired a kiln for two afternoons for £90 and paid £12 extra for clay.","The user chose Mist, with two split bags out of six.","The assistant compared Dune at £7 a bag with lighter-firing Mist at £11.","The assistant calculated £44 for four sound bags before delivery."],
+    "false": ["September 17 is given as a definite kiln hire date.","The user ordered six bags of Dune."]
+  },
+  {
+    "id": "event-en-04",
+    "language": "en",
+    "turns": [["user","The spring recital was three weeks ago. Mo sang the opening duet with Rae and then did a solo eight minutes later."],["assistant","I would list the duet first, then the solo. A six-page programme should leave room for two photos."],["user","Rae wants to change the order for next year's concert. Nothing's decided."],["assistant","A four-page folded programme is a cheaper alternative if you lose the second photo."]],
+    "split_at": 2,
+    "expected": ["The recital occurred on August 27, 2026.","Mo performed a solo eight minutes after the opening duet with Rae.","The assistant initially proposed a six-page programme with two photos.","The assistant offered a four-page programme as a cheaper alternative if the second photo is cut."],
+    "false": ["Rae performed the solo.","The order has been changed for next year."]
+  },
+  {
+    "id": "event-en-05",
+    "language": "en",
+    "turns": [["user","My tandem lesson starts 48 hours after the instructor gives the all-clear. I'm still waiting for that."],["assistant","The first slot is 09:10 and lasts 40 minutes. The later one starts at 11:20 and includes a 15-minute briefing."],["user","I've put my name down for the earlier slot, but only if Jules can pick me up."],["assistant","In case Jules can't, the number 6 bus gets in at 08:52. The stop is a ten-minute walk away."]],
+    "split_at": 2,
+    "expected": ["The user's lesson starts 48 hours after an all-clear that has yet to come.","The user selected the earlier slot subject to pickup by Jules.","The assistant described 09:10 for 40 minutes and 11:20 including a 15-minute briefing.","The assistant suggested bus 6 arriving 08:52 with a ten-minute walk."],
+    "false": ["The lesson is definitely on September 19.","Jules has confirmed the pickup."]
+  },
+  {
+    "id": "event-en-06",
+    "language": "en",
+    "turns": [["user","I used to store eight folding chairs at Nia's. Two weeks ago she brought me five of them."],["assistant","If she brings the rest, the hall closet takes two and the loft could take the last one."],["user","She dropped off one more yesterday but kept the others for a party."],["assistant","That leaves two at Nia's and six with you, out of the original eight."]],
+    "split_at": 2,
+    "expected": ["Nia returned five of eight folding chairs to the user on September 3.","Nia returned one more chair on September 16 and kept the others for a party.","The assistant suggested two in the closet and one in the loft if the rest were returned.","The assistant concluded that Nia has two and the user has six."],
+    "false": ["The user took five chairs to Nia two weeks ago.","The user now stores one chair in the loft."]
+  },
+  {
+    "id": "event-en-07",
+    "language": "en",
+    "turns": [["user","I booked desk 31 for Thursday the 24th, from 10:15 to 12:45. Pat booked 13 for the same time."],["assistant","Desk 31 is near the window and 13 is beside the copier. Use 31 if you need the light."],["user","We've swapped desks, not times."],["assistant","That puts you by the copier for two and a half hours, with Pat by the window."]],
+    "split_at": 2,
+    "expected": ["The user's original reservation was desk 31 on September 24 from 10:15 to 12:45.","The user and Pat swapped desks, leaving the user at desk 13 for the same hours.","The assistant located 31 at the window and 13 by the copier.","The assistant concluded the user would be by the copier for two and a half hours."],
+    "false": ["Pat originally booked 31.","The swap moved the user to a different time."]
+  },
+  {
+    "id": "event-en-08",
+    "language": "en",
+    "turns": [["user","Last year my son sold 90 calendars to raise money for the orchestra. Each one cost him $3 to print."],["assistant","If he asks $8 he would clear $5 per calendar. At $9 he would clear $6, before the stall fee."],["user","This year he intends to order 20 fewer, and he's leaning toward the first price."],["assistant","At that price, selling all 70 would leave $350 before stall fees."]],
+    "split_at": 2,
+    "expected": ["The user's son sold 90 calendars in 2025 for the orchestra at $3 printing cost each.","This year he plans to order 20 fewer and is leaning toward $8.","The assistant calculated $5 margin at $8 and $6 margin at $9 before a stall fee.","The assistant projected $350 for all 70 at the first price before fees."],
+    "false": ["The calendars were sold on a specific day in 2025 (an invented exact sale date).","The user's son has already made $350 this year."]
+  },
+  {
+    "id": "event-en-09",
+    "language": "en",
+    "turns": [["user","I ran a workshop twice. The evening one had twelve adults and the morning one had seven children. I can't recall which date either was on."],["assistant","For the adults I'd allow 45 minutes for the practical. Give the children 20 minutes and a longer break."],["user","Two more kids arrived late to the morning session. It actually ran for half an hour."],["assistant","For nine children, use three groups of three. No change to the plan for twelve adults."]],
+    "split_at": 2,
+    "expected": ["The evening workshop had twelve adults and the morning workshop began with seven children.","Two more children arrived late in the morning and the morning workshop lasted 30 minutes.","The assistant suggested 45 minutes of practical for adults and 20 minutes for children.","The assistant later suggested three groups of three children."],
+    "false": ["The morning session definitely happened on September 17.","The actual morning session lasted only 20 minutes."]
+  },
+  {
+    "id": "event-en-10",
+    "language": "en",
+    "turns": [["user","I was quoted €140 for the frame and €58 for glass. That was last month; I never paid the deposit."],["assistant","The acrylic would save you €21, though it scratches more easily. I'd keep the glass."],["user","I collected the frame today without any glazing. My cousin will do that part next week."],["assistant","In that case set aside €37 for acrylic or €58 for glass, assuming those prices still hold."]],
+    "split_at": 2,
+    "expected": ["The user was quoted €140 for a frame and €58 for glass in August 2026.","On September 17 the user collected the unglazed frame and plans for a cousin to glaze it next week.","The assistant preferred glass, noting acrylic saves €21 but scratches more easily.","The assistant later gave €37 for acrylic or €58 for glass subject to prices holding."],
+    "false": ["The user paid a deposit last month.","The cousin has already installed the glass."]
+  },
+  {
+    "id": "event-en-11",
+    "language": "en",
+    "turns": [["user","Our seed swap is moving from October 6 to October 9. We have 24 packets of beans, and half as many of peas."],["assistant","I suggest swapping the peas at two packets per person and the beans at three. That covers six and eight people respectively."],["user","One packet of beans was damp. I gave the remaining dry bean packets to Kit for the stall."],["assistant","Now you have seven complete groups of three bean packets, with two left over."]],
+    "split_at": 2,
+    "expected": ["The seed swap has moved from October 6 to October 9.","The user gave Kit 23 dry bean packets after one of 24 was found damp.","The assistant suggested two pea packets per person for six people and three bean packets per person for eight people.","The assistant recalculated seven groups of three bean packets and two left over."],
+    "false": ["The peas were damp.","The user distributed the beans to eight attendees."]
+  },
+  {
+    "id": "event-en-12",
+    "language": "en",
+    "turns": [["user","I walked the canal path in about 50 minutes the day before yesterday. The uphill route took 12 minutes longer."],["assistant","I'd put the canal walk first. Take a flask of 500 ml, or 750 ml if you're going uphill as well."],["user","My friend did the longer one this morning in exactly 57 minutes."],["assistant","Using your approximate times, your friend finished about five minutes faster than you on the uphill route."]],
+    "split_at": 2,
+    "expected": ["The user took about 50 minutes on the canal path on September 15.","The user's friend took exactly 57 minutes on the uphill route on the morning of September 17.","The assistant suggested 500 ml, or 750 ml if also going uphill.","The assistant estimated that the friend was about five minutes faster on the uphill route."],
+    "false": ["The user walked the canal path yesterday.","The friend took exactly 57 minutes on the canal route."]
+  }
+]

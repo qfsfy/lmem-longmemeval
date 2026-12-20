@@ -6,6 +6,7 @@ import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 import pytest
@@ -60,6 +61,7 @@ def test_first_use_trial_then_persistent_note_without_a_model(fresh_desktop):
 
     trial = request("/api/try-offline", {})
     assert trial["query"] in trial["result"]
+    assert desktop._TRIAL_NOTE not in trial["result"]
     assert request("/api/state")["memory_revision"] == initial["memory_revision"]
     assert not Path(state.store_path).exists()
 
@@ -67,6 +69,8 @@ def test_first_use_trial_then_persistent_note_without_a_model(fresh_desktop):
     ready = request("/api/state")
     assert ready["running"] and ready["llm"] == "mock" and ready["embed_tier"] == "none"
     assert created["status"] == "inserted" and created["persistent"]
+    assert "团团" in created["content"] and "周六" in created["content"]
+    assert NOTE not in json.dumps(created, ensure_ascii=False)
     assert ready["memory_revision"] == created["memory_revision"]
     assert ready["cards"] == 1
 
@@ -76,9 +80,48 @@ def test_first_use_trial_then_persistent_note_without_a_model(fresh_desktop):
     assert request("/api/note", {"text": NOTE}, ready["memory_revision"])["status"] == "already_saved"
     state.close()
     request("/api/start", {})
-    found = request("/api/records?q=%E5%9B%A2%E5%9B%A2")
-    assert [row["content"] for row in found["rows"]] == [NOTE]
-    assert found["total"] == 1
+    for keyword in ("", "团团", "周六"):
+        found = request("/api/records?q=" + quote(keyword))
+        assert [row["content"] for row in found["rows"]] == [created["content"]]
+        assert NOTE not in json.dumps(found, ensure_ascii=False)
+        assert found["total"] == 1
+
+
+def test_unrecognized_manual_note_is_archived_without_a_visible_card(fresh_desktop, monkeypatch):
+    from systems import write
+
+    monkeypatch.setattr(write, "invalidate_session_cache", lambda _: 0)
+    state, request = fresh_desktop
+    original = "也许明天会下雨？"
+    out = request("/api/note", {"text": original})
+    assert out["status"] == "archived_only" and not out["id"]
+    assert original not in json.dumps(out, ensure_ascii=False)
+    state.memory.source_excerpts = True
+    assert not request("/api/records")["rows"]
+    assert not request("/api/records?q=" + quote("下雨"))["rows"]
+    target = {"session_id": out["session_id"]}
+    route = "/api/session/purge"
+    preview = request(route, target, out["memory_revision"])
+    assert original not in json.dumps(preview, ensure_ascii=False)
+    assert preview["counts"]["source_messages"] == 1 and preview["counts"]["cards"] == 0
+    assert request(route, target)["counts"]["source_messages"] == 1
+    request(route, {**target, "execute": True}, out["memory_revision"])
+    assert request(route, target)["counts"]["source_messages"] == 0
+
+
+def test_desktop_type_filter_applies_before_recent_record_limit(fresh_desktop):
+    from lmem.memory.schema import MemoryCard
+
+    state, request = fresh_desktop
+    request("/api/start", {})
+    state.memory.store.add_card(MemoryCard(id="old", session_id="s", content="Old note", kind="note"))
+    for i in range(51):
+        state.memory.store.add_card(MemoryCard(id=f"recent-{i}", session_id="s",
+                                               content=f"Fact {i}", kind="fact"))
+    assert len(request("/api/records")["rows"]) == 50
+    found = request("/api/records?kind=note")
+    assert found["total"] == 52
+    assert [row["id"] for row in found["rows"]] == ["old"]
 
 
 def test_saved_note_is_grounded_and_cannot_bypass_forget_on_retry():
@@ -89,6 +132,40 @@ def test_saved_note_is_grounded_and_cannot_bypass_forget_on_retry():
         memory.store.apply_forget("forget-note", [note["id"]], [(note["id"], NOTE)], "")
         assert memory.save_note(NOTE)["status"] == "skipped_tombstone"
         assert memory.search("团团", use_source_excerpts=True) == []
+
+
+def test_desktop_profile_catalog_before_save_and_while_editing(fresh_desktop, monkeypatch):
+    from systems import model_catalog
+
+    _, request = fresh_desktop
+    calls = []
+
+    def catalog(url, headers, timeout):
+        calls.append((url, headers.get("Authorization")))
+        return {"data": [{"id": "chat-b"}, {"id": "chat-a"}]}
+
+    monkeypatch.setattr(model_catalog, "_request_json", catalog)
+    root = "https://gateway.test/v1"
+    draft = {"protocol": "openai_responses", "base_url": root + "/responses",
+             "purpose": "llm", "original": None, "api_key": "profile-key"}
+    path = "/api/profiles/models"
+    initial = request(path, {"draft": draft})
+    assert initial["models"] == ["chat-a", "chat-b"]
+    assert calls.pop() == (root + "/models", "Bearer profile-key")
+
+    request("/api/profiles", {"original": None, "profile": {
+        "name": "reader", "protocol": draft["protocol"], "base_url": root,
+        "model": initial["models"][1], "api_key": draft["api_key"],
+    }})
+    editing = {**draft, "original": "reader", "api_key": ""}
+    result = request(path, {"draft": editing})
+    assert result["models"] == initial["models"] and "profile-key" not in json.dumps(result)
+    assert calls.pop() == (root + "/models", "Bearer profile-key")
+
+    for changed in ({"clear_api_key": True}, {"base_url": "https://other.test/v1"},
+                    {"protocol": "openai"}, {"original": None}):
+        request(path, {"draft": {**editing, **changed}})
+        assert calls.pop()[1] is None
 
 
 def test_desktop_requests_keep_client_and_conflict_statuses(fresh_desktop):
@@ -173,7 +250,9 @@ def test_desktop_start_reports_source_policy_conflict(fresh_desktop):
     with failed.value as response:
         assert response.code == 409
         assert "空间" in json.load(response)["error"]
-    assert request("/api/state")["memory_revision"] == ready["memory_revision"]
+    running = request("/api/state")
+    assert running["memory_revision"] == ready["memory_revision"]
+    assert not running["derived_only"] and running["configured_derived_only"]
 
 
 @pytest.mark.parametrize(("route", "agent", "filename", "contents", "hint"), [
@@ -204,3 +283,109 @@ def test_desktop_reports_repairable_assistant_config_errors(
     assert "private-assistant-credential" not in caplog.text
     assert path.read_bytes() == original
     assert not list(tmp_path.glob(filename + ".bak-*"))
+
+
+def _archive_and_fact(memory):
+    """An opt-in raw passage and an unrelated, independently searchable fact."""
+    from lmem.memory.schema import MemoryCard, Session, Turn
+
+    memory.source_excerpts = True
+    memory.capture_source_session(Session("archive", "2026-01-04", [
+        Turn("user", "Telescope message with raw-only-98421 details.")
+    ]))
+    memory.store.add_card(MemoryCard(id="visible", session_id="facts", valid_from="2026-01-06",
+                                     kind="profile", predicate="likes", value="blue compass",
+                                     content="likes: blue compass"))
+    assert any(row["kind"] == "source_excerpt" for row in memory.search("Telescope"))
+
+
+def test_desktop_typed_setting_and_scoped_fact_answer(fresh_desktop):
+    state, request = fresh_desktop
+    config = request("/api/config")
+    config["document"]["memory"]["typed_memory"] = True
+    config["document"]["memory"]["adaptive_retrieval"] = True
+    request("/api/config", config)
+    request("/api/start", {})
+    assert state.memory.typed_memory and not state.memory.source_excerpts
+    assert state.memory.adaptive_retrieval
+    for cid, value in (("work", "蓝色"), ("home", "红色")):
+        request("/api/ingest", {"text": f"我喜欢{value}。", "conversation_id": cid})
+    out = request("/api/ask", {"question": "刚才我喜欢什么颜色？", "conversation_id": "work"})
+    item, = out["evidence"]
+    assert item["memory_type"] == "working" and item["memory_type_label"] == "工作记忆"
+    assert "蓝色" in item["content"] and "红色" not in json.dumps(out, ensure_ascii=False)
+    assert all(row["memory_type"] == "semantic" for row in request("/api/records")["rows"])
+    assert request("/api/records/overview")["counts"]["profile"] == 2
+
+
+def test_desktop_records_answers_and_forget_review_show_only_facts(fresh_desktop):
+    state, request = fresh_desktop
+    request("/api/start", {})
+    _archive_and_fact(state.memory)
+    overview = request("/api/records/overview")
+    assert overview["profile"][0]["content"] == "用户 · 喜欢：blue compass"
+    assert "raw-only-98421" not in json.dumps(overview)
+    assert not state.memory.adaptive_retrieval
+    for path in ("/api/records", "/api/records?q=compass"):
+        records = request(path)
+        assert [r["content"] for r in records["rows"]] == ["用户 · 喜欢：blue compass"]
+        assert records["rows"][0]["memory_type"] == "semantic"
+    answer = request("/api/ask", {"question": "blue compass"})
+    assert "喜欢：blue compass" in answer["evidence"][0]["content"]
+    assert "喜欢：blue compass" in answer["answer"]
+    assert answer["evidence"][0]["memory_type"] == "semantic"
+    assert not state.memory.typed_memory
+    assert not request("/api/records?q=Telescope")["rows"]
+    answer = request("/api/ask", {"question": "Telescope"})
+    assert "raw-only-98421" not in json.dumps(answer)
+    assert all(item["kind"] != "source_excerpt" for item in answer.get("evidence", []))
+    assert state.memory.source_excerpts  # UI requests must not change other clients' policy.
+    plan = request("/api/forget/preview", {"request": "forget my blue compass"})
+    assert plan["selected"][0]["content"] == "用户 · 喜欢：blue compass"
+    assert "request" not in plan and "evidence_span" not in plan["selected"][0]
+    assert request("/api/forget/confirm", {"token": plan["token"], "approved_ids": ["visible"],
+                                            "approval_hash": plan["approval_hash"]})["status"] == "executed"
+
+
+def test_gradio_records_and_chat_exclude_opted_in_archive(fresh_desktop, monkeypatch):
+    monkeypatch.setenv("GRADIO_ANALYTICS_ENABLED", "False")
+    gr = pytest.importorskip("gradio")
+    from lmem.ui.app import launch
+
+    state, request = fresh_desktop
+    request("/api/start", {})
+    _archive_and_fact(state.memory)
+
+    def check(blocks, **kwargs):
+        handlers = {f.name: f.fn for f in blocks.fns.values()}
+        rows, _ = handlers["refresh_table"]("compass")
+        assert rows[0][0] == "用户 · 喜欢：blue compass"
+        assert "语义记忆" in rows[0][3]
+        assert not handlers["refresh_table"]("Telescope")[0]
+        result = handlers["do_chat"]("Telescope", "", "", "", [])
+        assert "raw-only-98421" not in json.dumps(result)
+        assert state.memory.source_excerpts
+
+    monkeypatch.setattr(gr.Blocks, "launch", check)
+    launch(state.memory)
+
+
+def test_ui_localizes_fact_labels_without_losing_qualifiers():
+    from lmem.memory.facts import fact_text
+    from lmem.memory.schema import MemoryCard
+    from lmem.ui import fact_display
+
+    props = dict(predicate="likes", subject="Lin", assertion_type="negated",
+                 condition="有客人时", scope="project:Home")
+    card = MemoryCard(kind="atom", value="茶", event_time="2026-02",
+                      content=fact_text(dict(**props, object="茶", date="2026-02")), **props)
+    display = fact_display(card)
+    for detail in ("Lin", "否定", "喜欢：茶", "有客人时", "项目：Home", "2026-02"):
+        assert detail in display["content"]
+
+    props = dict(predicate="recommendation", subject="assistant", assertion_type="assistant_statement")
+    card = MemoryCard(kind="note", value="喝水", content=fact_text(
+        dict(**props, object="喝水", time_precision="unknown")), **props)
+    display = fact_display(card)
+    assert display["memory_type"] == "episodic"
+    assert display["content"] == "助手陈述 · 建议：喝水（时间未明）"

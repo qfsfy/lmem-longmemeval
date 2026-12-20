@@ -16,6 +16,7 @@ data/longmemeval/*.jsonl
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm
+*.sqlite3-journal
 
 # 密钥
 .env
@@ -42,6 +43,24 @@ deliverables/lmem-clean-*/
 
 # 本地保留但不再发布的资料（评测、回归、答辩与个人素材）
 /tests/*
+!/tests/test_benchmark_routes.py
+!/tests/test_frozen_session_audit.py
+!/tests/test_fact_context.py
+!/tests/test_detail_recovery.py
+!/tests/test_event_frames.py
+!/tests/test_event_calendar.py
+!/tests/test_event_date_resolution.py
+!/tests/test_event_holdout.py
+!/tests/test_indexed_replies.py
+!/tests/test_event_qualifiers.py
+!/tests/test_complete_exchanges.py
+!/tests/test_event_evidence.py
+!/tests/test_fact_supplement.py
+!/tests/test_fact_tables.py
+!/tests/test_structured_facts.py
+!/tests/test_source_retention.py
+!/tests/test_source_retention_settings.py
+!/tests/test_on_demand_recall.py
 !/tests/test_host_memory_hooks.py
 !/tests/test_host_lookup.py
 !/tests/test_bitemporal_queries.py
@@ -50,7 +69,10 @@ deliverables/lmem-clean-*/
 !/tests/test_product_oracle_eval.py
 !/tests/test_extraction_cooldown.py
 !/tests/test_source_excerpt_channel.py
+!/tests/test_source_archive.py
+!/tests/test_fact_projection.py
 !/tests/test_reader_grounding.py
+!/tests/test_answer_budget.py
 !/tests/test_verification_strategy.py
 !/tests/test_bounded_evidence.py
 !/tests/test_dialogue_retrieval.py
@@ -58,6 +80,10 @@ deliverables/lmem-clean-*/
 !/tests/test_host_recall.py
 !/tests/test_assistant_onboarding.py
 !/tests/test_memory_types.py
+!/tests/test_fact_quality.py
+!/tests/test_memory_quality.py
+!/tests/test_snapshot_replay.py
+!/tests/test_state_evolution.py
 !/tests/test_typed_memory_interfaces.py
 !/tests/test_working_memory.py
 !/tests/test_desktop_first_use.py

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from functools import partial
 from dataclasses import dataclass
 from pydantic import BaseModel, Field, StrictInt, ValidationError, field_validator
 from typing import Optional
@@ -204,16 +205,19 @@ def generate_answer(
     as_of: Optional[str] = None,
     qtype: str = "",
     *, evidence_budgeted: bool = False, fast_fail: bool = False, reader_feedback=None,
+    answer_budget=None, typed_memory=False,
 ) -> AnswerObj:
     if not evidence_budgeted:
         from systems.evidence import budget_evidence
         cards, _ = budget_evidence(cards, question)
     evidence_briefs = [c.brief(cite=i + 1) for i, c in enumerate(cards)]
-    user = build_prompt(cards, question, as_of, "" if reader_feedback else qtype)
+    user = build_prompt(cards, question, as_of, "" if reader_feedback else qtype,
+                        typed_memory=typed_memory and not reader_feedback)
     if reader_feedback:
         user = with_reader_feedback(user, reader_feedback)
     quote_rules = SOURCE_QUOTE_INSTRUCTIONS if any(c.kind == "source_excerpt" for c in cards) else ""
-    comp = backend.complete(
+    complete = backend.complete if answer_budget is None else partial(answer_budget.complete, backend)
+    comp = complete(
         task="generate",
         model_cfg=model_cfg,
         system=(REVISION_SYSTEM if reader_feedback else GEN_SYSTEM) + quote_rules

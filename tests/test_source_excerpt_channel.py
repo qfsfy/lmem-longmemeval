@@ -113,6 +113,7 @@ def test_future_revisions_purge_and_forget_are_applied_before_archive_reads():
         assert not m.answer("Veracruz", known_at="2023-12-31")["evidence"]
         m.store.apply_forget("request", [card.id], [(card.id, "Veracruz")], "2024-02-01")
         assert not m.search("Veracruz")
+        assert not m.search("Veracruz", as_of="2024-01-15")
         assert not m.answer("Veracruz", as_of="2024-01-15")["evidence"]
         assert m.search("compass")[0]["turn_start"] == 1
         assert m.store.restore_forget_cards("request") == [card.id]

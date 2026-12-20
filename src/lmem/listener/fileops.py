@@ -49,6 +49,11 @@ def atomic_write_json(path: Path, data: dict, indent: int | None = None) -> None
 
 def atomic_write_text(path: Path, payload: str) -> None:
     """Replace a complete configuration, retaining file permissions across edits."""
+    atomic_write_bytes(path, payload.replace("\n", os.linesep).encode("utf-8"))
+
+
+def atomic_write_bytes(path: Path, payload: bytes, *, retry: bool = True) -> None:
+    """Atomically preserve raw byte ranges, including an unfinished spool line."""
     import stat
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -59,7 +64,7 @@ def atomic_write_text(path: Path, payload: str) -> None:
         mode = 0o600
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "wb") as fh:
             if os.name != "nt":
                 os.fchmod(fh.fileno(), mode)
             fh.write(payload)
@@ -71,7 +76,7 @@ def atomic_write_text(path: Path, payload: str) -> None:
                 os.replace(tmp, path)
                 return
             except OSError as exc:
-                if not _is_share_violation(exc):
+                if not retry or not _is_share_violation(exc):
                     raise
                 d = delay()
                 if d < 0:
