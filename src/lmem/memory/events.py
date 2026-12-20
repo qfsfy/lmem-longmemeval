@@ -14,7 +14,7 @@ import unicodedata
 
 from .event_dates import (CLOCK, DAY_PATTERNS, JOINED_DAY, MONTH_END, MONTH_PATTERNS, PARTIAL_DAY,
                           PERIOD, PERIOD_RANGE, WEEK_PHRASE, absolute_day, absolute_month, calendar_number,
-                          date_in_period, weekday_shift)
+                          date_in_period, qualified_clock, weekday_shift)
 from .fact_relations import DATE_PREFIX, MONTH_NAMES
 from .timebase import parse_day
 
@@ -341,7 +341,8 @@ _CLAUSE = re.compile(
 _NOT_OCCURRENCE = re.compile(
     r"\b(?:by|until|after|before|for|from|to|through|since|between|due|not|about|around|roughly|"
     r"almost|nearly|over|under|than|approximately|at least|at most|or)\s+(?:on\s+)?$|(?:改到|改为|改至|推迟到|推迟至|延至|定在|定为|截至|截止到|"
-    r"大约|大概|约|近|至少|至多|最多|不是|不到|超过|并非|绝非|不会在|(?:农历|阴历)(?:的)?)\s*$")
+    r"(?:大?[约約]|大概|大致|最[迟遲]|最早|最晚|至少|至多|最多)在?|近|直到|[从從自]|"
+    r"[早晚迟遲][于於]|不是|不到|超过|并非|绝非|不会在|(?:农历|阴历)(?:的)?)\s*$")
 _CLOSING = {'"': '"', "'": "'", "“": "”", "‘": "’", "「": "」", "『": "』"}
 _RANGE_PREFIX = re.compile(
     rf"(?:[≈~<>≥≤《]|(?:\d|[一二两三四五六七八九十]|\b{_NUMBER})\s*[-–—至到])\s*$")
@@ -635,6 +636,7 @@ def retain_relative_week(frame: EventFrame, evidence: str, quote: str) -> EventF
 # dot so the next sentence can never lend a date to the current action.
 _MERIDIEM_DOTS = re.compile(r"(?<=\d)[ \t]*([ap])\.[ \t]*m\b", re.I)
 _CLOCK_ROLES = {"clock", "time", "时刻", "钟点", "時刻", "鐘點"}
+_BOUND_ROLES = _CLOCK_ROLES | {"when", "时间", "時間"}
 _CLOCK_VALUE = re.compile(r"\d:\d|\d\s*(?:am|pm)\b|[\d零一二两兩三四五六七八九十][点點时時]")
 _CLOCK_SUFFIX = re.compile(r"[钟鐘]?整?")
 _CLOCK_MODIFIER = re.compile(
@@ -841,6 +843,32 @@ def _estimated_offset(frame, reported, evidence, quote):
     return EventFrame(frame.focus, (Argument(role, label), *frame.arguments))
 
 
+def _restore_clock_bound(frame: EventFrame, evidence: str, quote: str) -> EventFrame:
+    """The extractor sometimes keeps the clock but loses 'by' or 'approximately'."""
+    indices = [i for i, arg in enumerate(frame.arguments)
+               if arg.role.casefold() in _BOUND_ROLES
+               and _CLOCK_VALUE.search(_clock_notation(arg.value).casefold())]
+    if len(indices) != 1:
+        return frame
+    i, = indices
+    if (_CLOCK_VALUE.search(_clock_notation(frame.focus).casefold())
+            or any(k != i and _CLOCK_VALUE.search(_clock_notation(a.value).casefold())
+                   for k, a in enumerate(frame.arguments))):
+        return frame
+    field = frame.arguments[i]
+    anchor = _clock_notation(quote).casefold()
+    source = _clock_notation(evidence).casefold()
+    clause = _at_quote(source, anchor)
+    if field.role.casefold() not in _CLOCK_ROLES and _markers(clause):
+        return frame
+    value = qualified_clock(_clock_notation(field.value).casefold(), clause, anchor)
+    if not value or len(value) > 64 or _CLOCK_TAIL.match(source[source.index(clause) + len(clause):]):
+        return frame
+    args = list(frame.arguments)
+    args[i] = Argument(field.role, value)
+    return replace(frame, arguments=tuple(args))
+
+
 def reconcile_event(frame: EventFrame, reported: str, evidence: str, quote: str,
                     proposed: str, *, max_chars: int, linked: bool = False) -> tuple[EventFrame, str]:
     """Validate the occurrence and its displayed attributes together.
@@ -868,4 +896,6 @@ def reconcile_event(frame: EventFrame, reported: str, evidence: str, quote: str,
             frame = EventFrame(frame.focus, tuple(a for a in frame.arguments if a.role.casefold() not in _WHEN))
     occurrence = actual if linked else event_time(frame, reported, evidence, quote, proposed)
     enriched = retain_time_labels(frame, evidence, quote, occurrence)
+    if not linked:
+        enriched = _restore_clock_bound(enriched, evidence, quote)
     return (enriched if len(enriched.render()) <= max_chars else frame), occurrence

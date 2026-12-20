@@ -31,6 +31,30 @@ class InspectModel(MockBackend):
         return Completion(text=data.model_dump_json(), data=data)
 
 
+@pytest.mark.parametrize("text,quote,prompt,clock,expected", [
+    ("We delivered the keys no later than 7 pm.", "delivered the keys", "When did we deliver the keys?",
+     "7 pm", "no later than 7 pm"),
+    ("我们在下午三点左右交付了钥匙。", "交付", "钥匙是什么时间交付的？", "下午三点", "下午三点左右"),
+])
+def test_bare_model_clock_recovers_the_qualifier_before_expiration(tmp_path, text, quote, prompt, clock, expected):
+    focus = "keys" if text.isascii() else "钥匙"
+    payload = dict(atoms=[dict(kind="event", predicate="delivered", object=f"{focus} | clock={clock}",
+                               quote=quote, date="", importance=0.8)])
+    config = dict(store_path=str(tmp_path / "bounded.db"), llm=LLMChoice("mock"), derived_only=True,
+                  source_retention_minutes=0, source_excerpts=False, source_recall=False, verify=False)
+    with InteractiveMemory(backend=InspectModel(payload), **config) as writer:
+        writer.ingest_session(Session("arrival", "2028-02-29", [Turn("user", text)]))
+        assert [t for t, _ in writer.backend.requests] == ["extract"]
+    with InteractiveMemory(backend=InspectModel(None), **config) as reader:
+        assert not reader.store.conn.execute("SELECT 1 FROM source_messages WHERE content <> ''").fetchone()
+        card, = reader.store.all_cards()
+        assert card.event.arguments[0].value == expected and card.event_time == ""
+        result = reader.answer(prompt, as_of="2028-03-01")
+        (task, user), = reader.backend.requests
+        assert task == "generate" and expected in user and text not in user
+        assert result["citations"]
+
+
 @pytest.mark.parametrize("derived", [True, False])
 @pytest.mark.parametrize("zh", [True, False])
 def test_calendar_and_separate_speaker_facts_after_clean_reopen(tmp_path, derived, zh):

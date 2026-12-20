@@ -93,9 +93,57 @@ _LOCAL_PERIOD = rf"(?:上午|下午|早上|晚上|中午|凌晨|傍晚|{_DAY_PAR
 _LOCAL_HOUR = rf"(?:{_CLOCK_HM}|{_HOUR_ZH}[点點时時](?:半|[一三]刻|{_MINUTE_ZH}分)?)"
 _CLOCK_END = r"(?![\d:一二三四五六七八九十零两兩半多刻几幾余餘])"
 JOINED_DAY = rf"{_DAY_PART}(?=\d)(?={_LOCAL_HOUR}{_CLOCK_END})"
-CLOCK = re.compile(
-    rf"\bat (?P<en>{_MERIDIEM}|{_CLOCK_HM})(?![\w:]|\s*(?:am|pm)\b)"
-    rf"|(?P<zh>{_LOCAL_PERIOD}[ \t]*{_LOCAL_HOUR}){_CLOCK_END}", re.I)
+_CLOCK_EN = rf"(?P<en>{_MERIDIEM}|{_CLOCK_HM})(?![\w:]|\s*(?:am|pm)\b)"
+_CLOCK_ZH = rf"(?P<zh>{_LOCAL_PERIOD}[ \t]*{_LOCAL_HOUR}){_CLOCK_END}"
+CLOCK = re.compile(rf"\bat {_CLOCK_EN}|{_CLOCK_ZH}", re.I)
+_LITERAL_CLOCK = re.compile(rf"(?<![\w:.]){_CLOCK_EN}|{_CLOCK_ZH}", re.I)
+_EN_BOUND = re.compile(
+    r"\b(?:no (?:earlier|later) than|(?:not )?(?:before|after)|by|around|about|approximately|roughly)[ \t]+$")
+_ZH_BOUND = re.compile(r"(?:(?:大?[约約]|大概|大致|最早|最晚|最[迟遲])在?|不?[早晚迟遲][于於])$")
+_ZH_BOUND_END = re.compile(r"(?:[之以][前后後]|左右|上下)")
+
+
+def qualified_clock(value: str, clause: str, anchor: str) -> str:
+    """Restore a qualifier on one existing clock. Never infer a different time.
+
+    All inputs have case and punctuation normalized. Require a direct
+    attachment to the quoted action, not just a clock elsewhere in the turn.
+    """
+    literal = _LITERAL_CLOCK.fullmatch(value.removeprefix("at "))
+    if not literal or not anchor or clause.count(anchor) != 1 or len(clause) > 512:
+        return ""
+    matches = list(_LITERAL_CLOCK.finditer(clause))
+    if len(matches) != 1:
+        return ""
+    clock, = matches
+    if clock[0].replace(" ", "") != literal[0].replace(" ", ""):
+        return ""
+    start, end = clock.span()
+    left, right = clause[:start], clause[end:]
+    pos = clause.index(anchor)
+    if clock["en"]:
+        # Only an adjacent post-verbal bound at the end of the clause.
+        prefix = _EN_BOUND.search(left)
+        if (not prefix or right.strip(" \t.!") or pos >= prefix.start()
+                or _EN_BOUND.search(left[:prefix.start()])
+                or re.search(r"\b(?:not|nor|or|and|instead of|except|either)\s+$", left[:prefix.start()])
+                or clause[pos + len(anchor):prefix.start()].strip() not in ("", "at")):
+            return ""
+        start = prefix.start()
+    else:
+        # A single pre-verbal bound immediately before the action.
+        prefix, suffix = _ZH_BOUND.search(left), _ZH_BOUND_END.match(right)
+        if bool(prefix) == bool(suffix):
+            return ""
+        if prefix:
+            start = prefix.start()
+        else:
+            end += suffix.end()
+        if (not re.fullmatch(r"\s*[我你他她][们們]?[会會将將]?在?", clause[:start])
+                or not pos <= end < pos + len(anchor)
+                or re.match(r"(?:[前后後或至到]|左右|上下|[之以][前后後]|[一二三四五六七八九十\d])", clause[end:])):
+            return ""
+    return clause[start:end]
 
 
 # The same grammar is used to find potential anchors and to resolve a selected
