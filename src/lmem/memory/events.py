@@ -14,7 +14,7 @@ import unicodedata
 
 from .event_dates import (CLOCK, DAY_PATTERNS, JOINED_DAY, MONTH_END, MONTH_PATTERNS, PARTIAL_DAY,
                           PERIOD, PERIOD_RANGE, WEEK_PHRASE, absolute_day, absolute_month, calendar_number,
-                          date_in_period, qualified_clock, weekday_shift)
+                          date_in_period, numeric_stamp, qualified_clock, weekday_shift)
 from .fact_relations import DATE_PREFIX, MONTH_NAMES
 from .timebase import parse_day
 
@@ -869,6 +869,30 @@ def _restore_clock_bound(frame: EventFrame, evidence: str, quote: str) -> EventF
     return replace(frame, arguments=tuple(args))
 
 
+def _local_stamp(frame: EventFrame, reported: str, evidence: str, quote: str,
+                 proposed: str) -> tuple[EventFrame, str] | None:
+    """Resolve 昨天15:30 without treating arbitrary adjacent digits as dates."""
+    if frame.items or not re.search(r"\d[:：时時]\d", evidence):
+        return None
+    stamp = numeric_stamp(_calendar_text(evidence), _calendar_text(quote))
+    if not stamp:
+        return None
+    day, clock = stamp
+    occurrence = anchored_time(EventFrame.from_fields(frame.focus, [], day), reported, day) if day else ""
+    if ((day and len(occurrence) != 10) or (proposed and proposed != occurrence)
+            or any(_calendar_text(a.value) not in (day, occurrence)
+                   for a in frame.arguments if a.role.casefold() in _WHEN)):
+        return None
+    field = Argument("时刻", clock)
+    present = [a for a in frame.arguments if a.role.casefold() in _CLOCK_ROLES]
+    if present or _CLOCK_VALUE.search(_clock_notation(frame.render()).casefold()):
+        if (len(present) == 1 and _clock_notation(present[0].value) == clock
+                and len(_CLOCK_VALUE.findall(_clock_notation(frame.render()).casefold())) == 1):
+            return frame, occurrence
+        return None
+    return replace(frame, arguments=(*frame.arguments, field)), occurrence
+
+
 def reconcile_event(frame: EventFrame, reported: str, evidence: str, quote: str,
                     proposed: str, *, max_chars: int, linked: bool = False) -> tuple[EventFrame, str]:
     """Validate the occurrence and its displayed attributes together.
@@ -878,6 +902,9 @@ def reconcile_event(frame: EventFrame, reported: str, evidence: str, quote: str,
     local anchor identifies a different day. Durations, reference dates in
     offsets, start/end fields and ambiguous evidence are left alone.
     """
+    if not linked and (stamp := _local_stamp(frame, reported, evidence, quote, proposed)):
+        enriched, day = stamp
+        return (enriched if len(enriched.render()) <= max_chars else frame), day
     if not linked and (match := _estimated_offset(frame, reported, evidence, quote)):
         return (match if len(match.render()) <= max_chars else frame), ""
     label = _calendar_text(frame.when)

@@ -97,6 +97,39 @@ _CLOCK_EN = rf"(?P<en>{_MERIDIEM}|{_CLOCK_HM})(?![\w:]|\s*(?:am|pm)\b)"
 _CLOCK_ZH = rf"(?P<zh>{_LOCAL_PERIOD}[ \t]*{_LOCAL_HOUR}){_CLOCK_END}"
 CLOCK = re.compile(rf"\bat {_CLOCK_EN}|{_CLOCK_ZH}", re.I)
 _LITERAL_CLOCK = re.compile(rf"(?<![\w:.]){_CLOCK_EN}|{_CLOCK_ZH}", re.I)
+_PRONOUN = r"[我你他她][们們]?[将將会會]?"
+_STAMP = re.compile(
+    rf"(?:(?P<subject>{_PRONOUN})[ \t]*)?(?:(?P<at>[于於在])[ \t]*)?"
+    r"(?:(?P<day>[\u3400-\u9fff〇0-9]{1,18}(?<!\d)|\d{4}[-/.]\d\d?[-/.]\d\d?(?=[ \t]))[ \t]*)?"
+    r"(?P<time>(?:[01]\d|2[0-3])(?::[0-5]\d|[时時][0-5]\d分))[ \t]*"
+    rf"(?(subject)|,[ \t]*{_PRONOUN}[ \t]*)")
+
+
+def numeric_stamp(text: str, anchor: str) -> tuple[str, str] | None:
+    """A Chinese pre-verbal HH:MM stamp, with no meridiem or extra precision.
+
+    Match the quoted predicate directly. A colon between numbers alone
+    does not establish a time. The caller must resolve the entire day label.
+    """
+    if not anchor or len(text) > 256 or text.count(anchor) != 1:
+        return None
+    source = text.strip()
+    m = _STAMP.match(source)
+    if not m or not (m["day"] or m["at"]):
+        return None
+    day = m["day"] or ""
+    if day and (day.endswith(("早", "晨", "晚", "午")) or day == "刚才"):
+        return None  # Day parts already have their own, more precise grammar.
+    start = text.index(anchor) - (len(text) - len(text.lstrip()))
+    action = source[m.end():].rstrip("。!.")
+    if (start != m.end()
+            or not re.fullmatch(r"[\u3400-\u9fff]{2,48}", action)
+            or re.match(r"[前后後至约約差过過分秒]|左右|上下|[之以][前后後]", action)
+            or re.search(r"[的没沒不或及和再才后前一二三四五六七八九十]", action)):
+        return None
+    return day, m["time"]
+
+
 _EN_BOUND = re.compile(
     r"\b(?:no (?:earlier|later) than|(?:not )?(?:before|after)|by|around|about|approximately|roughly)[ \t]+$")
 _ZH_BOUND = re.compile(r"(?:(?:大?[约約]|大概|大致|最早|最晚|最[迟遲])在?|不?[早晚迟遲][于於])$")

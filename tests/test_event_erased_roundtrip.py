@@ -31,6 +31,27 @@ class InspectModel(MockBackend):
         return Completion(text=data.model_dump_json(), data=data)
 
 
+@pytest.mark.parametrize("derived", [False, True])
+def test_adjacent_numeric_clock_survives_without_the_turn(tmp_path, derived):
+    text = "昨天15:30，我们签收了器材。"
+    payload = dict(atoms=[dict(kind="event", predicate="received", object="器材",
+                               quote="签收", date="", importance=0.8)])
+    config = dict(store_path=str(tmp_path / "time.db"), llm=LLMChoice("mock"), derived_only=derived,
+                  source_retention_minutes=0, source_excerpts=False, source_recall=False, verify=False)
+    with InteractiveMemory(backend=InspectModel(payload), **config) as writer:
+        writer.ingest_session(Session("delivered", "2028-03-01", [Turn("user", text)]))
+        assert [t for t, _ in writer.backend.requests] == ["extract"]
+    with InteractiveMemory(backend=InspectModel(None), **config) as reader:
+        assert not reader.store.conn.execute("SELECT 1 FROM source_messages WHERE content <> ''").fetchone()
+        (card,) = [c for c in reader.store.all_cards() if c.event]
+        assert card.event_time == "2028-02-29" and card.observed_at == "2028-03-01"
+        assert card.value == "器材 | 时刻=15:30"
+        result = reader.answer("器材是什么时候签收的？", as_of="2028-03-02")
+        (task, user), = reader.backend.requests
+        assert task == "generate" and "15:30" in user and "2028-02-29" in user
+        assert result["citations"] and text not in user + json.dumps(result["evidence"], ensure_ascii=False)
+
+
 @pytest.mark.parametrize("text,quote,prompt,clock,expected", [
     ("We delivered the keys no later than 7 pm.", "delivered the keys", "When did we deliver the keys?",
      "7 pm", "no later than 7 pm"),
