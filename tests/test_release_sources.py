@@ -113,11 +113,15 @@ def test_archive_audit_rejects_non_executable_finder_launcher(tmp_path):
         release.audit_archive(path)
 
 
+def _manifest_includes(root):
+    manifest = (root / "MANIFEST.in").read_text(encoding="utf-8")
+    return {name for line in manifest.splitlines() if line.startswith("include ")
+            for name in line.split()[1:]}
+
+
 def test_all_source_bootstrap_helpers_ship_in_zip_and_sdist():
     root = Path(__file__).resolve().parents[1]
-    manifest = (root / "MANIFEST.in").read_text(encoding="utf-8")
-    included = {name for line in manifest.splitlines() if line.startswith("include ")
-                for name in line.split()[1:]}
+    included = _manifest_includes(root)
     assert {name for name in included if name.startswith("launch/")} == release.LAUNCHERS
     expected = {f"scripts/{name}" for name in release.BOOTSTRAP_SCRIPTS} | release.LAUNCHERS
     expected.add("scripts/windows/ensure-python.ps1")
@@ -127,6 +131,30 @@ def test_all_source_bootstrap_helpers_ship_in_zip_and_sdist():
                    "tests/test_bootstrap_env.py", "tests/test_unix_launch.py", "tests/test_windows_source_launch.py"}
     assert regressions <= included
     assert expected | regressions <= {p.as_posix() for p in release.source_files(root)}
+
+
+def test_event_evaluation_ships_its_offline_checks_in_zip_and_sdist():
+    root = Path(__file__).resolve().parents[1]
+    summary = "docs/evidence/event-frames-20261220/summary.json"
+    report = "docs/结构化事件评测.md"
+    metrics = json.loads((root / summary).read_bytes())
+    scripts = {f"scripts/{name}" for name in metrics["script_digests"]["files"]}
+    scripts.add("scripts/benchmark_fact_transfer.py")  # imported by test_benchmark_routes
+    checks = {"tests/test_benchmark_routes.py", "tests/test_numbered_evidence_probe.py",
+              "tests/test_event_evaluation_report.py"}
+    required = {summary, report} | scripts | checks
+    included = _manifest_includes(root)
+    zip_files = {p.as_posix() for p in release.source_files(root)}
+    assert required <= release.REQUIRED_FILES
+    # Follow local links in the report and the test command in the companion guide.
+    links = re.findall(r"\]\((?!https?://|#)([^\s)#]+)", (root / report).read_text(encoding="utf-8"))
+    linked = {(root / "docs" / path).resolve().relative_to(root).as_posix() for path in links}
+    guide = (root / "docs/结构化事件与助手答复.md").read_text(encoding="utf-8")
+    linked.update(re.findall(r"tests/test_\w+\.py", guide))
+    for files in (zip_files, included):
+        assert required | linked <= files
+        assert {p for p in files if p.startswith("docs/evidence/event-frames-20261220/")} == {summary}
+        assert not any(p.startswith("scripts/fact_transfer_") and p.endswith(".json") for p in files)
 
 
 def test_git_index_tracks_executable_source_launchers():
@@ -210,11 +238,15 @@ def test_git_staging_excludes_ignored_local_content_and_keeps_public_files(tmp_p
     subprocess.run(["git", "init", "-q"], cwd=checkout, check=True)
     for name in release.REQUIRED_FILES | {"docs/reviewed.md", "tests/test_public.py"}:
         _write(checkout, name)
-    subprocess.run(["git", "add", "-f", "docs/reviewed.md"], cwd=checkout, check=True)
-    for name in ("docs/private-report.md", "tests/test_private.py", "docs/recording.wav",
-                 "launch/windows/local.bat", "launch/macos/local.command",
-                 "tests/fixtures/stop_transcript_zcode.jsonl",
-                 "docs/evidence/memory-types-20261125/raw-predictions.json"):
+    tracked_tests = sorted(name for name in release.REQUIRED_FILES if name.startswith("tests/"))
+    subprocess.run(["git", "add", "-f", "docs/reviewed.md", *tracked_tests], cwd=checkout, check=True)
+    excluded = {"docs/private-report.md", "tests/test_private.py", "docs/recording.wav",
+                "launch/windows/local.bat", "launch/macos/local.command",
+                "tests/fixtures/stop_transcript_zcode.jsonl",
+                "docs/evidence/event-frames-20261220/answers.json", "scripts/fact_transfer_split.json",
+                "scripts/benchmark_numbered_evidence_local.py",
+                "docs/evidence/memory-types-20261125/raw-predictions.json"}
+    for name in excluded:
         _write(checkout, name, "local content excluded from release")
     subprocess.run(["git", "add", "-f", "tests/fixtures/stop_transcript_zcode.jsonl"], cwd=checkout, check=True)
 
@@ -230,10 +262,7 @@ def test_git_staging_excludes_ignored_local_content_and_keeps_public_files(tmp_p
                 assert entry.create_system == 3
                 assert entry.external_attr >> 16 == 0o100755
     assert release.REQUIRED_FILES | {"docs/reviewed.md", "tests/test_public.py"} <= names
-    assert {"docs/private-report.md", "tests/test_private.py", "docs/recording.wav",
-            "launch/windows/local.bat", "launch/macos/local.command",
-            "tests/fixtures/stop_transcript_zcode.jsonl",
-            "docs/evidence/memory-types-20261125/raw-predictions.json"}.isdisjoint(names)
+    assert excluded.isdisjoint(names)
     assert release.source_files(stage) == files
 
 
