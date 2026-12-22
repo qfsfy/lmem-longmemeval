@@ -389,7 +389,7 @@ _EXTRACT_REASON_CN = {
     "filtered_empty": "原始原子 object 全空，保留 0 条",
     "truncated": "输出达到 token 上限，疑似截断",
     "ungrounded": "抽取内容缺少可定位的原文证据，已拒绝写入语义原子",
-    "partial": "部分窗口抽取失败，原文已保存，可重试",
+    "partial": "部分对话片段未完成事实抽取",
     "deferred": "指代或条件尚不明确，已暂存等待后续上下文",
 }
 

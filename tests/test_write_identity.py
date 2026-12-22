@@ -414,3 +414,26 @@ def test_public_ingest_accounts_for_copied_fields_with_one_guard_per_batch(monke
             assert out["requires_resubmission"]
         assert len(built) == 2 and built[0] == built[1]
         assert message not in "\n".join(memory.store.conn.iterdump())
+
+
+@pytest.mark.parametrize(("keep", "persistent"), [(0, False), (30, False), (None, False), (0, True)])
+def test_partial_feedback_does_not_promise_that_the_source_is_saved(keep, persistent, tmp_path, monkeypatch):
+    from systems.interactive import InteractiveMemory, LLMChoice
+    from systems.write import ExtractionResult
+
+    choice = LLMChoice("openai", model="local-test", api_key="k", base_url="http://127.0.0.1:9")
+    path = str(tmp_path / "partial.db") if persistent else ":memory:"
+    with InteractiveMemory(choice, store_path=path, source_retention_minutes=keep,
+                           source_recall=False, source_excerpts=False) as memory:
+        monkeypatch.setattr(memory, "_extract_session",
+                            lambda *a, **kw: ExtractionResult([], "partial", {"failed_episodes": 1}))
+        monkeypatch.setattr(memory, "_fallback_cfg", lambda: None)
+        result = memory.ingest_session(Session("s", "2028-04-06", [Turn("user", "今天带了雨衣。")]))
+        assert result["extract_status"] == "partial"
+        assert "部分" in result["warning"]
+        assert "原文已保存" not in result["warning"] and "已保存原文" not in result["warning"]
+        conn = memory.store.conn
+        retained = conn.execute("SELECT COUNT(*) FROM source_messages WHERE content<>''").fetchone()[0]
+        pending = conn.execute("SELECT COUNT(*) FROM source_retries").fetchone()[0]
+        assert retained == int(keep != 0 or persistent)
+        assert pending == int(persistent)
