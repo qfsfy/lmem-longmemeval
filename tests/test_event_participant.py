@@ -268,3 +268,15 @@ def test_reference_format_error_cannot_turn_a_summary_into_a_quote():
     assert _ground_with_context(dict(data, antecedents=["T0"]), episode, earlier) == (None, "unknown_antecedent")
     good, _ = _ground_with_context(data, episode, earlier)
     assert good["_fact_dependencies"] == earlier and len(good["source_refs"]) == 1
+
+
+@pytest.mark.parametrize("extra,keep", [
+    ("你知道住处离车站多远吗？", True), ("司机还没到。", True), ("我朋友也许明天参加。", True),
+    ("不对，刚才叫错人了。", False), ("我记错了，沈莹是我邻居。", False),
+    ("她不是我同事。", False), ("更正一下，我俩是校友。", False),
+])
+def test_an_unrelated_second_sentence_does_not_override_an_explicit_name(extra, keep):
+    opening = "我同事沈莹昨天参加了排练"
+    result = grounded_person(opening + "。" + extra, "沈莹", quote=opening)
+    assert ("与用户关系=同事" in result["object"]) == keep
+    assert extra not in result["object"]
