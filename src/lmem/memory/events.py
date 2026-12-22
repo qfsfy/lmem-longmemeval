@@ -12,6 +12,7 @@ import json
 import re
 import unicodedata
 
+from . import chinese_time
 from .event_dates import (CLOCK, DAY_PATTERNS, JOINED_DAY, MONTH_END, MONTH_PATTERNS, PARTIAL_DAY,
                           PERIOD, PERIOD_RANGE, WEEK_PHRASE, absolute_day, absolute_month, calendar_number,
                           date_in_period, numeric_stamp, paired_weekday, qualified_clock, weekday_commas,
@@ -311,13 +312,13 @@ _WHEN = {"when", "event_date", "date", "日期", "发生时间", "时间"}
 _BOUNDARY = re.compile(r"[.!?;](?=\s|$)|[。！？；\n]")
 _DAYS = {"today": 0, "yesterday": -1, "tomorrow": 1, "day before yesterday": -2,
          "the day before yesterday": -2, "the day after tomorrow": 2,
-         "day after tomorrow": 2, "今天": 0, "昨天": -1, "前天": -2, "明天": 1, "后天": 2, "大前天": -3, "大后天": 3,
+         "day after tomorrow": 2, **chinese_time.DAYS,
          "later today": 0, "earlier today": 0, "this morning": 0,
          "this afternoon": 0, "this evening": 0, "tonight": 0, "last night": -1,
          "昨晚": -1, "今早": 0, "今晚": 0, "今天上午": 0, "今天下午": 0, "明早": 1, "明晚": 1,
-         "just now": 0, "今日": 0, "昨日": -1, "明日": 1, "今晨": 0, "今儿": 0, "刚才": 0}
+         "just now": 0, "今晨": 0, "刚才": 0}
 _MONTHS = {"last month": -1, "this month": 0, "next month": 1,
-           "上个月": -1, "上月": -1, "本月": 0, "这个月": 0, "下个月": 1, "下月": 1}
+           **chinese_time.MONTHS}
 _YEARS = {"last year": -1, "this year": 0, "next year": 1,
           "去年": -1, "今年": 0, "明年": 1}
 _COUNT = {"a": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
@@ -325,7 +326,7 @@ _COUNT = {"a": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6
 
 # Fold calendar vocabulary for comparison only. Stored names, attributes
 # and source offsets are never transliterated.
-_DATE_VARIANTS = str.maketrans("個後週這禮兩號約遲於農曆陰", "个后周这礼两号约迟于农历阴")
+_DATE_VARIANTS = str.maketrans("個後週這禮兩號約遲於農曆陰兒", "个后周这礼两号约迟于农历阴儿")
 
 
 def _calendar_text(text: str) -> str:
@@ -346,7 +347,7 @@ _OFFSET = re.compile(
     rf"(?:(in) )?({_NUMBER}) (days?|weeks?|months?|years?)( ago| from now)?"
     rf"|({_COUNT_ZH})(天|周|个月|年)(前|后)")
 _MARKER = re.compile(
-    rf"(?<![a-z0-9]){JOINED_DAY}|(?<![a-z0-9])(?:{_CALENDAR}|{_DEICTIC}|{DATE_PREFIX.pattern}"
+    rf"(?<![a-z0-9]){JOINED_DAY}|(?<![a-z0-9])(?:{_CALENDAR}|{chinese_time.DETAIL.pattern}|{_DEICTIC}|{DATE_PREFIX.pattern}"
     rf"|in {_NUMBER} (?:days?|weeks?|months?|years?)"
     rf"|{_NUMBER} (?:days?|weeks?|months?|years?) (?:ago|from now)"
     rf"|{_COUNT_ZH}(?:天|周|个月|年)(?:前|后))(?![a-z0-9])", re.I)
@@ -379,6 +380,10 @@ def _relative(value: str) -> tuple[str, int] | None:
         return "month", _MONTHS[value]
     if value in _YEARS:
         return "year", _YEARS[value]
+    if period := chinese_time.DAY_PART.fullmatch(value):
+        return "day", _DAYS[period[1]]
+    if period := chinese_time.MONTH_PART.fullmatch(value):
+        return "month", _MONTHS[period[1]]
     m = _OFFSET.fullmatch(value)
     if m and m[5]:
         count = m[5]
@@ -493,6 +498,12 @@ def _qualified(text: str, start: int, end: int) -> bool:
     # contain a perfectly valid date, so require matching delimiters.
     if _CLOSING.get(prefix.rstrip()[-1:]) == text[end:].lstrip()[:1]:
         return True
+    if text[start:end].endswith(("儿", "兒")) and text[end:end + 1] in {"子", "童", "时", "時", "媳", "女"}:
+        return True
+    if text[start:end].startswith(("上", "下")) and prefix.endswith(text[start]):
+        return True
+    if prefix.endswith(("到", "至")) and not text[start:end].isascii():
+        return True
     return bool(_NOT_OCCURRENCE.search(prefix) or _RANGE_PREFIX.search(prefix)
                 or re.match(r"(?:'s|’s|\s+(?:morning|afternoon|evening|night)['’]s|"
                             r"[以之]?[前后]|左右|上下|的|那[笔场天次份个张件批])", text[end:]))
@@ -559,6 +570,9 @@ def anchored_time(frame: EventFrame, reported: str, evidence: str, quote: str = 
     prefix = clause[:hits[0].start()]
     if (_qualified(clause, hits[0].start(), hits[0].end())
             or re.search(r"(?:\d[.,/\-]|(?:half|quarter) (?:of )?)$", prefix)):
+        return ""
+    if (not en and anchor and anchor in clause and phrase not in anchor
+            and _nested_action(clause, anchor, hits[0], strict=False)):
         return ""
     # An unqualified Chinese offset can also be an interval from a named
     # event (e.g. 交货三天后). Only resolve it at a boundary or clear deictic.
@@ -630,8 +644,12 @@ def _nested_action(clause: str, quote: str, m: re.Match, *, strict: bool = True)
             # A prepositional or possessive complement can share the time.
             inner = clause[_CLOCK_SUFFIX.match(clause, clock.end()).end():before]
             return bool(re.match(r"(?![把将將给給])[\u3400-\u9fff]{1,10}的", inner))
-        return bool(clause[:after].endswith(("把", "将", "將"))
-                    and re.match(r"[\u3400-\u9fff0-9: \t]{1,16}的", clause[m.end():before]))
+        inner = clause[m.end():before]
+        # 昨天租的球拍我已归还 introduces a new subject after the modifier,
+        # even without 把. Do not date 归还 with the rental's time.
+        return bool((clause[:after].endswith(("把", "将", "將"))
+                     and re.match(r"[\u3400-\u9fff0-9: \t]{1,16}的", inner))
+                    or re.match(r"[\u3400-\u9fff]{1,10}的[\u3400-\u9fff]{1,12}[我你他她]", inner))
     between = clause[before + len(quote):after]
     if (re.search(r"\b(?:i|you|we|they|she|he|who|whom|whose)\s+[a-z]", between)
             or re.match(r"[\u3400-\u9fff0-9: \t]{1,16}的", clause[m.end():])):
@@ -673,6 +691,7 @@ def retain_relative_week(frame: EventFrame, evidence: str, quote: str) -> EventF
     value = m[0]
     original = frame.render().casefold()
     if (value in original or WEEK_PHRASE.search(original) or _MARKER.search(original)
+            or (not value.isascii() and _qualified(clause, *m.span()))
             or not _related(clause, unicodedata.normalize("NFKC", quote).casefold(), m)
             or re.search(r"\b(?:about|around|early|late|by|before|after|since|until|during)\s+$|大约|临近", clause[:m.start()])
             or re.match(r"初|中|底|末|的|[一二三四五六日天]|\s+(?:on |of |in )?[a-z]+day\b", clause[m.end():])):
@@ -943,6 +962,51 @@ def _local_stamp(frame: EventFrame, reported: str, evidence: str, quote: str,
     return replace(frame, arguments=(*frame.arguments, field)), occurrence
 
 
+def _spoken_time(frame: EventFrame, evidence: str, quote: str) -> EventFrame | None:
+    """Keep a qualifier or spoken form only on its own unambiguous action.
+
+    Use the same clause and quote checks as a missing date. In particular a
+    reference to a previous object supplies neither a day nor a month.
+    """
+    if frame.items or not re.search(r"[\u3400-\u9fff]", evidence):
+        return None
+    anchor = _calendar_text(quote)
+    clause = _at_quote(_calendar_text(evidence), anchor)
+    matches = _markers(clause)
+    if len(matches) != 1:
+        return None
+    m, = matches
+    label = m[0]
+    if not (chinese_time.DETAIL.fullmatch(label) or "儿" in label
+            or abs(chinese_time.MONTHS.get(label, 0)) == 2):
+        return None
+    if chinese_time.VAGUE.fullmatch(label):
+        # 开学前几天 is anchored to another event. Dropping 开学 would
+        # turn it into an unsupported deictic relative to the report.
+        prefix = clause[:m.start()].strip().removesuffix("在")
+        if prefix and not _INITIAL_SUBJECT.fullmatch(prefix):
+            return None
+    if (CLOCK.search(clause) or not _related(clause, anchor, m) or _qualified(clause, *m.span())
+            or _blocked_weekday(clause, anchor)
+            or re.match(r"[至到或和、~—-]", clause[m.end():])):
+        return None
+    fields = [a for a in frame.arguments if a.role.casefold() in _WHEN]
+    if not fields:
+        return frame.with_occurrence(label)
+    if len(fields) != 1:
+        return None
+    old = _calendar_text(fields[0].value)
+    if old == label:
+        return frame
+    # A broader label such as 上月 may be missing its original qualifier.
+    # Never discard a second reference, an interval or any other modifier.
+    if old in _DAYS or old in _MONTHS:
+        if _relative(old) == _relative(label):
+            return replace(frame, arguments=tuple(
+                Argument(a.role, label) if a is fields[0] else a for a in frame.arguments))
+    return None
+
+
 def reconcile_event(frame: EventFrame, reported: str, evidence: str, quote: str,
                     proposed: str, *, max_chars: int, linked: bool = False) -> tuple[EventFrame, str]:
     """Validate the occurrence and its displayed attributes together.
@@ -957,6 +1021,11 @@ def reconcile_event(frame: EventFrame, reported: str, evidence: str, quote: str,
         return (enriched if len(enriched.render()) <= max_chars else frame), day
     if not linked and (match := _estimated_offset(frame, reported, evidence, quote)):
         return (match if len(match.render()) <= max_chars else frame), ""
+    spoken = _spoken_time(frame, evidence, quote)
+    if spoken:
+        occurrence = anchored_time(spoken, reported, evidence, quote)
+        enriched = retain_time_labels(spoken, evidence, quote, occurrence)
+        return (enriched if len(enriched.render()) <= max_chars else frame), occurrence
     label = _calendar_text(frame.when)
     claimed = anchored_time(frame, reported, label) if label else ""
     if linked or len(claimed) == 10:

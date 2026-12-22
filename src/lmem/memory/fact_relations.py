@@ -4,6 +4,8 @@ from __future__ import annotations
 from datetime import date, timedelta
 import re
 
+from . import chinese_time
+
 
 # Keep counts with their units. Don't infer a state update from an amount.
 _COUNT = re.compile(
@@ -57,7 +59,7 @@ _VERBS = {word: key for key, forms in _EVENTS.items() for word in forms.split("|
 MONTH_NAMES = tuple("january february march april may june july august september october november december".split())
 _MONTHS = {m: i + 1 for i, m in enumerate(MONTH_NAMES)}
 _DATE = (r"(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{4}年\d{1,2}月\d{1,2}[日号]|"
-         r"(?:" + "|".join(_MONTHS) + r") \d{1,2}(?:st|nd|rd|th)?,? \d{4}|yesterday|today|昨天|今天|前天)")
+         r"(?:" + "|".join(_MONTHS) + r") \d{1,2}(?:st|nd|rd|th)?,? \d{4}|yesterday|today|" + chinese_time.DAY + ")")
 _START = re.compile(rf"(?:(?:on )?(?P<day>{_DATE})[,，]?\s*)?(?P<who>我们?|(?:i|we)(?= |['’]ve ))"
                     rf"(?:(?:['’]ve| have)? (?:(?:just|also|recently|finally|already|actually) ){{0,2}}"
                     rf"|(?:在?(?P<when>{_DATE}))?(?:刚刚|最终|刚|最近|已经|一共|还|又)?)"
@@ -68,9 +70,9 @@ DATE_PREFIX = re.compile(rf"(?:on )?{_DATE}", re.I)
 
 def _event_date(raw, observed):
     raw = raw.lower()
-    relative = {"today": 0, "今天": 0, "yesterday": 1, "昨天": 1, "前天": 2}
+    relative = {"today": 0, "yesterday": -1, **chinese_time.DAYS}
     if raw in relative:
-        return date.fromisoformat(observed) - timedelta(days=relative[raw])
+        return date.fromisoformat(observed) + timedelta(days=relative[raw])
     nums = [int(n) for n in re.findall(r"\d+", raw)]
     if len(nums) == 2:
         return date(nums[1], _MONTHS[raw.split()[0]], nums[0])
