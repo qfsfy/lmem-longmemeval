@@ -169,6 +169,23 @@ def test_chinese_context_probe_is_self_contained_in_both_source_archives():
     assert required <= {p.as_posix() for p in release.source_files(root)}
 
 
+def test_chinese_evaluation_ships_only_aggregates_and_public_dependencies():
+    root = Path(__file__).resolve().parents[1]
+    prefix = "docs/evidence/zh-context-20261222/"
+    summary = prefix + "summary.json"
+    report = "docs/中文记忆评测.md"
+    required = {summary, report, "tests/test_chinese_evaluation_report.py"}
+    assert required <= release.REQUIRED_FILES
+    text = (root / report).read_text(encoding="utf-8")
+    links = re.findall(r"\]\((?!https?://|#)([^\s)#]+)", text)
+    linked = {(root / "docs" / path).resolve().relative_to(root).as_posix() for path in links}
+    assert {summary, "scripts/benchmark_chinese_context.py"} <= linked
+    linked.update(re.findall(r"tests/test_\w+\.py", text))
+    for files in (_manifest_includes(root), {p.as_posix() for p in release.source_files(root)}):
+        assert required | linked <= files
+        assert {name for name in files if name.startswith(prefix)} == {summary}
+
+
 def test_git_index_tracks_executable_source_launchers():
     root = Path(__file__).resolve().parents[1]
     if not (root / ".git").exists():
@@ -256,6 +273,7 @@ def test_git_staging_excludes_ignored_local_content_and_keeps_public_files(tmp_p
                 "launch/windows/local.bat", "launch/macos/local.command",
                 "tests/fixtures/stop_transcript_zcode.jsonl",
                 "docs/evidence/event-frames-20261220/answers.json", "scripts/fact_transfer_split.json",
+                 "docs/evidence/zh-context-20261222/answers.json", "docs/evidence/zh-context-20261222/calls.jsonl",
                 "scripts/benchmark_numbered_evidence_local.py", "scripts/benchmark_chinese_context_local.py",
                 "docs/evidence/memory-types-20261125/raw-predictions.json"}
     for name in excluded:

@@ -59,6 +59,7 @@ WINDOWS_SOURCES = frozenset({"launcher.cs", "lmem-cli.cmd", "lmem-web.cmd", "set
 BENCH_SOURCES = frozenset({"build_competition_evidence.py", "audit_typed_memory.py"})
 ORACLE500_EVIDENCE_DIR = "docs/evidence/oracle500-20261127"
 PUBLIC_EVIDENCE = frozenset({"docs/evidence/event-frames-20261220/summary.json",
+                             "docs/evidence/zh-context-20261222/summary.json",
                              "docs/evidence/memory-types-20261212/summary.json",
                              "docs/evidence/memory-quality-20261212/summary.json"}) | frozenset(
     f"docs/evidence/memory-types-20261125/{name}" for name in (
@@ -133,6 +134,7 @@ REQUIRED_FILES = frozenset({
     "scripts/build_release.py", "scripts/check_wheel_install.py",
     "docs/助手跨会话验收.md", "docs/记忆类型实验.md", "docs/记忆质量与回退.md",
     "docs/结构化事实抽取与泛化.md", "docs/结构化事件与助手答复.md", "docs/结构化事件评测.md",
+    "docs/中文记忆评测.md", "tests/test_chinese_evaluation_report.py",
     "tests/test_benchmark_routes.py", "tests/test_numbered_evidence_probe.py", "tests/test_event_evaluation_report.py",
     "tests/test_chinese_time.py", "tests/test_chinese_quantity.py", "tests/test_chinese_choices.py",
     "tests/test_chinese_chronology.py", "tests/test_chinese_context_probe.py",
