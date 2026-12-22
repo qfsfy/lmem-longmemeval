@@ -563,6 +563,16 @@ def anchored_time(frame: EventFrame, reported: str, evidence: str, quote: str = 
     pattern = (r"(?<!\w)" + re.escape(phrase) + r"(?!\w)" if en
                else r"(?<![\d一二两三四五六七八九十百千万大])" + re.escape(phrase))
     hits = list(re.finditer(pattern, clause))
+    if (not hits and anchor and absolute and absolute == phrase and len(phrase) == 10
+            and clause.count(phrase) == 1 and re.search(r"[\u3400-\u9fff]", clause)):
+        # ISO days in Mandarin often touch the verb. Limit this relaxation
+        # of the word boundary to a complete, pre-verbal date. A product
+        # code or date-shaped book title must not date another action.
+        before, _, after = clause.partition(phrase)
+        if (re.fullmatch(r"\s*(?:[我你他她]们?)?\s*[于在]?\s*", before)
+                and re.sub(r"^\s*(?:[我你他她]们?)?\s*", "", after).startswith(anchor)):
+            hits = list(re.finditer(re.escape(phrase), clause))
+            en = False
     if len(hits) != 1:
         return ""
     if explicit_period and PERIOD_RANGE.match(clause, hits[0].end()):
@@ -645,6 +655,8 @@ def _nested_action(clause: str, quote: str, m: re.Match, *, strict: bool = True)
             inner = clause[_CLOCK_SUFFIX.match(clause, clock.end()).end():before]
             return bool(re.match(r"(?![把将將给給])[\u3400-\u9fff]{1,10}的", inner))
         inner = clause[m.end():before]
+        if re.search(r"(?:说|提到|得知|听说|告诉|通知|提醒|发现)[我你他她]", inner):
+            return True
         # 昨天租的球拍我已归还 introduces a new subject after the modifier,
         # even without 把. Do not date 归还 with the rental's time.
         return bool((clause[:after].endswith(("把", "将", "將"))
@@ -1007,6 +1019,47 @@ def _spoken_time(frame: EventFrame, evidence: str, quote: str) -> EventFrame | N
     return None
 
 
+def check_report_day(frame: EventFrame, reported: str, evidence: str, quote: str,
+                     proposed: str) -> tuple[EventFrame, str]:
+    """Remove ungrounded reporting defaults, including the copy in the projection."""
+    if (not reported or (proposed != reported and not any(a.role.casefold() in _WHEN for a in frame.arguments))
+            or not re.search(r"[\u3400-\u9fff]", evidence)):
+        return frame, proposed
+    anchor = _calendar_text(quote)
+    clause = _at_quote(_calendar_text(evidence), anchor)
+    if not clause:
+        return frame, proposed
+    local = _local_time(clause, anchor, reported, correcting=True)
+    # The automatic completion path deliberately skips negated events.
+    # A directly stated time on a negation ("今天没去") is still evidence
+    # of when it did not happen. Check the full anchored expression.
+    if not local and not WEEK_PHRASE.search(clause):
+        for label in ("今天", "今日", reported):
+            if label in anchor or (frame.when and label == _calendar_text(frame.when)):
+                selected = EventFrame.from_fields("event", [], label)
+                if anchored_time(selected, reported, evidence, quote) == reported:
+                    local = reported
+                    break
+    explicit = local == reported or (not local and chinese_time.REFERENCE.search(clause))
+    fields = []
+    for arg in frame.arguments:
+        if arg.role.casefold() in _WHEN:
+            value = _calendar_text(arg.value)
+            if chinese_time.report_label(value, reported) and not explicit:
+                continue
+            # A fully checkable calendar gloss is redundant. Recover the
+            # actual wording from this clause rather than storing the gloss.
+            gloss = chinese_time.GLOSS.fullmatch(value)
+            if (gloss and gloss[2] == reported and local and (not gloss[3] or gloss[3] == local)
+                    and len(hits := _markers(clause)) == 1
+                    and _relative(hits[0][0]) == _relative(gloss[1])):
+                arg = Argument(arg.role, hits[0][0])
+        fields.append(arg)
+    if proposed == reported and not explicit:
+        proposed = ""
+    return replace(frame, arguments=tuple(fields)), proposed
+
+
 def reconcile_event(frame: EventFrame, reported: str, evidence: str, quote: str,
                     proposed: str, *, max_chars: int, linked: bool = False) -> tuple[EventFrame, str]:
     """Validate the occurrence and its displayed attributes together.
@@ -1016,6 +1069,7 @@ def reconcile_event(frame: EventFrame, reported: str, evidence: str, quote: str,
     local anchor identifies a different day. Durations, reference dates in
     offsets, start/end fields and ambiguous evidence are left alone.
     """
+    frame, proposed = check_report_day(frame, reported, evidence, quote, proposed)
     if not linked and (stamp := _local_stamp(frame, reported, evidence, quote, proposed)):
         enriched, day = stamp
         return (enriched if len(enriched.render()) <= max_chars else frame), day

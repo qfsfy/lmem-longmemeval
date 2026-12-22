@@ -23,7 +23,7 @@ from lmem.listener.paths import data_root
 from lmem.memory.schema import (UPDATE_PREDICATES, MemoryCard, Session, canonical_predicate,
                                fact_tokens, fact_value_identity, same_fact)
 from lmem.memory.store import MemoryStore
-from lmem.memory.events import Argument, EventFrame, option_label, reconcile_event
+from lmem.memory.events import Argument, EventFrame, check_report_day, option_label, reconcile_event
 from lmem.memory.input_pipeline import PIPELINE_VERSION, InputConfig, closed_time_scope, estimate_tokens, format_episode
 from lmem.memory.grounding import contextual_episodes, ground_atom
 from lmem.memory import grounding as grounding_protocol
@@ -493,16 +493,22 @@ def _project_grounded_event(atom, reason, ep):
                 return None, "object_too_long"
             atom.update(object=frame.render(), _event=frame.as_dict())
         return atom, reason
-    if not atom.get("_event"):
-        return atom, reason
-    frame = EventFrame.restore(atom["_event"], atom["object"])
-    if frame.items:
+    frame = EventFrame.restore(atom["_event"], atom["object"]) if atom.get("_event") else None
+    if (frame and frame.items) or canonical_predicate(atom["predicate"]) in UPDATE_PREDICATES:
         return atom, reason
     primary = [r for r in atom["source_refs"] if r["evidence_kind"] == "primary"]
-    if len(primary) == 1 and atom["kind"] == "event":
+    if len(primary) == 1 and atom["kind"] != "profile":
         ref, = primary
         span = next(s for s in ep.spans if s.source_id == ref["source_id"])
         turn = ep.source_session.turns[span.turn_index]
+        if not frame or atom["kind"] != "event":
+            checked, day = check_report_day(frame or EventFrame(atom["object"]), span.date, span.text,
+                                            ref["quote"], atom["date"])
+            if not day and atom["date"]:
+                atom.update(date="", time_precision="unknown")
+            if frame and checked != frame:
+                atom.update(object=checked.render(), _event=checked.as_dict())
+            return atom, reason
         if not closed_time_scope(turn.content, span, ref["start"], ref["end"]):
             # Preserve explicit attributes, but a partial sentence cannot
             # support a new date, precision upgrade or clock attachment.

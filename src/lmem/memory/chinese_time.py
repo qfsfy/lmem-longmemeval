@@ -32,3 +32,22 @@ DAY_PART = re.compile(
 MONTH_PART = re.compile(rf"({_terms(MONTHS)})(?:初|底|末|上旬|中旬|下旬)")
 VAGUE = re.compile(r"前(?:一?阵[子儿]|些天|几天|一?段时间|不久)")
 DETAIL = re.compile(rf"{DAY_PART.pattern}|{MONTH_PART.pattern}|{VAGUE.pattern}")
+
+# Only complete occurrence fields may be mistaken for the reporting day.
+# A duration, start/end, or a date inside a relative clause is not a default.
+_REPORT = re.compile(r"(?:(?:会话|对话|发言|报告)(?:日|日期|当日|当天)|今天|今日|当天|当日|session date)")
+REFERENCE = re.compile(r"当[天日时晚]|同一天|同日|那天|这天|今[早晚晨夜]|刚才|刚刚|此刻")
+GLOSS = re.compile(rf"({DAY})\s*\(相对(?:发言日|会话日)?\s*(\d{{4}}-\d\d-\d\d)(?:,即(\d{{4}}-\d\d-\d\d))?\)")
+
+
+def report_label(label: str, reported: str) -> bool:
+    if not reported or not label:
+        return False
+    if label == reported or _REPORT.fullmatch(label):
+        return True
+    for date in (reported, f"({reported})"):
+        if label.endswith(date) and _REPORT.fullmatch(label.removesuffix(date).strip()):
+            return True
+        if label.startswith(date) and _REPORT.fullmatch(label.removeprefix(date).strip()):
+            return True
+    return False
