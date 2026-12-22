@@ -24,6 +24,7 @@ from lmem.memory.schema import (UPDATE_PREDICATES, MemoryCard, Session, canonica
                                fact_tokens, fact_value_identity, same_fact)
 from lmem.memory.store import MemoryStore
 from lmem.memory.events import Argument, EventFrame, check_report_day, option_label, reconcile_event
+from lmem.memory.chinese_quantity import restore_measure
 from lmem.memory.input_pipeline import PIPELINE_VERSION, InputConfig, closed_time_scope, estimate_tokens, format_episode
 from lmem.memory.grounding import contextual_episodes, ground_atom
 from lmem.memory import grounding as grounding_protocol
@@ -518,6 +519,9 @@ def _project_grounded_event(atom, reason, ep):
             frame, span.date, span.text, ref["quote"], atom["date"],
             max_chars=grounding_protocol.MAX_ATOM_OBJECT_CHARS,
             linked=bool(atom.get("_fact_dependencies") or atom.get("supporting_quotes")))
+        if atom["assertion_type"] == "fact" and not atom.get("condition"):
+            enriched = restore_measure(enriched, span.text, ref["quote"],
+                                       max_chars=grounding_protocol.MAX_ATOM_OBJECT_CHARS)
         if when != atom["date"]:
             atom.update(date=when, time_precision={0: "unknown", 4: "year", 7: "month", 10: "day"}[len(when)])
         if enriched != frame:
