@@ -47,6 +47,7 @@ BENCH_SCRIPTS = frozenset({
     "benchmark_fact_transfer.py", "benchmark_event_dates.py", "benchmark_event_holdout.py",
     "benchmark_private_dialogues.py", "benchmark_numbered_followups.py",
     "benchmark_choice_publication.py", "benchmark_numbered_evidence.py",
+    "benchmark_chinese_context.py",
     "compare_event_snapshots.py", "fact_overlap.py", "quantity_coverage.py",
 })
 SCRIPTS = frozenset({
@@ -133,6 +134,8 @@ REQUIRED_FILES = frozenset({
     "docs/助手跨会话验收.md", "docs/记忆类型实验.md", "docs/记忆质量与回退.md",
     "docs/结构化事实抽取与泛化.md", "docs/结构化事件与助手答复.md", "docs/结构化事件评测.md",
     "tests/test_benchmark_routes.py", "tests/test_numbered_evidence_probe.py", "tests/test_event_evaluation_report.py",
+    "tests/test_chinese_time.py", "tests/test_chinese_quantity.py", "tests/test_chinese_choices.py",
+    "tests/test_chinese_chronology.py", "tests/test_chinese_context_probe.py",
 }) | LAUNCHERS | {f"src/lmem/assets/{name}" for name in BRAND_ASSETS} | {
     f"scripts/windows/{name}" for name in WINDOWS_SOURCES} | {
     f"scripts/bench/{name}" for name in BENCH_SOURCES} | PUBLIC_EVIDENCE | {

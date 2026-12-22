@@ -157,6 +157,16 @@ def test_event_evaluation_ships_its_offline_checks_in_zip_and_sdist():
         assert not any(p.startswith("scripts/fact_transfer_") and p.endswith(".json") for p in files)
 
 
+def test_chinese_context_probe_is_self_contained_in_both_source_archives():
+    root = Path(__file__).resolve().parents[1]
+    required = {"scripts/benchmark_chinese_context.py", "tests/test_chinese_context_probe.py",
+                "tests/test_chinese_choices.py", "tests/test_chinese_time.py",
+                "tests/test_chinese_quantity.py", "tests/test_chinese_chronology.py"}
+    assert required <= release.REQUIRED_FILES
+    assert required <= _manifest_includes(root)
+    assert required <= {p.as_posix() for p in release.source_files(root)}
+
+
 def test_git_index_tracks_executable_source_launchers():
     root = Path(__file__).resolve().parents[1]
     if not (root / ".git").exists():
@@ -244,7 +254,7 @@ def test_git_staging_excludes_ignored_local_content_and_keeps_public_files(tmp_p
                 "launch/windows/local.bat", "launch/macos/local.command",
                 "tests/fixtures/stop_transcript_zcode.jsonl",
                 "docs/evidence/event-frames-20261220/answers.json", "scripts/fact_transfer_split.json",
-                "scripts/benchmark_numbered_evidence_local.py",
+                "scripts/benchmark_numbered_evidence_local.py", "scripts/benchmark_chinese_context_local.py",
                 "docs/evidence/memory-types-20261125/raw-predictions.json"}
     for name in excluded:
         _write(checkout, name, "local content excluded from release")

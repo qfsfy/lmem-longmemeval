@@ -47,6 +47,7 @@ include scripts/benchmark_archive_reader.py scripts/oracle_frozen_embeddings.py
 include scripts/benchmark_fact_transfer.py scripts/benchmark_event_dates.py scripts/benchmark_event_holdout.py
 include scripts/benchmark_private_dialogues.py scripts/benchmark_numbered_followups.py
 include scripts/benchmark_choice_publication.py scripts/benchmark_numbered_evidence.py
+include scripts/benchmark_chinese_context.py
 include scripts/compare_event_snapshots.py scripts/fact_overlap.py scripts/quantity_coverage.py
 include scripts/bench/build_competition_evidence.py scripts/bench/audit_typed_memory.py
 prune runs
@@ -77,6 +78,7 @@ include tests/test_chinese_time.py
 include tests/test_chinese_choices.py
 include tests/test_chinese_quantity.py
 include tests/test_chinese_chronology.py
+include tests/test_chinese_context_probe.py
 include tests/test_update_publication.py tests/test_purged_replay.py tests/test_on_demand_recall.py
 prune .zcode
 prune tts-assets
