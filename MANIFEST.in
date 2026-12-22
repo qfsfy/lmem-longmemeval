@@ -74,6 +74,7 @@ include tests/test_protocol_configuration.py tests/test_llm_protocols.py tests/t
 include tests/test_benchmark_routes.py tests/test_numbered_evidence_probe.py tests/test_event_evaluation_report.py
 include tests/test_event_single_layout.py tests/test_event_flat_choice.py tests/test_live_list_context.py
 include tests/test_chinese_time.py
+include tests/test_chinese_choices.py
 include tests/test_update_publication.py tests/test_purged_replay.py tests/test_on_demand_recall.py
 prune .zcode
 prune tts-assets

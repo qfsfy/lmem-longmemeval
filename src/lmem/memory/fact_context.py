@@ -259,6 +259,8 @@ def select_reply_cards(store, candidates, conversation_id, cutoff, visible_ids, 
 
 
 def _render(card, speaker, cutoff, *, section=None, followup=""):
+    from .chinese_choice import compatible
+
     data = dict(day=card.observed_at, speaker=speaker, subject=card.subject,
                 predicate=card.predicate, value=card.value)
     if card.event:
@@ -271,7 +273,7 @@ def _render(card, speaker, cutoff, *, section=None, followup=""):
         if section is not None:
             position, total = section
             names = card.event.section_labels[position - 1]
-            if not any(names):
+            if not any(names) or not compatible(followup, card.event.focus, names):
                 return ""
             data.update(group={"position": position, "total": total}, items=names)
             mentioned = requested_items(followup, len(names))

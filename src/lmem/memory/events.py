@@ -12,7 +12,7 @@ import json
 import re
 import unicodedata
 
-from . import chinese_time
+from . import chinese_choice, chinese_time
 from .event_dates import (CLOCK, DAY_PATTERNS, JOINED_DAY, MONTH_END, MONTH_PATTERNS, PARTIAL_DAY,
                           PERIOD, PERIOD_RANGE, WEEK_PHRASE, absolute_day, absolute_month, calendar_number,
                           date_in_period, numeric_stamp, paired_weekday, qualified_clock, weekday_commas,
@@ -270,7 +270,7 @@ _ORDINALS = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh",
 _POSITION = re.compile(
     r"\b(" + "|".join(_ORDINALS) + r"|last|\d{1,3}(?:st|nd|rd|th))\s+"
     r"(?:option|item|entry|one|choice|suggestion|recommendation|alternative)\b"
-    r"|(?:第([一二三四五六七八九十]|\d{1,3})|最后一)[项条个种款]", re.I)
+    r"|" + chinese_choice.POSITION, re.I)
 
 
 def valid_ordinal(ordinal: str | None) -> bool:

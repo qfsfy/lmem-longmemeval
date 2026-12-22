@@ -6,11 +6,12 @@ import re
 import unicodedata
 from dataclasses import dataclass, replace
 
+from lmem.memory import chinese_choice
 from lmem.memory.input_pipeline import _token_units, estimate_tokens
 from lmem.memory.events import _ORDINALS, requested_items as _requested_items
 from lmem.textutils import tokenize
 
-EVIDENCE_VERSION = "bounded-evidence-v3"
+EVIDENCE_VERSION = "bounded-evidence-v4"
 DEFAULT_EVIDENCE_TOKENS = 6000
 DEFAULT_CARD_TOKENS = 1000
 
@@ -50,7 +51,7 @@ _TIME_UNIT = re.compile(r"\s*(?:(?:自然|工作|交易)\s*[年月周日]|[年�
 _NUMBER = r"[\d一二三四五六七八九十]+"
 _ZH_ORDINAL = rf"(?:第\s*{_NUMBER}|最后\s*一)"
 _ZH_POSITIONS = re.compile(
-    rf"({_ZH_ORDINAL}(?:\s*(?:或者|[和或与及、,/])\s*(?:{_ZH_ORDINAL}|{_NUMBER}))*)\s*([项条个种款组組])")
+    rf"({_ZH_ORDINAL}(?:\s*(?:或者|[和或与及、,/])\s*(?:{_ZH_ORDINAL}|{_NUMBER}))*)\s*([{chinese_choice.UNITS}组組])")
 _EN_ORDINAL = r"\b(?:" + "|".join(_ORDINALS) + r"|last|\d{1,3}(?:st|nd|rd|th))\b"
 _EN_SERIES = re.compile(
     rf"({_EN_ORDINAL}(?:\s*(?:(?:,\s*)?(?:and|or)\b|[,&/])\s*(?:the\s+)?{_EN_ORDINAL})+)\s+(\w+)", re.I)
@@ -80,7 +81,7 @@ def _position_text(text: str) -> str:
         numbers = re.findall(r"最后\s*一|" + _NUMBER, words)
         if unit in "组組":
             return "第0组" if len(numbers) > 1 else match[0]
-        return "".join(ordinal(number) + unit for number in numbers)
+        return " ".join(ordinal(number) + unit for number in numbers)
 
     def english(match):
         words, noun = match.groups()
@@ -115,6 +116,8 @@ def _original_positions(card, question) -> tuple[_Choice, ...] | None:
         if group is not None and group != g:
             return None
         options = frame.options
+        if not chinese_choice.compatible(question, frame.focus, [o.name for o in options if o]):
+            return ()
         targets = []
         for n in sorted(_requested_items(question, len(options))):
             if not 1 <= n <= len(options) or options[n - 1] is None:
@@ -129,6 +132,8 @@ def _original_positions(card, question) -> tuple[_Choice, ...] | None:
     for g, row in enumerate(frame.layout, 1):
         if group is not None and g != group:
             continue
+        if not chinese_choice.compatible(question, frame.focus, frame.section_labels[g - 1]):
+            return ()
         for n in sorted(_requested_items(question, len(row))):
             if not 1 <= n <= len(row) or row[n - 1] is None:
                 return None

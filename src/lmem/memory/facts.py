@@ -11,7 +11,9 @@ import re
 from dataclasses import asdict, dataclass, replace
 
 from ..textutils import tokenize
-from .fact_relations import DATE_PREFIX, EVENT_KEYS, assistant_relation, event_relation, user_relation
+from . import chinese_choice
+from .fact_relations import (DATE_PREFIX, EVENT_KEYS, assistant_relation, choice_relation, event_relation,
+                             user_relation)
 from .schema import MemoryCard, Session, Turn, canonical_predicate, card_fact_key
 from .source_copy import SourceCopyGuard
 from .updates import move_commitments, non_residence, residence_claims, update_intent
@@ -38,6 +40,7 @@ class RuleFact:
     card: MemoryCard
     quote: str
     start: int
+    requires_list: bool = False
 
 
 _FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
@@ -166,10 +169,10 @@ def _claim(session, ti, name, value, quote, start, effective=""):
     return RuleFact(card, quote, start)
 
 
-def rule_facts(session: Session, *, skip_turns=None, manual=False):
+def rule_facts(session: Session, *, skip_turns=None, manual=False, resolve_choices=False):
     """Only explicit relations become cards. A rule cannot promote assistant text to user facts."""
     guard = None
-    for item in _candidates(session, skip_turns, manual):
+    for item in _candidates(session, skip_turns, manual, resolve_choices):
         c = item.card
         text = session.turns[c.turn_start].content
         if not item.quote or not text.startswith(item.quote, item.start):
@@ -180,7 +183,7 @@ def rule_facts(session: Session, *, skip_turns=None, manual=False):
             yield item
 
 
-def _candidates(session, skip_turns, manual):
+def _candidates(session, skip_turns, manual, resolve_choices):
     from .fact_tables import assistant_table_facts
     yield from assistant_table_facts(session, skip_turns=skip_turns)
     for ti, turn in enumerate(session.turns):
@@ -233,10 +236,18 @@ def _candidates(session, skip_turns, manual):
                 unsafe_prefix = bool(unsafe and end and end.group())
                 if unsafe or not quote or _UNSAFE.search(quote) or len(quote) > 160:
                     continue
-                if turn.role == "user" and (event := event_relation(clause, session.date)):
+                event = event_relation(clause, session.date) if turn.role == "user" else None
+                requires_list = False
+                if resolve_choices and turn.role == "user" and len(session.turns) == 1:
+                    if event:
+                        requires_list = chinese_choice.specific(event[1])
+                    else:
+                        event = choice_relation(clause, session.date)
+                        requires_list = True
+                if event:
                     key, value, day = event
                     if candidate := _claim(session, ti, key, value, quote, pos, day):
-                        yield candidate
+                        yield replace(candidate, requires_list=True) if requires_list else candidate
                     continue
                 patterns = _USER_RULES if turn.role == "user" else (("recommendation", _ADVICE),)
                 for name, rule in patterns:

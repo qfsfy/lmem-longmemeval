@@ -625,6 +625,7 @@ class _VerifiedChoice:
     ordinal: str
     claim: dict | None
     reply: tuple[str, str, int] | None = None
+    structured_only: bool = False
 
     def reconcile(self, atom: dict) -> dict:
         """Only resolve a bare ordinal or a name from this exact list."""
@@ -660,7 +661,7 @@ def _verified_choice(store, session: Session, facts=None) -> _VerifiedChoice | N
     """Use only a complete, positive choice that the publication rules can resolve."""
     from lmem.memory.fact_context import followup_facts, latest_reply_key
 
-    for item in rule_facts(session):
+    for item in rule_facts(session, resolve_choices=True):
         if not _direct_choice(session, item):
             continue
         claim = _bind_choice(session, item, followup_facts(store, session) if facts is None else facts)
@@ -669,7 +670,8 @@ def _verified_choice(store, session: Session, facts=None) -> _VerifiedChoice | N
         # Two incomplete lists can have the same gap. Only the original
         # revision and assistant turn may provide its missing detail.
         reply = latest_reply_key(store, session)
-        return _VerifiedChoice(_choice_digest(reply), item.card.value, None, reply)
+        return _VerifiedChoice(_choice_digest(reply), item.card.value, None, reply,
+                               structured_only=item.requires_list)
     return None
 
 
@@ -1454,7 +1456,7 @@ class AtomStore:
             if choice or not retry:
                 plain = replace(session, context=[], context_spans=[])
                 match = _verified_choice(self.store, plain if choice else session)
-                if match and match.reply and (not choice or choice == match.digest):
+                if match and match.reply and not match.structured_only and (not choice or choice == match.digest):
                     spans = self.sources.context_for(plain, reply=match.reply)
                     return replace(plain, context_spans=spans), match.digest
                 if choice or match:
@@ -1649,11 +1651,14 @@ class AtomStore:
                 stats.atoms_skipped_tombstone += 1
         # Rules supplement missing facts, never append a transcript to the semantic layer.
         # An interpreted slot (including a withheld update) belongs to the model.
-        for item in (() if self.derived_only else rule_facts(session, skip_turns=deferred_turns)):
+        rules = rule_facts(session, skip_turns=deferred_turns, resolve_choices=self.guard_updates)
+        for item in (() if self.derived_only else rules):
             card = item.card
             # The reference is selected under the publish lock. Keep this a rule
             # card in both the store and the counters, even after grounding it.
             linked = _resolved_rule_event(self.store, session, item) if resolve_rules else None
+            if item.requires_list and not linked:
+                continue
             if linked:
                 card = replace(atom_to_card(linked, session), kind=card.kind)
             note = card.kind == "note"
