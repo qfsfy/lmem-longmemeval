@@ -15,14 +15,14 @@ _CLASSES = {
         "企业 公司 机构 工作室 company",
         "医院 诊所 hospital clinic",
     ),
-    "本": ("书 图书 读物 小说 著作 教材 画册 杂志 书籍 漫画 book novel magazine",),
+    "本": ("书 图书 读物 小说 著作 教材 画册 杂志 书籍 漫画 书单 书目 新书 旧书 丛书 绘本 文集 名著 book novel magazine",),
     "部": ("电影 影片 作品 剧集 电视剧 动画 纪录片 片子 film movie series",
           "手机 电话 phone"),
     "门": ("课程 课 科目 学科 外语 语言 course class",),
     "台": ("设备 电脑 笔记本 机器 相机 电视 显示器 手机 投影仪 主机 家电 打印机 平板 camera laptop computer monitor",),
     "辆": ("车 汽车 轿车 单车 自行车 新车 卡车 摩托车 car vehicle bike",),
     "套": ("房 房子 住宅 公寓 户型 房源 住房 apartment house", "套装 服装 方案 套餐 教材 装备"),
-    "件": ("衣 衣服 服装 外套 衬衫 上衣 裙子 外衣 衣物 商品 行李 包裹 clothing jacket shirt",),
+    "件": ("衣 衣服 服装 外套 衬衫 上衣 裙子 外衣 衣物 clothing jacket shirt", "商品 行李 包裹"),
     "首": ("音乐 乐曲 歌 歌曲 曲子 曲目 歌单 song track", "诗 古诗 诗歌 poem"),
     "间": ("房 房间 客房 屋子 卧室 教室 会议室 room",),
     "所": ("学校 大学 学院 高校 中学 小学 学府 school university college",),
@@ -63,6 +63,8 @@ def _matches(topic, group):
             if re.search(rf"(?<![a-z]){word}s?(?![a-z])", topic):
                 return True
         elif word == topic or len(word) > 1 and word in topic:
+            if word == "图书" and not re.search("图书(?!馆)", topic):
+                continue
             return True
     return False
 

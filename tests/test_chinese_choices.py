@@ -174,3 +174,32 @@ def test_fronted_object_needs_a_matching_visible_list_in_the_same_conversation(m
             m.store.apply_forget("hide", [c.id], [], "2028-02-26")
         m.ingest_session(follow("我把第二家酒店订了。", "other" if mode == "other" else "topic"))
         assert not new_cards(m)
+
+
+@pytest.mark.parametrize("topic", ["书目", "精选书单", "年度新书", "儿童绘本", "旧书清单", "文集", "书店"])
+def test_subject_of_the_list_cannot_be_inferred_from_a_shared_character(topic):
+    case = ("本", topic, "青鸟 白马 花鹿")
+    with prior(case) as m:
+        m.ingest_session(follow("我前天买了第二本。"))
+        if topic == "书店":
+            assert not new_cards(m)
+        else:
+            card, = new_cards(m)
+            assert (card.event.focus, card.event_time) == ("白马", "2028-02-28")
+
+
+@pytest.mark.parametrize("text,focus", [
+    ("第二本", "市区图书馆"), ("第二本", "书房家具"), ("第二本", "书签"),
+    ("第二件衣服", "行李"), ("第二家餐厅", "住宿"), ("第二张车票", "照片"),
+])
+def test_reject_mismatched_noun_even_when_the_classifier_is_the_same(text, focus):
+    from lmem.memory.chinese_choice import compatible
+
+    assert not compatible(text, focus, ("甲", "乙"))
+
+
+def test_recommendation_in_source_cannot_be_reused_verbatim_as_a_topic():
+    from lmem.memory.source_copy import SourceCopyGuard
+
+    guard = SourceCopyGuard(Session("a", "2028-02-25", [Turn("assistant", "推荐书单\n1. 青鸟\n2. 白马")]))
+    assert guard.matches({"object": "推荐书单"})

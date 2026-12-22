@@ -11,7 +11,7 @@ from lmem.memory.input_pipeline import _token_units, estimate_tokens
 from lmem.memory.events import _ORDINALS, requested_items as _requested_items
 from lmem.textutils import tokenize
 
-EVIDENCE_VERSION = "bounded-evidence-v4"
+EVIDENCE_VERSION = "bounded-evidence-v5"
 DEFAULT_EVIDENCE_TOKENS = 6000
 DEFAULT_CARD_TOKENS = 1000
 
