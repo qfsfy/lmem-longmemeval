@@ -79,6 +79,8 @@ include tests/test_chinese_choices.py
 include tests/test_chinese_quantity.py
 include tests/test_chinese_chronology.py
 include tests/test_chinese_context_probe.py
+include tests/test_event_participant.py tests/test_fact_context.py tests/test_event_checked_day.py
+include tests/test_numbered_evidence.py tests/test_frozen_session_audit.py
 include tests/test_update_publication.py tests/test_purged_replay.py tests/test_on_demand_recall.py
 prune .zcode
 prune tts-assets

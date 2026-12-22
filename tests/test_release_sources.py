@@ -161,7 +161,9 @@ def test_chinese_context_probe_is_self_contained_in_both_source_archives():
     root = Path(__file__).resolve().parents[1]
     required = {"scripts/benchmark_chinese_context.py", "tests/test_chinese_context_probe.py",
                 "tests/test_chinese_choices.py", "tests/test_chinese_time.py",
-                "tests/test_chinese_quantity.py", "tests/test_chinese_chronology.py"}
+                "tests/test_chinese_quantity.py", "tests/test_chinese_chronology.py",
+                "tests/test_event_participant.py", "tests/test_fact_context.py", "tests/test_event_checked_day.py",
+                "tests/test_numbered_evidence.py", "tests/test_frozen_session_audit.py"}
     assert required <= release.REQUIRED_FILES
     assert required <= _manifest_includes(root)
     assert required <= {p.as_posix() for p in release.source_files(root)}

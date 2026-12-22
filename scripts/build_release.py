@@ -136,6 +136,8 @@ REQUIRED_FILES = frozenset({
     "tests/test_benchmark_routes.py", "tests/test_numbered_evidence_probe.py", "tests/test_event_evaluation_report.py",
     "tests/test_chinese_time.py", "tests/test_chinese_quantity.py", "tests/test_chinese_choices.py",
     "tests/test_chinese_chronology.py", "tests/test_chinese_context_probe.py",
+    "tests/test_event_participant.py", "tests/test_fact_context.py", "tests/test_event_checked_day.py",
+    "tests/test_numbered_evidence.py", "tests/test_frozen_session_audit.py",
 }) | LAUNCHERS | {f"src/lmem/assets/{name}" for name in BRAND_ASSETS} | {
     f"scripts/windows/{name}" for name in WINDOWS_SOURCES} | {
     f"scripts/bench/{name}" for name in BENCH_SOURCES} | PUBLIC_EVIDENCE | {
