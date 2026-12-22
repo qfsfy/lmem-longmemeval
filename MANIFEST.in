@@ -76,6 +76,7 @@ include tests/test_event_single_layout.py tests/test_event_flat_choice.py tests/
 include tests/test_chinese_time.py
 include tests/test_chinese_choices.py
 include tests/test_chinese_quantity.py
+include tests/test_chinese_chronology.py
 include tests/test_update_publication.py tests/test_purged_replay.py tests/test_on_demand_recall.py
 prune .zcode
 prune tts-assets

@@ -46,6 +46,7 @@ deliverables/lmem-clean-*/
 !/tests/test_chinese_time.py
 !/tests/test_chinese_choices.py
 !/tests/test_chinese_quantity.py
+!/tests/test_chinese_chronology.py
 !/tests/test_benchmark_routes.py
 !/tests/test_frozen_session_audit.py
 !/tests/test_fact_context.py

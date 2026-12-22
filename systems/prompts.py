@@ -210,9 +210,60 @@ def evidence_line(c: MemoryCard, cite: int, mark_superseded: bool = False, *, qu
     return f"[{cite}] ({span}) {origin}{content}"
 
 
-def evidence_lines(cards: list[MemoryCard], mark_superseded: bool = False, *, question: str = "") -> list[str]:
+def chinese_question(text: str) -> bool:
+    """Use a Chinese reading guide without switching on a name in English prose."""
+    if re.search(r"[\u3040-\u30ff\uac00-\ud7af]", text):
+        return False
+    han = len(re.findall(r"[\u3400-\u9fff]", text))
+    if not han or re.match(r"\s*(?:who|what|when|where|why|which|how|did|is|are|do|can|was|were)\b", text, re.I):
+        return False
+    if han * 2 >= sum(ch.isalpha() for ch in text):
+        return True
+    # A Latin product name can outweigh a short follow-up, e.g. "USB-C 的呢？".
+    return bool(re.search(r"(?:多少[钱个元]?|[吗呢]|哪[个里家]|[几哪]天)[？?。！!\s]*$", text))
+
+
+def turn_tags(cards):
+    """Rank only visible single turns in the same session on the same reporting day."""
+    tags = [""] * len(cards)
+    groups = {}
+    for i, c in enumerate(cards):
+        if (c.session_id and c.observed_at and c.kind != "source_excerpt"
+                and isinstance(c.turn_start, int) and c.turn_start >= 0 and c.turn_start == c.turn_end):
+            key = (c.session_id, c.observed_at)
+            groups.setdefault(key, {}).setdefault(c.turn_start, []).append(i)
+    n = 0
+    for turns in groups.values():
+        if len(turns) < 2:
+            continue
+        n += 1
+        for rank, turn in enumerate(sorted(turns), 1):
+            for i in turns[turn]:
+                tags[i] = f" [S{n}.{rank}]"
+    return tags
+
+
+_READ_ZH = (
+    "仅回答所问，用最短的完整答案，保留必要的单位、条件与否定。区分我、你和第三方，分清建议、决定和已完成的事。"
+    "按同一人和同一件事核对变更前后，未改的细节沿用。发言日仅用于换算相对时间，不能替代发生日。"
+)
+_ORDER_ZH = "同一 S 内小数点后是发言次序，同号同轮，和事件先后分开。"
+
+
+def evidence_lines(cards: list[MemoryCard], mark_superseded: bool = False, *, question: str = "",
+                   citations=None) -> list[str]:
     """证据卡 → 带编号与日期的行（生成/核验提示共用）。"""
-    return [evidence_line(c, i, mark_superseded, question=question) for i, c in enumerate(cards, 1)]
+    tags = turn_tags(cards) if chinese_question(question) else [""] * len(cards)
+    indices = range(1, len(cards) + 1) if citations is None else citations
+    return [evidence_line(c, i, mark_superseded, question=question) + tag
+            for i, c, tag in zip(indices, cards, tags, strict=True)]
+
+
+def verification_body(cards, question, citations=None):
+    """Preserve original citation numbers but only describe the turns in this check."""
+    lines = evidence_lines(cards, question=question, citations=citations)
+    guide = _ORDER_ZH + "\n" if chinese_question(question) and any(turn_tags(cards)) else ""
+    return guide + "Memories:\n" + "\n".join(lines)
 
 
 SOURCE_QUOTE_INSTRUCTIONS = (
@@ -255,6 +306,9 @@ def build_prompt(cards: list[MemoryCard], question: str, as_of: str | None,
                  qtype: str = "", *, typed_memory: bool = False) -> str:
     """组装一次生成调用的 user 提示（证据行 + 题型提示）。"""
     hint = (_typed_hint(cards, question, qtype) if typed_memory else "") or QTYPE_HINTS.get(qtype, "")
+    if chinese_question(question):
+        guide = _READ_ZH + (_ORDER_ZH if any(turn_tags(cards)) else "")
+        hint = f"{hint} {guide}" if hint else guide
     return (f"Question date: {as_of or 'unknown'}\n"
             f"Question: {question}\n"
             + (f"Hint: {hint}\n" if hint else "")

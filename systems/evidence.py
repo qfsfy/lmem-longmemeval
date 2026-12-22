@@ -11,7 +11,7 @@ from lmem.memory.input_pipeline import _token_units, estimate_tokens
 from lmem.memory.events import _ORDINALS, requested_items as _requested_items
 from lmem.textutils import tokenize
 
-EVIDENCE_VERSION = "bounded-evidence-v5"
+EVIDENCE_VERSION = "bounded-evidence-v6"
 DEFAULT_EVIDENCE_TOKENS = 6000
 DEFAULT_CARD_TOKENS = 1000
 
@@ -254,7 +254,9 @@ def host_fact(card, question: str, limit: int = 400) -> str:
 def budget_evidence(cards, question: str = "", *, max_tokens: int = DEFAULT_EVIDENCE_TOKENS,
                     per_card_tokens: int = DEFAULT_CARD_TOKENS, mark_superseded: bool = False):
     """Budget actual rendered evidence lines, retaining order and stable card IDs."""
-    from systems.prompts import evidence_line
+    from systems.prompts import chinese_question, evidence_line, turn_tags
+    ordered = chinese_question(question)
+    tag_units = 0
     selected, used_units, clipped = [], 0, 0
     for card in cards:
         remaining = max_tokens - (used_units + 5) // 6
@@ -266,6 +268,10 @@ def budget_evidence(cards, question: str = "", *, max_tokens: int = DEFAULT_EVID
         targets = _original_positions(card, question)
         if targets is None:
             continue
+        # Including a second turn can add a label retroactively. Charge the
+        # change for the whole visible packet, including multi-digit ranks.
+        new_tags = _token_units("".join(turn_tags([*selected, card]))) if ordered else 0
+        start += new_tags - tag_units
         if targets:
             # The visible names remain fixed during clipping. Charge their
             # actual rendered cost, including citation numbers and dates.
@@ -288,6 +294,7 @@ def budget_evidence(cards, question: str = "", *, max_tokens: int = DEFAULT_EVID
         clipped += candidate.content != card.content
         selected.append(candidate)
         used_units = cost
+        tag_units = new_tags
     return selected, {"evidence_budget_tokens": max_tokens, "evidence_estimated_tokens": (used_units + 5) // 6,
                       "evidence_clipped_cards": clipped, "evidence_omitted_cards": len(cards) - len(selected),
                       "evidence_budget_version": EVIDENCE_VERSION}
