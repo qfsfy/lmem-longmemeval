@@ -19,6 +19,7 @@ from lmem.memory.grounding import ground_atom
 from lmem.memory.input_pipeline import Episode
 from lmem.memory.source_copy import SourceCopyGuard
 from lmem.memory.sources import SourceRevisionChanged
+from lmem.memory.zh_spans import _MEASURE, unsafe_boundaries
 from systems.reply_repair import _BANNED, _NUMBERED_PREFIX
 
 _MAX_TURNS = 3
@@ -102,28 +103,12 @@ def _targets(session, episodes, atoms, sources, guard):
 # Only literal terms and a small set of non-entity field labels can enter the projection.
 _LABELS = frozenset("""时间 日期 时刻 时长 频率 周期 地点 位置 对象 人物 关系 名称 类别 方式 原因 结果
 条件 范围 数量 限额 金额 费用 价格 单价 总价 比例 尺寸 规格 容量 状态 特点 功能 限制 安排 内容""".split())
-_NUMBER = r"[\d零〇一二两三四五六七八九十百千万亿]+"
-_PERIOD = r"(?:凌晨|上午|中午|下午|傍晚|晚上|早上|夜里)"
-_MAGNITUDE = rf"(?:[正负+＋\-−¥￥$]|星期|礼拜|周|{_PERIOD})?{_NUMBER}(?:[.．,，:：/点]{_NUMBER})*"
-_UNIT = (r"(?:年|月|日|号|点|时|分|秒|元|角|块|折|成|倍|天|周|个|件|人|份|岁|张|次|场|位|"
-         r"台|本|页|杯|瓶|套|辆|箱|只|小时|分钟|公里|千米|米|厘米|毫米|公斤|千克|克|斤|吨|"
-         r"升|毫升|℃|°[CF]|[%％]|[a-zA-Z]+\b)")
-_QUANTITY = rf"{_MAGNITUDE}(?:[年月日号时点分]{_MAGNITUDE})*(?:[ \t]*{_UNIT})?"
-_MEASURE = re.compile(rf"{_QUANTITY}(?:\s*(?:至|到|[-~～—–])\s*{_QUANTITY})?"
-                      rf"(?:[ \t]*[/／](?:{_NUMBER})?{_UNIT})?")
 _BAD = re.compile(r"[\r\n\t\[\]{}|=<>«»#。！；;？?!\x60]|(?<!\d)[，,]|[，,](?!\d)")
-_RESTRICT = re.compile(r"不得|不能|不含|不超过|不低于|仅限|最多|最少|最高|最低|至少|至多|以上|以下|"
+_RESTRICT = re.compile(r"不得|不能|不含|不超过|不低于|仅限|最多|最少|最高|最低|至少|至多|以上|以下|以内|以外|"
+                       r"(?<=[元块折人份次件])起|起步|起价|起售|封顶|上限|下限|"
                        r"超过|不足|大约|左右|可能|大概|预计|暂时|原本|本来|只有|"
                        r"不|没|未|免|限|须|仅|只|约|每|另|满|前提|如果|除非|否则|才")
-
-
-def _cuts(text):
-    """Identify unsafe boundaries throughout a complete statement."""
-    cuts = {i for i, (a, b) in enumerate(zip(text, text[1:]), 1)
-            if a.isascii() and b.isascii() and a.isalnum() and b.isalnum()}
-    for match in _MEASURE.finditer(text):
-        cuts.update(range(match.start() + 1, match.end()))
-    return cuts
+_OUTSIDE_CONDITION = re.compile(r"不含|不包括|不适用|另计|另付|须另|仅限|只有|除外|前提|才可|才开放|方可|免票")
 
 
 def _attribute(label, clause):
@@ -166,7 +151,7 @@ def _field(row, text):
             or len(row.value) >= 8 and row.value == text):
         return None
     fields = [row.value, *row.limits] + ([row.name] if row.name else [])
-    cuts = _cuts(text)
+    cuts = unsafe_boundaries(text)
     for part in fields:
         start = text.find(part)
         if (start < 0 or not part.strip() or part.strip() != part or len(part) > 32 or _BAD.search(part)
@@ -179,6 +164,7 @@ def _field(row, text):
     right = min((i for c in "，," if (i := text.find(c, end)) >= 0), default=len(text))
     clause = text[left:right]
     if ("分别" in clause or re.search(r"如果|除非|否则|只有|即使|以免", text) or not _attribute(row.attribute, clause)
+            or _OUTSIDE_CONDITION.search(text[:left]) or _OUTSIDE_CONDITION.search(text[right:])
             or any(term not in clause for term in row.limits)):
         return None
     limits = []

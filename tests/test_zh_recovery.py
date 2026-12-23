@@ -142,9 +142,25 @@ def test_fabricated_or_incomplete_claim_does_not_land(edits):
     ("上门时间是周四", "四"), ("交货日在3月17日", "17日"),
     ("面试定在6月20日下午3点", "3点"), ("单价为40元/人", "40元"),
     ("A店15元，B店50元", "15元，B店50元"),
+    ("耗时三十五分钟", "三十五分"), ("保修期三个月", "三个"),
+    ("折扣为百分之十五", "十五"), ("补贴比例为三分之二", "二"),
+    ("活动是上午八点半", "上午八点"), ("开始时间为九点一刻", "九点"),
+    ("全程一小时三十分", "一小时"), ("每箱24罐", "24"),
+    ("人数为三十人以内", "三十人"), ("面试定在下周三", "周三"),
+    ("报价30多万元", "30"), ("净重7斤8两", "7斤"),
+    ("票价30元，不含往返", "30元"), ("费用是每晚350元起", "350元"),
 ])
 def test_whole_quantities_only(text, value):
     assert _field(Detail(id=0, name="", attribute="内容", value=value, limits=[]), text) is None
+
+
+@pytest.mark.parametrize("value", [
+    "三十五分钟", "三个月", "百分之十五", "三分之二", "上午八点半", "九点一刻",
+    "一小时三十分", "下周三", "30多万元", "7斤8两", "两千平方米", "32摄氏度",
+])
+def test_intact_compound_quantity_is_supported(value):
+    row = Detail(id=0, name="", attribute="内容", value=value, limits=[])
+    assert _field(row, "完整信息为" + value).value == value
 
 
 @pytest.mark.parametrize("failure", ["timeout", "length", "malformed", "budget"])
