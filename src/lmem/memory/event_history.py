@@ -35,6 +35,17 @@ CREATE TRIGGER IF NOT EXISTS drop_event_reports_v1 AFTER DELETE ON cards BEGIN
  WHERE parent_id=OLD.id;
 END
 """
+_CONFLICTS = """
+CREATE TABLE IF NOT EXISTS event_conflicts_v1(
+ parent_id TEXT NOT NULL, parent_position INTEGER NOT NULL,
+ child_id TEXT NOT NULL, retrospective INTEGER NOT NULL,
+ PRIMARY KEY(parent_id,parent_position,child_id))
+"""
+_CLEAR_CONFLICTS = """
+CREATE TRIGGER IF NOT EXISTS drop_event_conflicts_v1 AFTER DELETE ON cards BEGIN
+ DELETE FROM event_conflicts_v1 WHERE parent_id=OLD.id OR child_id=OLD.id;
+END
+"""
 _CHANGE = re.compile(r"改[到成至为由在]|换[为成到作]|转[为到交]|变[成为]|调(?:整)?[至到为]|涨到|降到|改由|接替")
 _ERROR = re.compile(r"笔误|口误|(?:说|报|写|打|记|念|填|弄)错|纠正|更正|(?:说|写|报)成.{1,30}(?:其实|实际|应[该为])")
 _HELD = re.compile(
@@ -249,6 +260,41 @@ def _movement(atom, text, previous, field, same_parent):
     return "correction"
 
 
+def _unresolved(field, previous, atom, text, bound):
+    """A direct contradiction can disqualify a value without proving its successor."""
+    intent = atom.get("update_intent")
+    proof = atom.get("intent_quote", "")
+    if (field.position < 0 or intent not in {"change", "correction"} or not atom.get("intent_grounded")
+            or atom.get("previous_value") not in {previous.field.value, previous.card.value}
+            or field.value == previous.field.value or not proof or text.count(proof) != 1
+            or (not bound and field.focus not in text) or _EXCEPTION.search(text)
+            or re.search(r"传言|不实|暂时|稍后|明日|将来|今后|拟议", text)):
+        return False
+    prefix, _, tail = text.partition(field.value)
+    suffix = tail.strip().rstrip("。！!")
+    # A retained context can supply message spans instead of a fact handle.
+    # In that case both endpoints must be attested in this user statement.
+    old = previous.field.value
+    negative = "不再是" if intent == "change" else "不是"
+    direct = (_literal(old, text) and (old in atom["quote"] or old in proof)
+              and re.fullmatch(rf"了?[，,]而?{negative}{re.escape(old)}", suffix))
+    if not direct:
+        # A linked antecedent may also be repudiated before, rather than
+        # after, the positive assignment. Reject clipped or unbound names.
+        if not bound or suffix not in ("", "了"):
+            return False
+        if old in text and not (_literal(old, text) and old in prefix and old in atom["quote"]
+                                and re.search(rf"(?:不是|并非){re.escape(old)}[，,。]", prefix)):
+            return False
+    if intent == "change":
+        cues = list(_CHANGE.finditer(text))
+        return bool(len(cues) == 1 and cues[0][0] in proof and not _ERROR.search(text)
+                    and cues[0].end() <= len(prefix) and text.index(field.role) < cues[0].start()
+                    and re.fullmatch(r"\s*了?\s*", prefix[cues[0].end():]))
+    return bool(_ERROR.search(proof) and not _CHANGE.search(text)
+                and re.search(r"[是为]$", prefix) and not re.search(r"(?:不|没|并非)[是为]$", prefix))
+
+
 @dataclass
 class _Report:
     card: MemoryCard
@@ -344,6 +390,8 @@ class EventHistory:
         def install():
             self.store.conn.execute(_TABLE)
             self.store.conn.execute(_DELETE)
+            self.store.conn.execute(_CONFLICTS)
+            self.store.conn.execute(_CLEAR_CONFLICTS)
         self.store.write_txn(install)
 
     def record(self, session, landed):
@@ -400,6 +448,14 @@ class EventHistory:
             if (deps and not bound) or (field.focus not in text and not bound):
                 continue
             kind = _movement(atom, text, previous, field, bound) if previous else ""
+            # This is a visibility barrier only for explicit resolved-state
+            # queries. Never rewrite a report, invent a link, or hide evidence
+            # from the normal reader when direction or timing remains unclear.
+            if (not kind and previous and card.valid_from == session.date
+                    and card.event_time in ("", session.date) and _unresolved(field, previous, atom, text, bound)):
+                conn.execute("INSERT OR IGNORE INTO event_conflicts_v1 VALUES (?,?,?,?)",
+                             (*previous.key, card.id, int(atom["update_intent"] == "correction")))
+                continue
             if kind == "exception" and (
                     card.time_precision != "day" or card.event_time != card.observed_at
                     or card.event_time == date.max.isoformat() or "今天" not in text
@@ -423,11 +479,21 @@ class EventHistory:
             reports = _reports(self.store, conversation=conversation_id, known_at=known or "")
             active = [r for r in reports.values() if r.active(day)]
             overrides = _overrides(reports, day)
+            # Read only identifiers and the date. A soft-forgotten conflict
+            # cannot reveal a new value or silently reinstate the old one.
+            conflicts = set(self.store.conn.execute(
+                "SELECT d.parent_id,d.parent_position FROM event_conflicts_v1 d"
+                " JOIN cards c ON c.id=d.child_id"
+                " JOIN event_reports_v1 e ON e.card_id=d.parent_id AND e.position=d.parent_position"
+                " JOIN source_revisions r ON r.revision_id=e.revision_id"
+                " WHERE r.conversation_id=? AND (?='' OR c.observed_at<=?)"
+                " AND (d.retrospective=1 OR c.observed_at<=?)",
+                (conversation_id, known or "", known or "", day)))
             withheld = _withheld_dates(reports)
             return [dict(card_id=r.card.id, turn=r.card.turn_start, focus=r.field.focus,
                          role=r.field.role, value=r.field.value, relation=r.kind, valid_from=r.start,
                          valid_to=None if r.key in withheld else r.end or None, observed_at=r.card.observed_at)
-                    for r in active if r.kind == "exception" or r.key not in overrides]
+                    for r in active if r.key not in conflicts and (r.kind == "exception" or r.key not in overrides)]
 
     def project(self, cards, *, valid_at=None, known_at=None, history=False):
         """Return copies for ranking and budgeting, preserving the ids of the supporting facts."""

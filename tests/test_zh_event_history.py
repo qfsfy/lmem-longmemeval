@@ -308,3 +308,79 @@ def test_two_turns_in_one_write_use_the_same_order_as_two_separate_writes():
         ]
         m.ingest_session(Session("a", day(1), turns, conversation_id="book"))
         assert values(m, 1, 1) == ["夏雪"]
+
+
+def unresolved_pair(m, *, mode="change", text=None, **opts):
+    write(m, "a", 1, "书展负责人是知远，地点在北楼。", "书展 | 负责人=知远 | 地点=北楼")
+    statement = ("书展负责人已经换成夏雪了，不再是知远。" if mode == "change" else
+                 "更正一下，书展负责人实际是夏雪，不是知远。")
+    kwargs = dict(intent=mode, prior="知远", antecedents=["F0"])
+    kwargs.update(opts)
+    write(m, "b", 4, text or statement, "书展 | 负责人=夏雪", **kwargs)
+
+
+@pytest.mark.parametrize("mode", ["change", "correction"])
+@pytest.mark.parametrize("minutes", [0, 30, None])
+def test_unresolved_evidence_blocks_only_that_version_after_knowledge_cutoff(mode, minutes):
+    with memory(minutes=minutes) as m:
+        unresolved_pair(m, mode=mode)
+        assert sorted(values(m, 1, 1)) == sorted(["知远", "北楼"])
+        assert sorted(values(m, 2, 4)) == sorted(["北楼", "知远"] if mode == "change" else ["北楼"])
+        assert values(m, 5, 4) == ["北楼"]
+        assert values(m, 7) == ["北楼"]
+        assert len(m.store.all_cards()) == 2
+        pool = m.store.all_cards()
+        assert m.event_history.project(pool, valid_at=day(6)) == pool
+        assert not any(c.corrected_by or c.superseded_by or c.valid_to for c in pool)
+        rows = m.store.conn.execute("SELECT * FROM event_conflicts_v1").fetchall()
+        assert len(rows) == 1 and not any(w in str(rows) for w in ("知远", "夏雪", "北楼", "书展"))
+        if minutes == 0:
+            assert not m.store.conn.execute("SELECT 1 FROM source_messages WHERE content<>''").fetchone()
+
+
+@pytest.mark.parametrize("kwargs", [
+    dict(antecedents=[], text="书展负责人已经换成夏雪了。"), dict(where="other"), dict(condition="有空时"),
+    dict(intent="uncertain"), dict(role="assistant"), dict(prior="张明"), dict(pred="team_member"),
+    dict(text="书展负责人有可能换成夏雪，不再是知远。"),
+    dict(text="书展负责人下周换成夏雪，不再是知远。"),
+    dict(text="书展负责人临时换成夏雪，不再是知远。"),
+    dict(text="书展负责人已经换成夏雪，不再是知远了吗？"),
+    dict(text="书展负责人换成夏雪，不再是知远的传言不实。"),
+    dict(text="车展负责人已经换成夏雪，不再是知远。"),
+    dict(text="书展候补负责人已经换成夏雪，不再是知远。"),
+    dict(text="书展负责人是知远，车展联系人换成夏雪。"),
+    dict(text="书展负责人有没有从知远换成夏雪？"),
+    dict(text="书展负责人换成夏雪霜，不再是知远。"),
+    dict(text="书展负责人换成夏雪和张明，不再是知远。"),
+    dict(text="书展负责人换成夏雪，不再是知远江。"),
+    dict(text="书展负责人换成夏雪，不再是知远，消息不准确。"),
+])
+def test_unresolved_reports_require_direct_live_support(kwargs):
+    with memory() as m:
+        unresolved_pair(m, **kwargs)
+        assert sorted(values(m, 9)) == sorted(["知远", "北楼"])
+
+
+def test_unresolved_evidence_does_not_revive_on_forget_or_persist_across_purge():
+    with memory() as m:
+        unresolved_pair(m)
+        child = m.store.all_cards()[-1]
+        m.store.apply_forget("forget-latest", [child.id], [], day(5))
+        assert values(m, 8) == ["北楼"]
+        assert "夏雪" not in str(m.search("书展"))
+        m.store.restore_forget_cards("forget-latest")
+        assert values(m, 8) == ["北楼"]
+        m.sources.purge_session("b", preview=False)
+        assert not m.store.conn.execute("SELECT 1 FROM event_conflicts_v1").fetchone()
+
+
+def test_unresolved_evidence_is_persistent_and_reset_removes_it(tmp_path):
+    filename = tmp_path / "facts.sqlite3"
+    with memory(db=filename) as m:
+        unresolved_pair(m)
+    with memory(db=filename, active=False) as m:
+        assert m.event_history is None and len(m.store.all_cards()) == 2
+    with memory(db=filename) as m:
+        assert values(m, 8) == ["北楼"]
+        m.store.reset()
+        assert not m.store.conn.execute("SELECT 1 FROM event_conflicts_v1").fetchone()
