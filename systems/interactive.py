@@ -195,7 +195,8 @@ class InteractiveMemory:
                  excerpt_ranking: str = "passage", excerpt_limit: int = MAX_EXCERPTS,
                  typed_memory: bool = False, answer_max_tokens: int = 8192,
                  answer_timeout_s: float | None = None, adaptive_retrieval: bool = False,
-                 detailed_events: bool = False, repair_replies: bool = False) -> None:
+                 detailed_events: bool = False, repair_replies: bool = False,
+                 recover_zh_replies: bool = False) -> None:
         from lmem.spaces import validate_space
         if verification_strategy is None:
             verification_strategy = getattr(harness_config, "verification_strategy", DEFAULT_VERIFICATION_STRATEGY)
@@ -209,8 +210,11 @@ class InteractiveMemory:
             raise ValueError(f"excerpt_limit must be an integer from 1 to {max_excerpts}")
         self.excerpt_limit = excerpt_limit
         self.typed_memory = typed_memory
+        if type(recover_zh_replies) is not bool:
+            raise ValueError("recover_zh_replies must be a boolean")
         self.detailed_events = detailed_events
         self.repair_replies = repair_replies
+        self.recover_zh_replies = recover_zh_replies
         self.adaptive_retrieval = adaptive_retrieval
         if derived_only and source_excerpts:
             raise ValueError("Source excerpts require archive storage (derived_only=False)")
@@ -874,6 +878,20 @@ class InteractiveMemory:
         effective_status = (trace["fallback_extract_status"] if trace["degraded_to"] == "fallback"
                             else trace["extract_status"])
 
+        # The optional second pass has no fallback or retry. Only use a healthy
+        # foreground extraction, never a saved conversation or a pinned choice.
+        extra = []
+        if (self.recover_zh_replies and not (self.repair_replies or self.detailed_events or choice)
+                and trace["primary_extract_status"] == "ok" and not trace["degraded_to"]
+                and not (pending or raw_detail.get("history_lookup") or raw_detail.get("update_review_calls"))):
+            from systems.zh_recovery import recover
+            extra, info = recover(self.backend, cfg, session, episodes, atoms, self.sources)
+            if info["reply_recovery_calls"] or "reply_recovery_status" in info:
+                raw_detail.update(info)
+                raw_detail["model_calls"] = raw_detail.get("model_calls", 0) + info["reply_recovery_calls"]
+                atoms_extracted += len(extra)
+                raw_detail["kept_count"] = atoms_extracted
+
         def publish():
             self.sources.require_current(session)
             stats = self.atoms.apply_atoms_with_stats(session, atoms, sources_captured=True,
@@ -882,6 +900,8 @@ class InteractiveMemory:
                                                        semantic_updates=self.semantic_updates)
             if stats.choice_unavailable:
                 pending.clear()
+            if extra:
+                raw_detail["recovered_replies"] = self.atoms.publish_reply_details(session, extra, stats)
             self.sources.defer(session, pending)
             self.sources.finish(session, effective_status)
             if revision:

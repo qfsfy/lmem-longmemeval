@@ -1,0 +1,283 @@
+"""On-demand assistant fields must survive zero retention without bypassing grounding."""
+from dataclasses import replace
+import json
+import re
+
+import pytest
+
+from lmem.llm.client import Completion, MockBackend
+from lmem.memory.schema import Session, Turn
+from lmem.memory.sources import SourceRevisionChanged
+from systems.interactive import InteractiveMemory, LLMChoice
+from systems.zh_recovery import Detail, Details, _field
+
+TEXT = "月台票成人每张18.5元。儿童票每张九元。"
+SOURCE = Session("s", "2026-03-02", [
+    Turn("user", "查一下月台票，不用记这段私人备注。"),
+    Turn("assistant", TEXT),
+    Turn("user", "还得再想一想。"),
+], conversation_id="here")
+PRICE = dict(id=0, name="成人", attribute="单价", value="18.5元", limits=["每张"])
+CHILD = dict(id=1, name="儿童票", attribute="单价", value="九元", limits=["每张"])
+
+
+class Assistant(MockBackend):
+    def __init__(self, rows=(PRICE, CHILD), finish="stop", items=None):
+        self.rows = list(rows)
+        self.finish = finish
+        self.items = items
+        self.requests = []
+        self.interrupt = lambda _: None
+
+    def complete(self, *, schema, **kw):
+        assert kw["task"] == "extract"
+        self.requests.append(kw)
+        self.interrupt(schema)
+        if schema is Details:
+            data = schema(rows=self.rows)
+            return Completion(text=data.model_dump_json(), data=data, finish_reason=self.finish)
+        size = len(re.findall(r" id=T[0-9]+\]", kw["user"]))
+        replies = [
+            dict(turn=i, topic="票种", items=self.items or [t["content"]], quote=t["content"][:3])
+            for i, t in enumerate(kw["extra"]["turns"][-size:]) if t["role"] == "assistant"
+        ]
+        data = schema(atoms=[], replies=replies)
+        return Completion(text=data.model_dump_json(), data=data)
+
+
+def memory(backend, *, on=True, minutes=0, **kw):
+    return InteractiveMemory(LLMChoice("mock"), store_path=":memory:", backend=backend,
+                             source_retention_minutes=minutes, source_recall=False,
+                             recover_zh_replies=on, **kw)
+
+
+@pytest.mark.parametrize("derived_only", [False, True])
+def test_provenance_without_persisting_message(derived_only):
+    backend = Assistant()
+    with memory(backend, derived_only=derived_only) as m:
+        result = m.ingest_session(SOURCE)
+        assert result["atoms_accounted"] == result["atoms_extracted"] == 2
+        assert result["atoms_skipped_source_copy"] == result["input"]["recovered_replies"] == 1
+        assert result["input"]["model_calls"] == len(backend.requests) == 2
+        extra = backend.requests[-1]
+        assert extra["fast_fail"] and extra["max_tokens"] <= 1280 and "extra" not in extra
+        assert json.loads(extra["user"]) == [{"id": 0, "text": "月台票成人每张18.5元"},
+                                              {"id": 1, "text": "儿童票每张九元"}]
+        card, = m.store.all_cards()
+        assert card.assertion_type == "assistant_statement" and card.subject == "assistant"
+        assert card.turn_start == card.turn_end == 1 and not card.event.items
+        assert {"18.5元", "九元"} == {f.value for f in card.event.arguments}
+        assert all("每张" in f.role for f in card.event.arguments)
+        assert all(q not in str(card.to_row()) for q in TEXT.rstrip("。").split("。"))
+        refs = m.sources.reference_locations(card.id)
+        assert len(refs) == 2
+        assert all(ref["role"] == "assistant" and ref["turn_index"] == 1 for ref in refs)
+        assert not m.store.conn.execute("SELECT 1 FROM source_messages WHERE content<>''").fetchone()
+        assert not m.store.conn.execute("SELECT 1 FROM pending_inputs WHERE quote<>''").fetchone()
+        assert TEXT not in str(result)
+
+
+@pytest.mark.parametrize("text", [
+    "This is an individual comparison of two sizes of cabin for our winter break.",
+    "受付時間はこちらのページで確認できます。",
+    "訂單：驗證碼123456，密码不会公开，请妥善保管。",
+    "一号是大包，二号是小包，具体数字在 https://shop.invalid",
+    "1. 北厅需要三十元的订金。2. 东厅需要四十。",
+    "普通票价格是否确定为十五元？",
+    "短语" * 200,
+])
+def test_other_languages_sensitive_lists_questions_and_long_turns_skip(text):
+    backend = Assistant()
+    with memory(backend) as m:
+        m.ingest_session(replace(SOURCE, turns=[Turn("assistant", text)]))
+        assert len(backend.requests) == 1
+
+
+@pytest.mark.parametrize("options", [{"on": False}, {"detailed_events": True}])
+def test_not_implicitly_enabled_or_stacked(options):
+    backend = Assistant()
+    with memory(backend, **options) as m:
+        m.ingest_session(SOURCE)
+        assert len(backend.requests) == 1
+
+
+def test_not_triggered_by_admissible_or_salvaged_digest():
+    for items in [["月台票：两档"], ["月台票：两档", TEXT]]:
+        backend = Assistant(items=items)
+        with memory(backend) as m:
+            m.ingest_session(SOURCE)
+            assert len(backend.requests) == 1
+            assert m.store.all_cards()
+
+
+def test_one_call_for_at_most_three_blocked_turns():
+    backend = Assistant(rows=[])
+    source = replace(SOURCE, turns=[Turn("assistant", TEXT + f"本期批次为{i}。") for i in range(5)])
+    with memory(backend) as m:
+        result = m.ingest_session(source)
+        assert result["input"]["reply_recovery_turns"] == 3
+        assert len(backend.requests) == 2 and not m.store.all_cards()
+
+
+@pytest.mark.parametrize("edits", [
+    dict(id=-1), dict(id=1), dict(id=12), dict(name="儿童票"),
+    dict(value="8.5元"), dict(value="5元"), dict(attribute="每人只要1元"),
+    dict(value="17.5元"), dict(name="候车室"), dict(value="18.5"),
+    dict(limits=["每张", "周五"]), dict(value="每张18.5元", name="每张"), dict(value="成人每张18.5元"),
+    dict(name="儿童票", id=4), dict(value="18.5元", name="未知商家"),
+])
+def test_fabricated_or_incomplete_claim_does_not_land(edits):
+    with memory(Assistant(rows=[dict(PRICE, **edits)])) as m:
+        result = m.ingest_session(SOURCE)
+        assert result["input"]["recovered_replies"] == 0
+        assert not m.store.all_cards()
+
+
+@pytest.mark.parametrize("text,value", [
+    ("预计需要三十五分钟", "五分钟"), ("用时约35分钟", "35分钟"),
+    ("不含餐费二十元", "二十元"), ("报价含税1,500元", "500元"),
+    ("总价22.5万元", "22.5"), ("最低气温为-3℃", "3℃"),
+    ("施工窗口是10:15到11:30", "15"), ("合计费用为28元", "28"),
+    ("初次报价为25至35元", "35元"), ("月卡最高是58元", "58元"),
+    ("上门时间是周四", "四"), ("交货日在3月17日", "17日"),
+    ("面试定在6月20日下午3点", "3点"), ("单价为40元/人", "40元"),
+    ("A店15元，B店50元", "15元，B店50元"),
+])
+def test_whole_quantities_only(text, value):
+    assert _field(Detail(id=0, name="", attribute="内容", value=value, limits=[]), text) is None
+
+
+@pytest.mark.parametrize("failure", ["timeout", "length", "malformed", "budget"])
+def test_recovery_does_not_change_primary_status_or_trigger_fallback(failure, monkeypatch):
+    backend = Assistant(finish="length" if failure == "length" else "stop")
+    if failure == "timeout":
+        def interrupt(schema):
+            if schema is Details:
+                raise TimeoutError(TEXT)
+        backend.interrupt = interrupt
+    elif failure == "malformed":
+        backend.rows = [dict(PRICE, id=True)]
+    elif failure == "budget":
+        monkeypatch.setattr("systems.zh_recovery.remaining_request_budget", lambda _: 0.1)
+    with memory(backend) as m:
+        result = m.ingest_session(SOURCE)
+        assert result["extract_status"] == "ok" and not result["degraded_to"]
+        assert len(backend.requests) == (1 if failure == "budget" else 2)
+        assert not m.store.all_cards() and TEXT not in str(result)
+
+
+@pytest.mark.parametrize("moment", ["before", "during"])
+def test_revalidate_retention_before_both_call_and_publish(moment):
+    backend = Assistant()
+    with memory(backend, minutes=30) as m:
+        def expire(schema):
+            if (schema is Details) == (moment == "during"):
+                with m.store.write_connection():
+                    m.store.conn.execute("UPDATE archive.source_retention SET expires_at=0")
+                m.sources.expire_due()
+        backend.interrupt = expire
+        result = m.ingest_session(SOURCE)
+        assert len(backend.requests) == (2 if moment == "during" else 1)
+        assert not m.store.all_cards()
+        assert result["atoms_extracted"] == result["atoms_accounted"]
+
+
+def test_changed_revision_during_call_cannot_be_published():
+    backend = Assistant()
+    with memory(backend, minutes=30) as m:
+        def interrupt(schema):
+            if schema is Details:
+                m.capture_source_session(replace(SOURCE, turns=[Turn("assistant", "新修订")]))
+        backend.interrupt = interrupt
+        with pytest.raises(SourceRevisionChanged):
+            m.ingest_session(SOURCE)
+        assert not m.store.all_cards()
+
+
+def test_soft_forget_blocks_a_second_extraction_and_purge_blocks_replay():
+    backend = Assistant()
+    with memory(backend, minutes=30) as m:
+        m.ingest_session(SOURCE)
+        card, = m.store.all_cards()
+        m.store.apply_forget("hide", [card.id], [], SOURCE.date)
+        backend.requests.clear()
+        result = m.ingest_session(SOURCE)
+        assert len(backend.requests) == 1 and result["cards_added"] == 0
+        m.sources.purge_session("s", preview=False)
+        assert m.ingest_session(SOURCE)["extract_status"] == "purged"
+        assert len(backend.requests) == 1
+
+
+@pytest.mark.parametrize("minutes", [0, 30, None])
+def test_live_or_expired_replay_never_pays_twice_for_a_stored_reply(minutes):
+    backend = Assistant()
+    with memory(backend, minutes=minutes) as m:
+        assert m.ingest_session(SOURCE)["input"]["recovered_replies"] == 1
+        assert m.ingest_session(SOURCE)["cards_added"] == 0
+        assert len(backend.requests) == 3
+
+
+def test_full_store_does_not_evict_the_existing_fact():
+    backend = Assistant()
+    with memory(backend, capacity=1) as m:
+        m.ingest_session(SOURCE)
+        existing, = m.store.all_cards()
+        other = replace(SOURCE, session_id="second")
+        result = m.ingest_session(other)
+        assert result["cards_evicted"] == result["cards_added"] == 0
+        assert result["atoms_accounted"] == result["atoms_extracted"]
+        assert [c.id for c in m.store.all_cards()] == [existing.id]
+
+
+@pytest.mark.parametrize("text,name,value", [
+    ("甲站收费12元乙站收费18元", "甲站", "18元"),
+    ("果茶和花茶分别是15元和20元", "花茶", "15元"),
+    ("峰谷各收32元，平原各收55元", "峰谷", "55元"),
+    ("中段订票90元，南段订票120元", "南段", "90元"),
+])
+def test_do_not_pair_names_and_prices_from_different_offers(text, name, value):
+    item = Detail(id=0, name=name, attribute="单价", value=value, limits=[])
+    assert _field(item, text) is None
+
+
+def test_foreign_history_is_never_sent_to_the_supplement():
+    backend = Assistant()
+    with memory(backend, minutes=30) as m:
+        old = Session("other", "2026-03-01", [Turn("assistant", "隔壁店的报价每张30元。")],
+                      conversation_id="here")
+        m.capture_source_session(old)
+        m.ingest_session(SOURCE)
+        assert len(backend.requests) == 2
+        assert old.turns[0].content in backend.requests[0]["user"]
+        assert json.loads(backend.requests[-1]["user"]) == [{"id": 0, "text": "月台票成人每张18.5元"},
+                                              {"id": 1, "text": "儿童票每张九元"}]
+
+
+def test_flag_must_be_explicit():
+    with pytest.raises(ValueError, match="recover_zh_replies"):
+        memory(Assistant(), on="false")
+
+
+def test_second_reading_must_not_extend_name_into_verb():
+    text = "青玉售五十元。详细报价和退货方式将在发货当天通过快递通知单告知。"
+    row = dict(id=0, name="青玉售", attribute="单价", value="五十元", limits=[])
+    backend = Assistant(rows=[row], items=["青玉 | 单价=五十元 | " + text.split("。")[1]])
+    with memory(backend) as m:
+        result = m.ingest_session(replace(SOURCE, turns=[Turn("assistant", text)]))
+        assert result["input"]["reply_recovery_calls"] == 1
+        assert result["input"]["recovered_replies"] == 0
+        assert not m.store.all_cards()
+
+
+def test_subsequent_subject_cannot_own_a_preceding_amount():
+    row = Detail(id=0, name="火车", attribute="单价", value="四元", limits=[])
+    for joiner in ("", "、", "，", "。"):
+        assert _field(row, "轮渡四元" + joiner + "火车九元") is None
+
+
+def test_repeated_text_is_not_a_unique_turn_anchor():
+    backend = Assistant()
+    with memory(backend) as m:
+        m.ingest_session(replace(SOURCE, turns=[Turn("assistant", TEXT)] * 2))
+        assert len(backend.requests) == 1
+        assert not m.store.all_cards()

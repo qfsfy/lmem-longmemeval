@@ -1398,6 +1398,30 @@ class AtomStore:
         r = self.add_atom_with_status(a, session)
         return r["card_id"] if r["status"] == "landed" else None
 
+    def publish_reply_details(self, session, extra: list[dict], stats: AtomApplyStats) -> int:
+        """Append verified assistant fields under the primary publish lock, after rules."""
+        limit = self.CAPACITY if self._capacity_override is _DEFAULT_CAPACITY else self._capacity_override
+        room = len(extra) if limit is None else limit - self.store.conn.execute(
+            "SELECT count(*) FROM cards WHERE forget_request_id IS NULL").fetchone()[0]
+        added = 0
+        for atom in extra:
+            if (added >= room or stats.choice_unavailable or not atom.get("source_refs")
+                    or atom.get("assertion_type") != "assistant_statement"
+                    or not self.sources.supports_available(session, atom["source_refs"])):
+                stats.atoms_withdrawn += 1
+                continue
+            status = self.add_atom_with_status(atom, session)["status"]
+            if status == "landed":
+                added += 1
+                stats.atoms_added += 1
+            elif status == "deduped":
+                stats.atoms_deduped += 1
+            elif status == "skipped_source_copy":
+                stats.atoms_skipped_source_copy += 1
+            else:
+                stats.atoms_skipped_tombstone += 1
+        return added
+
     # -------- Forget：容量 × (重要度主导 + 时效/访问加性修正) --------
     def _enforce_capacity(self, today: str) -> int:
         """容量淘汰（既有物理删除兜底路径，非 forget 链路）。
