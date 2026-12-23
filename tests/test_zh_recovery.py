@@ -453,3 +453,116 @@ def test_rejected_price_does_not_discard_an_independent_valid_price():
         assert field.value == "39.6欧元" and field.role == "北场·价格（每人）"
         assert "东场" not in str(card.to_row())
         assert not m.store.conn.execute("SELECT 1 FROM source_messages WHERE content<>''").fetchone()
+
+
+@pytest.mark.parametrize("minutes", [0, 30, None])
+def test_longer_name_owns_its_own_attributes_without_suppressing_explicit_comparison(minutes):
+    text = "观云馆门票每人28元。观云馆东厅门票每人15元。详细规则还可以在售票窗口进一步咨询。"
+    rows = [dict(id=i, name=k, attribute="价格", value=v, limits=["每人"])
+            for i, (k, v) in enumerate([("观云馆", "28元"), ("观云馆东厅", "15元")])]
+    with memory(Assistant(rows=rows), minutes=minutes) as m:
+        m.ingest_session(replace(SOURCE, turns=[Turn("assistant", text)]))
+        query = "观云馆东厅的门票多少钱？"
+        for result in (_packet(m, query, conversation="here")[1], m.search(query), m.recall_for_host(query)):
+            assert "15元" in str(result) and "每人" in str(result) and "28元" not in str(result)
+        for query in ("比较观云馆和观云馆东厅的门票", "观云馆东厅与观云馆哪个便宜？"):
+            hits = str(_packet(m, query)[1])
+            assert "15元" in hits and "28元" in hits
+        original, = [c for c in m.store.all_cards() if c.is_reply_detail]
+        assert len(original.event.arguments) == 2
+
+
+def _detail_card(*names):
+    from lmem.memory.events import Argument, EventFrame
+
+    frame = EventFrame("答复要点", tuple(Argument(k + "·价格（每人）", f"{i + 22}元")
+                                      for i, k in enumerate(names)))
+    return MemoryCard(id="detail", kind="atom", predicate="assistant_reply", subject="assistant",
+                      assertion_type="assistant_statement", atom_kind="reply_detail",
+                      session_id="s1", valid_from="2026-02-05", observed_at="2026-02-05", event=frame,
+                      content="记录 " + frame.render(), value=frame.render())
+
+
+@pytest.mark.parametrize("names,query,expected", [
+    (("花桥", "花桥站", "新花桥站"), "新花桥站", ["24元"]),
+    (("花桥", "花桥站", "新花桥站"), "花桥和新花桥站", ["22元", "24元"]),
+    (("东枫林", "枫林苑"), "东枫林苑", []),
+    (("东枫林", "枫林苑"), "东枫林苑还是东枫林", ["22元"]),
+    (("座位B2", "座位Ｂ２"), "座位B2的价格", []),
+    (("北场", "北场座位B2"), "北场座位Ｂ２多少钱？", ["23元"]),
+    (("B7馆", "B8馆"), "XB7馆多少钱？", []),
+    (("西园", "西园南门"), "西园南门、西园南门", ["23元"]),
+])
+def test_fact_only_store_only_returns_unambiguous_name_spans(names, query, expected):
+    from lmem.memory.store import MemoryStore
+    from systems.retrieval import hybrid_retrieve
+
+    with MemoryStore(":memory:") as store:
+        card = _detail_card(*names)
+        store.add_card(card)
+        hits = hybrid_retrieve(store, None, query, None, read_reply_details=True).reply_details
+        assert [a.value for c in hits for a in c.event.arguments] == expected
+        assert all(c.value == c.event.render() and c.value in c.content for c in hits)
+        assert not hybrid_retrieve(store, None, query, None, conversation_id="here",
+                                   read_reply_details=True).reply_details
+        assert not hybrid_retrieve(store, None, query, None).cards
+        assert store.get(card.id) == card
+
+
+@pytest.mark.parametrize("partial", [
+    "CREATE TABLE source_heads(session_id TEXT)",
+    "INSERT INTO source_storage_mode VALUES(1, 1)",
+    "INSERT INTO source_archive_binding VALUES(1,'missing',1)",
+])
+def test_a_damaged_repository_is_not_a_standalone_export(partial):
+    from lmem.memory.store import MemoryStore
+    from systems.zh_recovery import matched_details
+
+    with MemoryStore(":memory:") as store:
+        card = _detail_card("东岭")
+        store.add_card(card)
+        with store.write_connection():
+            store.conn.execute(partial)
+        assert not matched_details(store, "东岭", [card])
+
+
+def test_overlapping_names_do_not_allow_picking_between_distinct_cards():
+    from lmem.memory.store import MemoryStore
+    from systems.zh_recovery import matched_details
+
+    with MemoryStore(":memory:") as store:
+        cards = [_detail_card("云山"), replace(_detail_card("云山民宿"), id="another")]
+        for card in cards:
+            store.add_card(card)
+        assert not matched_details(store, "云山民宿", cards)
+
+
+@pytest.mark.parametrize("minutes", [0, 30, None])
+def test_rechecking_a_stale_candidate_requires_only_provenance_and_forget_metadata(minutes):
+    import sqlite3
+
+    from systems.zh_recovery import matched_details
+
+    def deny_text(op, table, column, database, trigger):
+        if op == sqlite3.SQLITE_READ and (database == "archive" or table in {"source_messages", "pending_inputs"}):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    with memory(Assistant(), minutes=minutes) as m:
+        m.ingest_session(SOURCE)
+        card, = m.store.all_cards()
+
+        def visible():
+            m.store.conn.set_authorizer(deny_text)
+            try:
+                return matched_details(m.store, "儿童票", [card], "here")
+            finally:
+                m.store.conn.set_authorizer(None)
+
+        assert visible()
+        m.store.apply_forget("hide", [card.id], [], "2026-03-08")
+        assert not visible()
+        m.store.restore_forget_cards("hide")
+        assert visible()
+        m.sources.purge_session("s", preview=False)
+        assert not visible()

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import replace
+from heapq import merge
 import json
 import re
 from typing import NamedTuple
@@ -253,18 +254,59 @@ def _current_fact(conn, card, conversation):
         " WHERE h.session_id=?", (card.id, card.turn_start, card.session_id)).fetchone()
     if not row:
         # A fact-only export contains no source repository or conversation labels.
-        return not conversation and not conn.execute("SELECT 1 FROM source_revisions LIMIT 1").fetchone()
+        return not conversation and not conn.execute(
+            "SELECT 1 FROM source_revisions UNION ALL SELECT 1 FROM source_heads UNION ALL SELECT 1 FROM source_spans"
+            " UNION ALL SELECT 1 FROM memory_evidence UNION ALL SELECT 1 FROM source_forget_barriers LIMIT 1"
+        ).fetchone()
     return bool(row[1] and (not conversation or row[0] == conversation))
 
 
-def _mentions(question, name):
-    name = unicodedata.normalize("NFKC", name).casefold().strip()
+def _verified_matches(conn, matches, conversation):
+    """A standalone MemoryStore has no source tables. A partial repository is not an export."""
+    found = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN"
+        " ('source_revisions','source_heads','source_spans','memory_evidence','source_forget_barriers')"
+    ).fetchone()[0]
+    if found == 5:
+        return [(c, fields) for c, fields in matches if _current_fact(conn, c, conversation)]
+    if found or conversation or conn.execute(
+            "SELECT 1 FROM source_storage_mode UNION ALL SELECT 1 FROM source_archive_binding LIMIT 1"
+    ).fetchone():
+        return []
+    return matches
+
+
+def _name_spans(question, original):
+    name = unicodedata.normalize("NFKC", original).casefold().strip()
     if (len(name) < 2 or name in {"这里", "那里", "这个", "那个", "用户", "我们", "你们", "目前", "建议"}
             or not any(c.isalpha() for c in name)):
-        return False
-    # Keep punctuation and identifier boundaries. Do not join two words to
-    # manufacture a matching name.
-    return bool(re.search(r"(?<![a-z0-9])" + re.escape(name) + r"(?![a-z0-9])", question))
+        return
+    # Keep punctuation and identifier boundaries. Negative ends make the
+    # longest match at a shared start sort first.
+    for match in re.finditer(r"(?<![a-z0-9])(?=" + re.escape(name) + r"(?![a-z0-9]))", question):
+        yield match.start(), -(match.start() + len(name)), original
+
+
+def _explicit_names(question, names):
+    """A contained spelling counts only when mentioned independently elsewhere."""
+    if len(names) <= 1:
+        return names
+    chosen = set()
+    start = end = -1
+    winner = None
+    for left, negative_end, name in merge(*(_name_spans(question, item) for item in names)):
+        right = -negative_end
+        if left >= end:
+            if winner:
+                chosen.add(winner)
+            start, end, winner = left, right, name
+        elif right > end or (left == start and right == end):
+            # Crossing matches or two names with the same normalized
+            # spelling have no unique outer name. Skip this overlap only.
+            end, winner = max(end, right), None
+    if winner:
+        chosen.add(winner)
+    return chosen
 
 
 def matched_details(store, question, cards, conversation=""):
@@ -280,17 +322,21 @@ def matched_details(store, question, cards, conversation=""):
         for arg in frame.arguments:
             label = arg.role.partition("（")[0]
             name, sep, _ = label.rpartition("·")
-            if sep and _mentions(normalized, name):
-                keep.append(arg)
+            if sep and next(_name_spans(normalized, name), None):
+                keep.append((name, arg))
         if keep:
-            matches.append((card, replace(frame, arguments=tuple(keep))))
+            matches.append((card, keep))
     if not matches:
         return []
     with store.read_snapshot():
-        matches = [(c, frame) for c, frame in matches if _current_fact(store.conn, c, conversation)]
+        matches = _verified_matches(store.conn, matches, conversation)
     if len(matches) != 1:
         return []
-    card, view = matches[0]
+    card, fields = matches[0]
+    explicit = _explicit_names(normalized, {name for name, _ in fields})
+    if not explicit:
+        return []
+    view = replace(card.event, arguments=tuple(arg for name, arg in fields if name in explicit))
     value = view.render()
     return [replace(card, value=value, event=view, content=card.content.replace(card.value, value))]
 
