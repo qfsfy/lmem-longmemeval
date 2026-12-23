@@ -298,3 +298,29 @@ def test_parallel_history_distinguishes_simulation_from_the_unchanged_model_repl
     assert after["all_views_matched"] == 288 and after["marked"] == after["parallel_views"]
     assert experiment["unchanged_views"] == 180
     assert experiment["replay"] == data["runtime_replay"]["checks"]["jointverify"]["matching"]
+
+
+def test_name_resolution_keeps_independently_mentioned_names_and_bilingual_requests(data):
+    check = data["name_check"]
+    before, after = check["before"], check["after"]
+    for row in (before, after):
+        kinds = ("single", "both", "cross", "missing")
+        assert sum(row[k] for k in kinds) == row["cases"] == 2160
+        assert sum(row[k + "_pass"] for k in kinds) == row["exact"]
+        assert not row["missing_wanted"]
+    assert before["exact"] + before["unrelated"] == after["exact"] == after["cases"]
+    assert before["unrelated"] > 0 and not after["unrelated"]
+    assert check["replay"] == {k: v["matching"] for k, v in data["runtime_replay"]["checks"].items()}
+
+
+def test_literal_coverage_uses_only_answerable_questions_and_reports_dropped_matches(data):
+    groups = data["name_check"]["delivery"]
+    for name in ("cross", "unseen"):
+        g = groups[name]
+        assert g["questions"] == g["same_normal"] == g["same_candidates"] == 3 * g["worlds"]
+        assert g["questions"] == g["valid"] + g.get("unanswerable", 0)
+        assert g["gain"] <= g["extra_hit"] <= g["visible"] <= g["has_extra"] == g["with_data"] * 3
+        assert g["mentioned"] + g["gain"] - g["lost"] == g["after"]
+        assert g["after"] <= g["with_all_extras"] <= g["all_stored"] <= g["valid"]
+    totals = {k: sum(g[k] for g in groups.values()) for k in ("valid", "mentioned", "after", "lost")}
+    assert totals == {"valid": 206, "mentioned": 167, "after": 170, "lost": 0}

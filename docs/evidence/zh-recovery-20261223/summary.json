@@ -1285,6 +1285,153 @@
       }
     }
   },
+  "name_check": {
+    "after": {
+      "both": 480,
+      "both_pass": 480,
+      "cases": 2160,
+      "cross": 480,
+      "cross_pass": 480,
+      "exact": 2160,
+      "missing": 240,
+      "missing_pass": 240,
+      "missing_wanted": 0,
+      "single": 960,
+      "single_pass": 960,
+      "unrelated": 0
+    },
+    "before": {
+      "both": 480,
+      "both_pass": 0,
+      "cases": 2160,
+      "cross": 480,
+      "cross_pass": 0,
+      "exact": 480,
+      "missing": 240,
+      "missing_pass": 240,
+      "missing_wanted": 0,
+      "single": 960,
+      "single_pass": 240,
+      "unrelated": 1680
+    },
+    "commit": "4189eb03441f8bafd741d0f2ba379cde8ffb24d7",
+    "delivery": {
+      "cross": {
+        "after": 131,
+        "all_stored": 134,
+        "extra_cards": 15,
+        "extra_hit": 2,
+        "gain": 2,
+        "has_extra": 36,
+        "lost": 0,
+        "mentioned": 129,
+        "questions": 144,
+        "same_candidates": 144,
+        "same_normal": 144,
+        "valid": 144,
+        "visible": 4,
+        "with_all_extras": 132,
+        "with_data": 12,
+        "worlds": 48
+      },
+      "unseen": {
+        "after": 39,
+        "all_stored": 45,
+        "extra_cards": 2,
+        "extra_hit": 1,
+        "gain": 1,
+        "has_extra": 6,
+        "lost": 0,
+        "mentioned": 38,
+        "questions": 72,
+        "same_candidates": 72,
+        "same_normal": 72,
+        "unanswerable": 10,
+        "valid": 62,
+        "visible": 1,
+        "with_all_extras": 41,
+        "with_data": 2,
+        "worlds": 24
+      }
+    },
+    "freeze": "221838eb706aca24b0ad313bdb3c841a19a0ba6fc1a1a7345f4624b14a373bea",
+    "gate": "70ec155ce6531a302c19d8075cec651bd9526d7cfdf1530c072ad108bd4454be",
+    "replay": {
+      "defaultverify": {
+        "en": {
+          "card_appearances": 15366,
+          "final_appearances": 12968,
+          "same_packets": 500,
+          "source_remaining": 0,
+          "uncached": 0,
+          "write_requests": 2219,
+          "writes": 948
+        },
+        "zh": {
+          "card_appearances": 14612,
+          "final_appearances": 9306,
+          "same_packets": 330,
+          "source_remaining": 0,
+          "uncached": 0,
+          "write_requests": 501,
+          "writes": 499
+        }
+      },
+      "finalarm": {
+        "en": {
+          "card_appearances": 15366,
+          "final_appearances": 12968,
+          "same_packets": 500,
+          "source_remaining": 0,
+          "uncached": 0,
+          "write_requests": 2219,
+          "writes": 948
+        },
+        "zh": {
+          "card_appearances": 14695,
+          "final_appearances": 9310,
+          "same_packets": 330,
+          "source_remaining": 0,
+          "uncached": 0,
+          "write_requests": 577,
+          "writes": 499
+        }
+      },
+      "jointverify": {
+        "en": {
+          "card_appearances": 15366,
+          "final_appearances": 12968,
+          "same_packets": 500,
+          "source_remaining": 0,
+          "uncached": 0,
+          "write_requests": 2219,
+          "writes": 948
+        },
+        "zh": {
+          "card_appearances": 14695,
+          "final_appearances": 9310,
+          "same_packets": 330,
+          "source_remaining": 0,
+          "uncached": 0,
+          "write_requests": 577,
+          "writes": 499
+        }
+      },
+      "strictverify": {
+        "en": {
+          "kept": 15355,
+          "same_packets": 500,
+          "uncached": 0
+        },
+        "zh": {
+          "kept": 14589,
+          "same_packets": 330,
+          "uncached": 0
+        }
+      }
+    },
+    "tree": "2791025b728bd7c9440febbf42a4cc2bc76df5914ae081b19e41ecf2a3d8bb3c"
+  },
   "parallel_history": {
     "after": {
       "all_views_matched": 288,
