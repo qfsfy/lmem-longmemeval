@@ -889,7 +889,8 @@ class InteractiveMemory:
         extra = []
         if (self.recover_zh_replies and not (self.repair_replies or self.detailed_events or choice)
                 and trace["primary_extract_status"] == "ok" and not trace["degraded_to"]
-                and not (pending or raw_detail.get("history_lookup") or raw_detail.get("update_review_calls"))):
+                and not (pending or raw_detail.get("history_lookup") or raw_detail.get("update_review_calls"))
+                and self.atoms.reply_detail_room()):
             from systems.zh_recovery import recover
             extra, info = recover(self.backend, cfg, session, episodes, atoms, self.sources)
             if info["reply_recovery_calls"] or "reply_recovery_status" in info:

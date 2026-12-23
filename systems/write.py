@@ -1185,6 +1185,10 @@ class AtomStore:
                    and predicate in UPDATE_PREDICATES
                    else self.store.active_at(day))
         for old in options:
+            # A later, independently grounded primary must survive when the
+            # optional detail channel is disabled. Keep its provenance separate.
+            if old.is_reply_detail != bool(a.get("_reply_detail")):
+                continue
             if (old.forgotten or old.subject != a.get("subject", "user") or old.scope != a.get("scope", "personal")
                     or old.assertion_type != a.get("assertion_type", "fact")
                     or old.condition != a.get("condition", "")):
@@ -1401,11 +1405,18 @@ class AtomStore:
         r = self.add_atom_with_status(a, session)
         return r["card_id"] if r["status"] == "landed" else None
 
+    def reply_detail_room(self, requested: int = 1) -> int:
+        """Check before paying for recovery and again under the publication lock."""
+        limit = self.CAPACITY if self._capacity_override is _DEFAULT_CAPACITY else self._capacity_override
+        if limit is None:
+            return requested
+        with self.store.read_snapshot():
+            count = self.store.conn.execute("SELECT count(*) FROM cards WHERE forget_request_id IS NULL").fetchone()[0]
+        return min(requested, max(0, limit - count))
+
     def publish_reply_details(self, session, extra: list[dict], stats: AtomApplyStats) -> int:
         """Append verified assistant fields under the primary publish lock, after rules."""
-        limit = self.CAPACITY if self._capacity_override is _DEFAULT_CAPACITY else self._capacity_override
-        room = len(extra) if limit is None else limit - self.store.conn.execute(
-            "SELECT count(*) FROM cards WHERE forget_request_id IS NULL").fetchone()[0]
+        room = self.reply_detail_room(len(extra))
         added = 0
         for atom in extra:
             if (added >= room or stats.choice_unavailable or not atom.get("source_refs")
@@ -1455,7 +1466,9 @@ class AtomStore:
             # 加性混合：重要度始终占主导（乘法形式在 acc=0 时会坍缩为 0）
             return imp * (0.7 * recency + 0.3 * access)
 
-        ranked = sorted(cards, key=evict_score)
+        # Spare capacity is temporary. On a later write, reclaim details
+        # before applying the existing eviction policy to ordinary cards.
+        ranked = sorted(cards, key=lambda c: (not c.is_reply_detail, evict_score(c)))
         doomed = ranked[: len(cards) - limit]
 
         def _purge() -> int:

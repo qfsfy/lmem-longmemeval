@@ -242,8 +242,43 @@ def test_full_store_does_not_evict_the_existing_fact():
         other = replace(SOURCE, session_id="second")
         result = m.ingest_session(other)
         assert result["cards_evicted"] == result["cards_added"] == 0
+        assert result["input"].get("reply_recovery_calls", 0) == 0
+        assert len(backend.requests) == 3
         assert result["atoms_accounted"] == result["atoms_extracted"]
         assert [c.id for c in m.store.all_cards()] == [existing.id]
+
+
+@pytest.mark.parametrize("keep_recovery", [True, False])
+def test_later_primary_facts_take_capacity_back_from_details(keep_recovery):
+    with memory(Assistant(), capacity=1) as m:
+        m.ingest_session(SOURCE)
+        detail, = m.store.all_cards()
+        assert detail.is_reply_detail
+        m.recover_zh_replies = keep_recovery
+        m.store.touch([detail.id], "2026-03-03")
+        later = Session("later", "2026-03-03", [Turn("user", "我平时比较喜欢泡红茶喝。")])
+        claim = dict(kind="preference", predicate="tea", subject="user", object="红茶",
+                     importance=0.15, date="", scope="personal")
+        outcome = m.atoms.add_atom_with_status(claim, later)
+        kept, = m.store.all_cards()
+        assert outcome["cards_evicted"] == 1
+        assert kept.value == "红茶" and not kept.is_reply_detail
+
+
+def test_primary_fact_cannot_be_deduplicated_into_a_hidden_detail():
+    with memory(Assistant(), capacity=1) as m:
+        m.ingest_session(SOURCE)
+        detail, = m.store.all_cards()
+        claim = dict(kind="event", predicate=detail.predicate, subject="assistant",
+                     assertion_type="assistant_statement", object=detail.value, _event=detail.event.as_dict(),
+                     importance=0.8, date="", scope=detail.scope, turn_start=1, turn_end=1)
+        m.recover_zh_replies = False
+        first = m.atoms.add_atom_with_status(claim, SOURCE)
+        primary, = m.store.all_cards()
+        assert not primary.is_reply_detail and primary.value == detail.value
+        assert first["card_id"] == primary.id
+        assert m.atoms.add_atom_with_status(claim, SOURCE)["status"] == "deduped"
+        assert "九元" in str(m.search("儿童票"))
 
 
 def _packet(m, text, *, conversation=""):
