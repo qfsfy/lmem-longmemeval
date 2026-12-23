@@ -1387,6 +1387,8 @@ class InteractiveMemory:
             options["exclude_forgotten"] = True
         reference = numbered_reference(question, host=for_host,
                                        scoped_history=bool(conversation_id and (as_of or valid_at or known_at)))
+        if self.recover_zh_replies and not reference:
+            options.update(read_reply_details=True, conversation_id=conversation_id)
         ev = hybrid_retrieve(self.store, self._ready_index(), question, as_of,
                              valid_at=valid_at, known_at=known_at,
                              include_visible_ids=excerpts_enabled or bool(reference), **options)
@@ -1421,7 +1423,9 @@ class InteractiveMemory:
         if not excerpts and (not cards or (bm25_top < ZERO_SIGNAL_BM25
                              and (self.index is None or cos_top < 0.35)
                              and not (ev.lexical_hits and direct_fact_hit(question, cards)))):
-            return ev, None, meta
+            if not ev.reply_details:
+                return ev, None, meta
+            cards = []
 
         cards = dedupe_atoms(cards, info["qtype"] in ("temporal_reasoning",
                                                        "knowledge_update"))
@@ -1443,6 +1447,11 @@ class InteractiveMemory:
         if self.adaptive_retrieval:
             cards, routing = plan_evidence(cards, question, info, self.evidence_tokens)
             meta.update(routing)
+        # Supplemental evidence uses only the remaining room. It never enters
+        # RRF, list binding, profile padding, or the next write's antecedents.
+        if ev.reply_details:
+            cards = [*cards, *ev.reply_details]
+            ev.cards = [*ev.cards, *ev.reply_details]
         cards, budget_meta = budget_evidence(cards, question, max_tokens=self.evidence_tokens)
         if compare_replies:
             # A comparison cannot be answered from one surviving side. Account
@@ -1896,14 +1905,20 @@ class InteractiveMemory:
                                                   known_at=known_at or as_of)
             if excerpts_enabled:
                 pool = [c for c in pool if not c.forgotten]
-            cards = self.store.rank_lexical(query, candidate_k, {c.id: c for c in pool})
         else:
             pool = self.store.candidate_cards(visibility)
             if self.event_history is not None and not include_invalid:
                 pool = self.event_history.project(pool)
-                cards = self.store.rank_lexical(query, candidate_k, {c.id: c for c in pool})
-            else:
-                cards = self.store.search(query, k=candidate_k, visibility=visibility, apply_decay=False)
+        details = [c for c in pool if c.is_reply_detail] if not include_invalid else []
+        if details:
+            pool = [c for c in pool if not c.is_reply_detail]
+            if self.recover_zh_replies:
+                from systems.zh_recovery import matched_details
+                pool.extend(matched_details(self.store, query, details, conversation_id))
+        if as_of or valid_at or known_at or details or self.event_history is not None and not include_invalid:
+            cards = self.store.rank_lexical(query, candidate_k, {c.id: c for c in pool})
+        else:
+            cards = self.store.search(query, k=candidate_k, visibility=visibility, apply_decay=False)
         allowed = {c.id for c in pool}
         by_id = {c.id: (c, s) for c, s in cards}
         scores: dict[str, float] = {c.id: 1.0 / (60 + r + 1)

@@ -6,7 +6,8 @@ import re
 import pytest
 
 from lmem.llm.client import Completion, MockBackend
-from lmem.memory.schema import Session, Turn
+from lmem.memory.fact_context import recent_facts
+from lmem.memory.schema import MemoryCard, Session, Turn
 from lmem.memory.sources import SourceRevisionChanged
 from systems.interactive import InteractiveMemory, LLMChoice
 from systems.zh_recovery import Detail, Details, _field
@@ -243,6 +244,78 @@ def test_full_store_does_not_evict_the_existing_fact():
         assert result["cards_evicted"] == result["cards_added"] == 0
         assert result["atoms_accounted"] == result["atoms_extracted"]
         assert [c.id for c in m.store.all_cards()] == [existing.id]
+
+
+def _packet(m, text, *, conversation=""):
+    ev, selected, _ = m._select_answer_evidence(text, None, None, None, False,
+                                               conversation_id=conversation)
+    return ev, selected or []
+
+
+@pytest.mark.parametrize("minutes", [0, 30, None])
+def test_only_named_details_are_visible_to_the_reader(minutes):
+    with memory(Assistant(), minutes=minutes) as m:
+        m.ingest_session(SOURCE)
+        card, = m.store.all_cards()
+        assert card.is_reply_detail
+        assert not recent_facts(m.store, Session("next", "2026-03-03", [Turn("user", "第二个呢？")],
+                                                conversation_id="here"))
+        assert not m.recall_for_host("你上次给过哪些时间安排？")
+        assert not _packet(m, "儿童票的价格", conversation="another")[1]
+        assert not _packet(m, "你刚才说的第二个儿童票选项呢？", conversation="here")[1]
+        ev, hits = _packet(m, "儿童票的价格", conversation="here")
+        assert len(ev.reply_details) == len(hits) == 1
+        assert hits[0].id == card.id and hits[0].value == hits[0].event.render()
+        for text in (hits[0].content, str(m.recall_for_host("儿童票每张多少钱")), str(m.search("儿童票"))):
+            assert "九元" in text and "每张" in text and "18.5元" not in text
+        assert m.store.get(card.id) == replace(card, retrieval_count=card.retrieval_count + 1)
+        assert not m.search("儿童票", valid_at="2026-02-01", known_at="2026-02-01")
+        m.store.apply_forget("redact", [card.id], [], "2026-03-08")
+        assert not m.search("儿童票") and not m.recall_for_host("儿童票")
+
+
+def test_revised_turn_cannot_be_recalled_by_the_old_name():
+    with memory(Assistant()) as m:
+        m.ingest_session(SOURCE)
+        assert m.recall_for_host("儿童票")
+        changed = replace(SOURCE, turns=[Turn("user", "新的问题"), Turn("assistant", "新的回复。")])
+        m.capture_source_session(changed)
+        assert not m.recall_for_host("儿童票")
+        assert not m.search("儿童票")
+
+
+def test_supplements_cannot_change_ordinary_ranking_or_steal_its_budget():
+    with memory(Assistant()) as m:
+        for n, value in enumerate(["城北有家儿童票务站", "儿童剧演出时间为周二", "票价表本周更新", "公交卡"]):
+            m.store.add_card(MemoryCard(kind="atom", id=f"c{n}", content=value, value=value,
+                                        predicate="notes", session_id=f"x{n}", valid_from="2026-03-02",
+                                        observed_at="2026-03-02"))
+        def snapshot():
+            out = []
+            for query in ("成人展览票价", "儿童票的价格", "儿童剧的时间"):
+                ev, cs = _packet(m, query)
+                out.append((ev.bm25_top, [c.id for c in ev.cards if not c.is_reply_detail],
+                            [c.content for c in cs if not c.is_reply_detail]))
+            return out
+        before = snapshot()
+        m.ingest_session(SOURCE)
+        assert before == snapshot()
+        assert _packet(m, "儿童票的价格")[1][-1].is_reply_detail
+        m.evidence_tokens = 80
+        assert not any(c.is_reply_detail for c in _packet(m, "儿童票的价格")[1])
+
+
+def test_disabled_reopen_does_not_replay_supplements(tmp_path):
+    path = str(tmp_path / "isolated.sqlite3")
+    with InteractiveMemory(LLMChoice("mock"), backend=Assistant(), store_path=path,
+                           recover_zh_replies=True, source_retention_minutes=0) as m:
+        m.ingest_session(SOURCE)
+        assert m.recall_for_host("儿童票")
+    with InteractiveMemory(LLMChoice("mock"), backend=Assistant(), store_path=path,
+                           source_retention_minutes=0) as m:
+        assert not m.recall_for_host("儿童票")
+        assert not m.search("儿童票")
+        assert m.search("儿童票", include_invalid=True)
 
 
 @pytest.mark.parametrize("text,name,value", [

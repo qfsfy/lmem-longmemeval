@@ -6,6 +6,7 @@ option positions, inferred dates, or updates to a user's state in this pass.
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import replace
 import json
 import re
 from typing import NamedTuple
@@ -191,6 +192,59 @@ def _field(row, text):
 
 def _fold(value):
     return "".join(c for c in unicodedata.normalize("NFKC", value).casefold() if c.isalnum())
+
+
+def _current_fact(conn, card, conversation):
+    """Check surviving message identifiers only. Never load an archived message."""
+    row = conn.execute(
+        "SELECT r.conversation_id, EXISTS ("
+        " SELECT 1 FROM memory_evidence e JOIN source_spans s USING(source_id)"
+        " WHERE e.card_id=? AND s.message_id=json_extract(r.message_ids,'$['||?||']')"
+        " AND NOT EXISTS (SELECT 1 FROM source_forget_barriers b WHERE b.message_id=s.message_id))"
+        " FROM source_heads h JOIN source_revisions r USING(session_id,revision_id)"
+        " WHERE h.session_id=?", (card.id, card.turn_start, card.session_id)).fetchone()
+    if not row:
+        # A fact-only export contains no source repository or conversation labels.
+        return not conversation and not conn.execute("SELECT 1 FROM source_revisions LIMIT 1").fetchone()
+    return bool(row[1] and (not conversation or row[0] == conversation))
+
+
+def _mentions(question, name):
+    name = unicodedata.normalize("NFKC", name).casefold().strip()
+    if (len(name) < 2 or name in {"这里", "那里", "这个", "那个", "用户", "我们", "你们", "目前", "建议"}
+            or not any(c.isalpha() for c in name)):
+        return False
+    # Keep punctuation and identifier boundaries. Do not join two words to
+    # manufacture a matching name.
+    return bool(re.search(r"(?<![a-z0-9])" + re.escape(name) + r"(?![a-z0-9])", question))
+
+
+def matched_details(store, question, cards, conversation=""):
+    """Supplement one unambiguous named object, preserving full attributes and conditions."""
+    normalized = unicodedata.normalize("NFKC", question).casefold()
+    matches = []
+    for card in cards:
+        frame = card.event
+        if (not card.is_reply_detail or card.forgotten or not frame or frame.items
+                or frame.render() != card.value or card.content.count(card.value) != 1):
+            continue
+        keep = []
+        for arg in frame.arguments:
+            label = arg.role.partition("（")[0]
+            name, sep, _ = label.rpartition("·")
+            if sep and _mentions(normalized, name):
+                keep.append(arg)
+        if keep:
+            matches.append((card, replace(frame, arguments=tuple(keep))))
+    if not matches:
+        return []
+    with store.read_snapshot():
+        matches = [(c, frame) for c, frame in matches if _current_fact(store.conn, c, conversation)]
+    if len(matches) != 1:
+        return []
+    card, view = matches[0]
+    value = view.render()
+    return [replace(card, value=value, event=view, content=card.content.replace(card.value, value))]
 
 
 def _statements(session, targets):

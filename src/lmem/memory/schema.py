@@ -232,6 +232,11 @@ class MemoryCard:
         return self.assertion_type == "assistant_statement" or (
             self.kind in {"note", "source_excerpt"} and self.subject == "assistant")
 
+    @property
+    def is_reply_detail(self) -> bool:
+        """Supplementary write-time facts do not participate in later extraction."""
+        return self.atom_kind == "reply_detail" and self.is_assistant_statement
+
     # ------------------------------------------------------------ 状态派生
     @property
     def forgotten(self) -> bool:

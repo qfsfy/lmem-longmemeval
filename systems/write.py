@@ -1230,6 +1230,8 @@ class AtomStore:
                                                   if r.get("evidence_kind") != "antecedent"])
             return {"status": "deduped", "card_id": hit.id}
         card = atom_to_card(a, session)
+        if a.get("_reply_detail") and card.is_assistant_statement:
+            card.atom_kind = "reply_detail"
         if corrections:
             self._inherit_corrected_interval(card, corrections)
 
@@ -1411,7 +1413,7 @@ class AtomStore:
                     or not self.sources.supports_available(session, atom["source_refs"])):
                 stats.atoms_withdrawn += 1
                 continue
-            status = self.add_atom_with_status(atom, session)["status"]
+            status = self.add_atom_with_status(dict(atom, _reply_detail=True), session)["status"]
             if status == "landed":
                 added += 1
                 stats.atoms_added += 1
