@@ -78,6 +78,39 @@ def test_operator_choices_are_not_user_revisions():
     assert result["previous_user"] == result["previous_system_only"] == result["unmatched"] == 1
 
 
+def _mention_pair(user=(), reply=(), *, select=False, target="", other=()):
+    def mention(name):
+        return ("Inform", "甲", "名称", name)
+
+    return [
+        {"role": "usr", "dialog_act": [*map(mention, user)] + (
+            [("Select", "乙", "源领域", "甲")] if select else [])},
+        {"role": "sys", "dialog_act": [*(("Recommend", "甲", "名称", n) for n in reply),
+                                       *(("Inform", "丙", "名称", n) for n in other)],
+         "sys_state_init": {"乙": {"周边甲": target}}, "sys_state": {"乙": {"周边甲": "discard"}}},
+    ]
+
+
+def test_select_uses_only_earlier_act_values_in_the_referenced_domain():
+    first = _mention_pair(["东桥"], ["南亭"], other=["白河"])
+    second = _mention_pair(["东桥"], ["西巷"], select=True, target="南亭")
+    third = _mention_pair(select=True, target="东桥")
+    last = _mention_pair(select=True)
+    records = [{"messages": first + second + third + last}, {"messages": third}]
+    result = audit.select_probe(records)
+    assert result == {"select": 4, "labeled": 3, "no_target": 1,
+                      "user_to_both": {"different/match": 1, "match/different": 1, "absent/absent": 1}}
+    assert "东桥" not in str(result)
+
+
+@pytest.mark.parametrize("alternatives,expected", [
+    (["Ａ", "a"], "match"), (["Ａ", "b"], "absent"), (["b", "Ａ"], "absent"),
+])
+def test_select_does_not_reuse_an_older_name_on_ambiguity(alternatives, expected):
+    messages = _mention_pair(["a"], alternatives) + _mention_pair(select=True, target="A")
+    assert audit.select_probe([{"messages": messages}])["user_to_both"] == {"match/" + expected: 1}
+
+
 def test_rejects_unknown_archives_and_bad_turns(tmp_path):
     path = tmp_path / "val.zip"
     path.write_bytes(b"other")

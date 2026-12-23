@@ -22,7 +22,10 @@ if __name__ == "__main__":
 
 from lmem.memory.schema import UPDATE_PREDICATES, canonical_predicate
 
-CROSSWOZ_SHA256 = "b2b717990f6f0a1c98daaf5dc465e61d42f7de69c0d31e88e674275b1f34c94c"
+CROSSWOZ_ARCHIVES = {
+    "b2b717990f6f0a1c98daaf5dc465e61d42f7de69c0d31e88e674275b1f34c94c": "val.json",
+    "e57703894995211bba8638f130dc7df81e8992b71f3c05c10022ad23d6ca5310": "test.json",
+}
 
 
 def _normalize(value):
@@ -83,12 +86,59 @@ def audit_crosswoz(dialogues):
     return dict(count)
 
 
+def _remember_names(names, acts):
+    """A tied last mention blocks older choices. Do not choose by list order."""
+    batch = {}
+    for act, domain, slot, value in acts:
+        if act in {"Inform", "Recommend"} and slot == "名称" and _normalize(value):
+            batch.setdefault(domain, set()).add(_normalize(value))
+    for domain, values in batch.items():
+        names[domain] = next(iter(values)) if len(values) == 1 else None
+
+
+def select_probe(dialogues):
+    """CrossWOZ Select supplies the two domains, never the location's name.
+
+    Input is an oracle sequence of dialogue acts, not model extraction.
+    Store only names from *completed* turns. Score against the next initial
+    query, never the operator's relaxed query or its selected results.
+    """
+    counts = Counter()
+    transitions = Counter()
+    for dialogue in dialogues:
+        user_only, either = {}, {}
+        messages = dialogue["messages"]
+        for user, peer in zip(messages[::2], messages[1::2], strict=True):
+            if (user["role"], peer["role"]) != ("usr", "sys"):
+                raise ValueError("Invalid pair")
+            for act, domain, slot, source in user["dialog_act"]:
+                if act != "Select":
+                    continue
+                if slot != "源领域":
+                    raise ValueError("Unknown Select format")
+                pair = (user_only.get(source), either.get(source))
+                counts["select"] += 1
+                target = _normalize(peer["sys_state_init"].get(domain, {}).get("周边" + source, ""))
+                if not target:
+                    counts["no_target"] += 1
+                    continue
+                counts["labeled"] += 1
+                outcomes = ["absent" if not x else "match" if x == target else "different" for x in pair]
+                transitions["/".join(outcomes)] += 1
+            _remember_names(user_only, user["dialog_act"])
+            _remember_names(either, user["dialog_act"])
+            _remember_names(either, peer["dialog_act"])
+    return {**counts, "user_to_both": dict(transitions)}
+
+
 def crosswoz(path):
     raw = path.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != CROSSWOZ_SHA256:
-        raise ValueError("Unrecognized validation archive")
+    member = CROSSWOZ_ARCHIVES.get(hashlib.sha256(raw).hexdigest())
+    if not member:
+        raise ValueError("Unrecognized CrossWOZ archive")
     with ZipFile(BytesIO(raw)) as source:
-        return audit_crosswoz(json.loads(source.read("val.json")).values())
+        dialogues = json.loads(source.read(member)).values()
+        return {"split": member, **audit_crosswoz(dialogues), "selection": select_probe(dialogues)}
 
 
 def _snapshots(folder):
@@ -229,7 +279,7 @@ SCENARIOS = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--crosswoz", type=Path, help="Pinned CrossWOZ val.json.zip")
+    source.add_argument("--crosswoz", type=Path, help="Pinned CrossWOZ val.json.zip or test.json.zip")
     source.add_argument("--sessions", type=Path, help="A frozen write/sessions directory")
     source.add_argument("--control", action="store_true", help="Replay scripted extractions offline")
     args = parser.parse_args()
