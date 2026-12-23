@@ -384,3 +384,43 @@ def test_unresolved_evidence_is_persistent_and_reset_removes_it(tmp_path):
         assert values(m, 8) == ["北楼"]
         m.store.reset()
         assert not m.store.conn.execute("SELECT 1 FROM event_conflicts_v1").fetchone()
+
+
+@pytest.mark.parametrize("focus,role,old,new", [
+    ("石桥站", "票价", "15.6元", "17.3元"), ("夜航车", "班次", "A719", "D213"),
+    ("岩岸", "优惠幅度", "13%", "21%"), ("长廊", "开放日", "周三", "周日"),
+    ("书房", "活动时长", "28分钟", "19分钟"), ("驻点", "人数", "65人", "46人"),
+])
+@pytest.mark.parametrize("mode", ["change", "correction"])
+def test_confirmed_lookup_omits_disputed_fields_without_archive_access(focus, role, old, new, mode):
+    import sqlite3
+
+    with memory(minutes=30) as m:
+        field = dict(scope=f"project:{focus}", pred="event_parameter")
+        write(m, "first", 1, f"{focus}的{role}是{old}。", f"{focus} | {role}={old}", **field)
+        second = (f"今天{focus}{role}改为{new}，不再是{old}。" if mode == "change" else
+                  f"上次报错了，{focus}{role}实际是{new}，不是{old}。")
+        write(m, "later", 5, second, f"{focus} | {role}={new}", intent=mode, prior=old, **field)
+
+        def no_archive(op, table, column, db, trigger):
+            if op == sqlite3.SQLITE_READ and table in {"source_messages", "pending_inputs"}:
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        m.store.conn.set_authorizer(no_archive)
+        try:
+            assert values(m, 2, 4) == [old]
+            assert values(m, 2, 8) == ([old] if mode == "change" else [])
+            assert values(m, 6, 8) == []
+        finally:
+            m.store.conn.set_authorizer(None)
+
+
+def test_unresolved_parent_purge_discards_warning_without_linking_a_new_report():
+    with memory() as m:
+        unresolved_pair(m)
+        m.sources.purge_session("a", preview=False)
+        assert not m.store.conn.execute("SELECT 1 FROM event_conflicts_v1").fetchone()
+        assert not values(m, 7)
+        write(m, "fresh", 9, "书展负责人是乐羽。", "书展 | 负责人=乐羽")
+        assert values(m, 12) == ["乐羽"]

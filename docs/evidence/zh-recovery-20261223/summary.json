@@ -33,10 +33,10 @@
   },
   "cost": {
     "development": {
-      "calls": 679,
-      "read": 157458,
-      "tokens": 741799,
-      "write": 584341
+      "calls": 710,
+      "read": 163885,
+      "tokens": 772722,
+      "write": 608837
     },
     "embedding": {
       "calls": 7,
@@ -620,6 +620,216 @@
       }
     }
   },
+  "history_check": {
+    "controls": 320,
+    "fresh": "d27b81a139bc5ad930141cde50b5a9acbb310e2835417457fb6c8023ff7ff3e5",
+    "policy": "ab3e1b44ab804ab7b263204c585ab6878736366bae9f0592b956a7bc31b2f528",
+    "signed": {
+      "accepted": false,
+      "check": {
+        "comparison": {
+          "capfix_false": 0,
+          "capfix_links": 5,
+          "changed": 0,
+          "control_changes": 0,
+          "controls": 16,
+          "fixed": 0,
+          "losses": 0,
+          "lost_correct": 0,
+          "n": 144,
+          "new_correct": 0,
+          "new_wrong": 0,
+          "polarityA_false": 0,
+          "polarityA_links": 5,
+          "safe": true,
+          "wins": 0
+        },
+        "summary": {
+          "capfix": {
+            "all_three": 38,
+            "correct": 133,
+            "correct_active": 55,
+            "examples": 48,
+            "links": 5,
+            "questions": 144,
+            "reports": 24,
+            "seen": 93,
+            "suppressed": 0,
+            "unparsed": 0,
+            "write_issues": 5,
+            "wrong_active": 17
+          },
+          "polarityA": {
+            "all_three": 38,
+            "correct": 133,
+            "correct_active": 55,
+            "examples": 48,
+            "links": 5,
+            "questions": 144,
+            "reports": 24,
+            "seen": 93,
+            "suppressed": 0,
+            "unparsed": 0,
+            "write_issues": 5,
+            "wrong_active": 17
+          }
+        }
+      },
+      "post": {
+        "comparison": {
+          "capfix_false": 0,
+          "capfix_links": 0,
+          "changed": 0,
+          "control_changes": 0,
+          "controls": 4,
+          "fixed": 0,
+          "losses": 0,
+          "lost_correct": 0,
+          "n": 36,
+          "new_correct": 0,
+          "new_wrong": 0,
+          "polarityA_false": 0,
+          "polarityA_links": 0,
+          "safe": true,
+          "wins": 0
+        },
+        "summary": {
+          "capfix": {
+            "all_three": 9,
+            "correct": 32,
+            "correct_active": 12,
+            "examples": 12,
+            "links": 0,
+            "questions": 36,
+            "reports": 6,
+            "seen": 21,
+            "suppressed": 0,
+            "unparsed": 0,
+            "write_issues": 2,
+            "wrong_active": 6
+          },
+          "polarityA": {
+            "all_three": 9,
+            "correct": 32,
+            "correct_active": 12,
+            "examples": 12,
+            "links": 0,
+            "questions": 36,
+            "reports": 6,
+            "seen": 21,
+            "suppressed": 0,
+            "unparsed": 0,
+            "write_issues": 2,
+            "wrong_active": 6
+          }
+        }
+      }
+    },
+    "signed_policy": "6c10b6d3d5970f6c5481e40f6124b41226a3b7e37c51b83b97e419f0f674e055",
+    "timepoints": 432,
+    "uncertain": {
+      "accepted": true,
+      "check": {
+        "comparison": {
+          "capfix_false": 0,
+          "capfix_links": 5,
+          "changed": 0,
+          "conflictCheck_false": 0,
+          "conflictCheck_links": 5,
+          "control_changes": 0,
+          "controls": 16,
+          "fixed": 1,
+          "losses": 0,
+          "lost_correct": 0,
+          "n": 144,
+          "new_correct": 0,
+          "new_wrong": 0,
+          "safe": true,
+          "wins": 0
+        },
+        "summary": {
+          "capfix": {
+            "all_three": 38,
+            "correct": 133,
+            "correct_active": 55,
+            "examples": 48,
+            "links": 5,
+            "questions": 144,
+            "reports": 24,
+            "seen": 93,
+            "suppressed": 0,
+            "unparsed": 0,
+            "write_issues": 5,
+            "wrong_active": 17
+          },
+          "conflictCheck": {
+            "all_three": 38,
+            "correct": 133,
+            "correct_active": 55,
+            "examples": 48,
+            "links": 5,
+            "questions": 144,
+            "reports": 24,
+            "seen": 93,
+            "suppressed": 0,
+            "unparsed": 0,
+            "write_issues": 5,
+            "wrong_active": 16
+          }
+        }
+      },
+      "post": {
+        "comparison": {
+          "capfix_false": 0,
+          "capfix_links": 0,
+          "changed": 0,
+          "conflictCheck_false": 0,
+          "conflictCheck_links": 0,
+          "control_changes": 0,
+          "controls": 4,
+          "fixed": 0,
+          "losses": 0,
+          "lost_correct": 0,
+          "n": 36,
+          "new_correct": 0,
+          "new_wrong": 0,
+          "safe": true,
+          "wins": 0
+        },
+        "summary": {
+          "capfix": {
+            "all_three": 9,
+            "correct": 32,
+            "correct_active": 12,
+            "examples": 12,
+            "links": 0,
+            "questions": 36,
+            "reports": 6,
+            "seen": 21,
+            "suppressed": 0,
+            "unparsed": 0,
+            "write_issues": 2,
+            "wrong_active": 6
+          },
+          "conflictCheck": {
+            "all_three": 9,
+            "correct": 32,
+            "correct_active": 12,
+            "examples": 12,
+            "links": 0,
+            "questions": 36,
+            "reports": 6,
+            "seen": 21,
+            "suppressed": 0,
+            "unparsed": 0,
+            "write_issues": 2,
+            "wrong_active": 6
+          }
+        }
+      }
+    },
+    "withdrawals": 144
+  },
   "independent": {
     "cross": {
       "jointA": {
@@ -1040,6 +1250,105 @@
     "zh_prompts": "a6835de49ee3338436a2b0fc7f5fc4c32da164d39e3157c6f5fd4f6912bfb961",
     "zh_revision": "447b195344a2feaf995176446379e60632831f94",
     "zh_sessions": "53a6545cfcdcf6c14fc191662decb6455cbe1ea0f8f79c39801d07ffb8f6ea34"
+  },
+  "runtime_replay": {
+    "checks": {
+      "defaultverify": {
+        "flags": {},
+        "matching": {
+          "en": {
+            "card_appearances": 15366,
+            "final_appearances": 12968,
+            "same_packets": 500,
+            "source_remaining": 0,
+            "uncached": 0,
+            "write_requests": 2219,
+            "writes": 948
+          },
+          "zh": {
+            "card_appearances": 14612,
+            "final_appearances": 9306,
+            "same_packets": 330,
+            "source_remaining": 0,
+            "uncached": 0,
+            "write_requests": 501,
+            "writes": 499
+          }
+        }
+      },
+      "finalarm": {
+        "flags": {
+          "link_zh_states": false,
+          "recover_zh_replies": true
+        },
+        "matching": {
+          "en": {
+            "card_appearances": 15366,
+            "final_appearances": 12968,
+            "same_packets": 500,
+            "source_remaining": 0,
+            "uncached": 0,
+            "write_requests": 2219,
+            "writes": 948
+          },
+          "zh": {
+            "card_appearances": 14695,
+            "final_appearances": 9310,
+            "same_packets": 330,
+            "source_remaining": 0,
+            "uncached": 0,
+            "write_requests": 577,
+            "writes": 499
+          }
+        }
+      },
+      "jointverify": {
+        "flags": {
+          "link_zh_states": true,
+          "recover_zh_replies": true
+        },
+        "matching": {
+          "en": {
+            "card_appearances": 15366,
+            "final_appearances": 12968,
+            "same_packets": 500,
+            "source_remaining": 0,
+            "uncached": 0,
+            "write_requests": 2219,
+            "writes": 948
+          },
+          "zh": {
+            "card_appearances": 14695,
+            "final_appearances": 9310,
+            "same_packets": 330,
+            "source_remaining": 0,
+            "uncached": 0,
+            "write_requests": 577,
+            "writes": 499
+          }
+        }
+      },
+      "strictverify": {
+        "flags": {
+          "link_zh_states": false,
+          "recover_zh_replies": true
+        },
+        "matching": {
+          "en": {
+            "kept": 15355,
+            "same_packets": 500,
+            "uncached": 0
+          },
+          "zh": {
+            "kept": 14589,
+            "same_packets": 330,
+            "uncached": 0
+          }
+        }
+      }
+    },
+    "commit": "20773c94c399f2182a05d26ca71b0d2aefe923ad",
+    "tree": "2ebe3802eaabbec32332e8046d5272b485ef6627ea63f2974ff05b731a918028"
   },
   "schema": 1,
   "selected_state_extension": false,

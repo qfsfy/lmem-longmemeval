@@ -195,3 +195,42 @@ def test_usage_reconciles_new_calls_with_replay(data):
     assert data["cost"]["formal"]["read"] == totals["read"]
     assert data["cost"]["stress"]["tokens"] == totals["stress"]
     assert totals["stress"] < 350000 and data["cost"]["development"]["tokens"] < 785000
+
+
+def test_after_conflict_check_only_disputed_lookups_are_withheld(data):
+    history = data["history_check"]
+    assert not history["signed"]["accepted"] and history["uncertain"]["accepted"]
+    fixed = 0
+    for part, n in [("check", 144), ("post", 36)]:
+        trial = history["uncertain"][part]
+        delta = trial["comparison"]
+        base, current = [trial["summary"][k] for k in ("capfix", "conflictCheck")]
+        assert base == history["signed"][part]["summary"]["capfix"]
+        assert n == current["questions"] == base["questions"] == delta["n"]
+        assert n == 9 * delta["controls"]
+        assert not any(delta[k] for k in ("new_wrong", "lost_correct", "conflictCheck_false",
+                                          "changed", "control_changes", "wins", "losses"))
+        assert all(base[k] == current[k] for k in ("links", "correct", "correct_active", "seen"))
+        assert base["wrong_active"] - current["wrong_active"] == delta["fixed"]
+        fixed += delta["fixed"]
+    assert fixed == 1
+
+
+def test_runtime_replay_compares_each_configuration_to_its_own_reference(data):
+    checks = data["runtime_replay"]["checks"]
+    assert not checks["defaultverify"]["flags"]
+    assert checks["jointverify"]["flags"] == {"recover_zh_replies": True, "link_zh_states": True}
+    for mode in ("strictverify", "finalarm"):
+        assert checks[mode]["flags"] == data["versions"]["separate"]["flags"]
+    for name, check in checks.items():
+        for lang, n in [("zh", 330), ("en", 500)]:
+            result = check["matching"][lang]
+            assert result["same_packets"] == n and result["uncached"] == 0
+            if name == "strictverify":
+                assert result["kept"] == data[lang]["strict"]["summary"]["strictnext"]["exclusions"]["kept"]
+                continue
+            version = "main" if name == "defaultverify" else "separate"
+            write = data[lang][version]["summary"]["write"]
+            assert write["card_appearances"] == result["card_appearances"]
+            assert write["writes"] == result["write_requests"]
+            assert result["source_remaining"] == 0
