@@ -20,7 +20,7 @@ from lmem.memory.grounding import ground_atom
 from lmem.memory.input_pipeline import Episode
 from lmem.memory.source_copy import SourceCopyGuard
 from lmem.memory.sources import SourceRevisionChanged
-from lmem.memory.zh_spans import _MEASURE, unsafe_boundaries
+from lmem.memory.zh_spans import _CURRENCY, _MEASURE, unsafe_boundaries
 from systems.reply_repair import _BANNED, _NUMBERED_PREFIX
 
 _MAX_TURNS = 3
@@ -106,10 +106,23 @@ _LABELS = frozenset("""时间 日期 时刻 时长 频率 周期 地点 位置 �
 条件 范围 数量 限额 金额 费用 价格 单价 总价 比例 尺寸 规格 容量 状态 特点 功能 限制 安排 内容""".split())
 _BAD = re.compile(r"[\r\n\t\[\]{}|=<>«»#。！；;？?!\x60]|(?<!\d)[，,]|[，,](?!\d)")
 _RESTRICT = re.compile(r"不得|不能|不含|不超过|不低于|仅限|最多|最少|最高|最低|至少|至多|以上|以下|以内|以外|"
+                       r"(?:不|未)?[高低大小多少]于|不到|不满|低至|高达|起码|"
                        r"(?<=[元块折人份次件])起|起步|起价|起售|封顶|上限|下限|"
                        r"超过|不足|大约|左右|可能|大概|预计|暂时|原本|本来|只有|"
                        r"不|没|未|免|限|须|仅|只|约|每|另|满|前提|如果|除非|否则|才")
 _OUTSIDE_CONDITION = re.compile(r"不含|不包括|不适用|另计|另付|须另|仅限|只有|除外|前提|才可|才开放|方可|免票")
+_PRICE = re.compile(r"(?:价格|金额|费用|价钱|单价|总价|票价|售价|报价|收费|消费|价款|租金|学费|运费|门票)$")
+_CASH = re.compile(rf"{_CURRENCY}|[€£¥￥$元块角]")
+_OTHER_UNIT = re.compile(r"(?:分钟?|秒钟?|小时|[年月日周天人次份件个张岁位折成倍%％]|[千厘毫公]?米|"
+                         r"公斤|[千毫]?克|斤|吨|毫?升|摄氏度|℃|°[CF]|[a-zA-Z]+)$")
+_RELATIVE = re.compile(r"相差|差价|涨幅|降幅|(?:比|较).{0,24}(?:高|低|贵|便宜|少|多|省|涨|降)|"
+                       r"立减|返还|抵扣|节省|减免|优惠了|节约|省下|可省|退回|少付|多付|"
+                       r"涨了|降了|上调|下调|加收|另收|减去|(?:和|与|及|、).{1,20}(?:共|总计|合计)")
+_NEUTRAL_PRICE = re.compile(r"\s+|[的为是要需：:=]|价格|价钱|[单总票售报标定]?价|"
+                            r"票款|门票|收费|费用|金额|花费")
+_PRICE_CONDITION = re.compile(r"平日|周末|工作日|节假日|淡季|旺季|[早午晚夜]场|预售|原价|现价|"
+                              r"会员|学生|成人|儿童|老人|人均|均价|(?:周|星期|礼拜)[一二三四五六日天]")
+_PER_UNIT = re.compile(r"每(?:分钟|小时|个月|公里|千克|公斤|平方米|人次|[份张组位人次件个套盒瓶车台趟晚天周月年本桌])$")
 
 
 def _attribute(label, clause):
@@ -145,6 +158,39 @@ def _same_subject(name, text, clause, left, pos, end, label, limits):
     return not any(m[0] not in " ".join(limits) for m in _MEASURE.finditer(between))
 
 
+def _supports_measure(row, clause, limits):
+    """A number may be literal and still be the wrong kind of quantity."""
+    if not _MEASURE.search(row.value):
+        return True
+    cash = _CASH.search(row.value)
+    if not _PRICE.search(row.attribute):
+        return not (cash and row.attribute in {"时长", "时刻", "日期", "数量", "频率", "尺寸", "容量"})
+    if not cash and _OTHER_UNIT.search(row.value):
+        return False
+    before, _, after = clause.partition(row.value)
+    if _RELATIVE.search(clause):
+        return False
+    if any(not any(term in part for part in (row.name, row.attribute, row.value, *limits))
+           for term in _PRICE_CONDITION.findall(clause)):
+        return False
+    # Require an explicit subject's price to be connected by neutral
+    # wording plus actually retained terms. Do not store the intervening
+    # prose to make an unsupported price look qualified.
+    if row.name and row.name in before:
+        between = before.partition(row.name)[2]
+        for part in sorted([*limits, row.attribute], key=len, reverse=True):
+            between = between.replace(part, "", 1)
+        if _NEUTRAL_PRICE.sub("", between):
+            return False
+    # A fare next to another amount may be the old price or a different
+    # tier. A generic price cannot consistently identify either one.
+    if _MEASURE.search(after) and _CASH.search(after):
+        return False
+    if _MEASURE.match(after.lstrip()) and not any(after.lstrip().startswith(x) for x in limits):
+        return False
+    return True
+
+
 def _field(row, text):
     # 'text' is a complete, uniquely identified statement supplied by us.
     # Never use a model-selected substring as the numeric boundary.
@@ -177,12 +223,14 @@ def _field(row, text):
         return None
     # Recover the literal per-unit basis directly before a quantity. Never
     # infer a unit, multiply an amount or normalize a date from this pass.
-    if match := re.search(r"每[^\d，。；/ ]{1,3}$", text[left:pos]):
+    if match := _PER_UNIT.search(text[left:pos]):
         basis = match[0]
         if not any(basis in term for term in (*limits, row.attribute)):
             limits = [x for x in limits if x not in basis] + [basis]
     if any(not any(marker in term for term in (*fields, *limits, row.attribute))
            for marker in _RESTRICT.findall(clause)):
+        return None
+    if not _supports_measure(row, clause, limits):
         return None
     label = "·".join(dict.fromkeys(x for x in (row.name, row.attribute) if x and x != row.value)) or "特点"
     if limits:

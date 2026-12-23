@@ -405,3 +405,51 @@ def test_repeated_text_is_not_a_unique_turn_anchor():
         m.ingest_session(replace(SOURCE, turns=[Turn("assistant", TEXT)] * 2))
         assert len(backend.requests) == 1
         assert not m.store.all_cards()
+
+
+@pytest.mark.parametrize("text,value", [
+    ("秋卡比春卡贵25元", "25元"), ("秋卡与春卡共需25元", "25元"),
+    ("秋卡费用低于25元", "25元"), ("秋卡距离20千米", "20千米"),
+    ("秋卡门票25.8美元", "25.8"), ("秋卡价格GBP30", "30"),
+    ("秋卡每月减免25元", "25元"), ("秋卡原价128元现价98元", "128元"),
+    ("秋卡周末门票十五元", "十五元"), ("平日秋卡售价25元", "25元"),
+    ("秋卡每盒特价5元", "5元"), ("秋卡9元一套", "9元"),
+])
+def test_recovered_amount_does_not_become_an_unqualified_price(text, value):
+    row = dict(id=0, name="秋卡", attribute="价格", value=value, limits=[])
+    full = text + "。具体信息还可以到接待服务窗口核实。"
+    with memory(Assistant(rows=[row])) as m:
+        result = m.ingest_session(replace(SOURCE, turns=[Turn("assistant", full)]))
+        assert result["input"]["reply_recovery_calls"] == 1
+        assert result["input"]["recovered_replies"] == 0
+        assert not any(c.is_reply_detail for c in m.store.all_cards())
+
+
+@pytest.mark.parametrize("prefix,value,tail,limits", [
+    ("门票低于", "120港币", "", ["低于"]),
+    ("学生门票为", "49.8英镑", "", ["学生"]),
+    ("标价", "39 EUR", "", []),
+    ("收费", "人民币80元", "", []),
+    ("周末票价为", "二十五元", "", ["周末"]),
+    ("", "9元", "一套", ["一套"]),
+    ("", "20元/人", "", []),
+])
+def test_intact_qualified_price_and_currency(prefix, value, tail, limits):
+    row = Detail(id=0, name="南塔", attribute="价格", value=value, limits=limits)
+    field = _field(row, "南塔" + prefix + value + tail)
+    assert field and field.value == value
+    assert all(term in field.role for term in ("南塔", *limits))
+
+
+def test_rejected_price_does_not_discard_an_independent_valid_price():
+    text = "东场比西场多付二十元。北场每人39.6欧元。更多信息可向现场工作人员咨询。"
+    rows = [dict(id=0, name="东场", attribute="价格", value="二十元", limits=[]),
+            dict(id=1, name="北场", attribute="价格", value="39.6欧元", limits=[])]
+    with memory(Assistant(rows=rows)) as m:
+        result = m.ingest_session(replace(SOURCE, turns=[Turn("assistant", text)]))
+        assert result["input"]["recovered_replies"] == 1
+        card, = [c for c in m.store.all_cards() if c.is_reply_detail]
+        field, = card.event.arguments
+        assert field.value == "39.6欧元" and field.role == "北场·价格（每人）"
+        assert "东场" not in str(card.to_row())
+        assert not m.store.conn.execute("SELECT 1 FROM source_messages WHERE content<>''").fetchone()
