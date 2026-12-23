@@ -9,7 +9,7 @@ import re
 import pytest
 
 from scripts.benchmark_zh_recovery import (
-    TRAIN_SHA256, choose_examples, paired_counts, sample_report, score_triples,
+    TRAIN_SHA256, _check_quantities, choose_examples, paired_counts, quantity_report, sample_report, score_triples,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -95,6 +95,21 @@ def test_unrecognized_archive_rejected_before_unpacking(tmp_path):
     path.write_bytes(b"unreviewed")
     with pytest.raises(ValueError, match="Unexpected CrossWOZ"):
         sample_report(path)
+    with pytest.raises(ValueError, match="Unexpected CrossWOZ"):
+        quantity_report(path)
+
+
+def test_unit_controls_pair_each_reference_with_both_incompatible_candidates():
+    _, block, _, targets = choose_examples({"one": _dialogue(), "two": _dialogue()})
+    report = _check_quantities(block, targets)
+    assert report["count"] == 2
+    assert report["after"] == {"reference": {"n": 2, "accepted": 2},
+                               "label": {"n": 2, "accepted": 0}, "unit": {"n": 2, "accepted": 0}}
+    assert "209元" not in str(report)
+    uid = next(iter(block))
+    block[uid][0]["turns"][1]["content"] = "尚未定价"
+    with pytest.raises(ValueError, match="Reference is missing"):
+        _check_quantities(block, targets)
 
 
 def test_scoring_preserves_every_answer_and_bootstraps_whole_dialogues():
@@ -234,3 +249,38 @@ def test_runtime_replay_compares_each_configuration_to_its_own_reference(data):
             assert write["card_appearances"] == result["card_appearances"]
             assert write["writes"] == result["write_requests"]
             assert result["source_remaining"] == 0
+
+
+def test_amount_guard_counts_reference_losses_as_well_as_wrong_admissions(data):
+    x = data["quantity_check"]
+    assert x["accepted"] and x["calls_before_acceptance"] == 0
+    assert x["post_tokens"] == 506
+    for key in ("before", "after"):
+        trial = x[key]
+        assert trial["positive"] == 1200 and trial["count"] == 2540
+        assert trial["ok"] + trial["false"] == trial["count"]
+    assert x["after"]["false"] == 0
+    assert x["natural"]["count"] + 48 + 16 == data["crosswoz"]["eligible"]
+    for name, handle, n in (("natural", "reference", 545), ("mixed", "valid", 192)):
+        group = x[name]
+        a, b = group["before"], group["after"]
+        assert set(a) == set(b) and all(r["n"] == n for r in [*a.values(), *b.values()])
+        assert b[handle]["accepted"] == a[handle]["accepted"] + group["gained"] - group["lost"]
+        assert group["new_errors"] == 0 and group["lost"] <= 0.05 * a[handle]["accepted"]
+        misplaced = sum(v["accepted"] for k, v in a.items() if k != handle)
+        remaining = sum(v["accepted"] for k, v in b.items() if k != handle)
+        assert group["removed"] == misplaced - remaining and remaining <= misplaced * .1
+
+
+def test_amount_guard_replay_retains_scores_on_independent_and_bilingual_sets(data):
+    x = data["quantity_check"]
+    assert x["qa"]["check"] + x["qa"]["post"] == 180
+    for key in ("cross", "unseen"):
+        current = x["qa"][key]
+        old = data["independent"][key]["repairOnly"]["score"]
+        assert current["same_votes"] and current["correct"] == old["correct"]
+        assert current["total"] == old["total"] and current["paired"] == old["paired"]
+    assert x["qa"]["transfer"]["correct"] == data["transfer"]["separate"]["correct"]
+    assert set(x["offline"]) == set(data["runtime_replay"]["checks"])
+    for group in x["offline"].values():
+        assert group == {"zh": 330, "en": 500, "new_requests": 0}

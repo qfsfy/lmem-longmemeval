@@ -102,12 +102,16 @@ def choose_examples(items, limit=48, *, offset=0):
     return len(eligible), inputs, questions, references
 
 
-def sample_report(path):
+def _archive(path):
     data = Path(path).read_bytes()
     if sha256(data).hexdigest() != TRAIN_SHA256:
         raise ValueError("Unexpected CrossWOZ archive. See the pinned train.json.zip revision in the report.")
     with ZipFile(io.BytesIO(data)) as archive:
-        items = json.loads(archive.read("train.json"))
+        return json.loads(archive.read("train.json"))
+
+
+def sample_report(path):
+    items = _archive(path)
     count, inputs, questions, labels = choose_examples(items)
     _, rest, tasks, answers = choose_examples(items, 16, offset=48)
     if len(inputs) != 48 or len(rest) != 16 or inputs.keys() & rest.keys():
@@ -121,6 +125,55 @@ def sample_report(path):
 
     return dict(population=len(items), eligible=count, initial=describe(inputs, questions, labels),
                 transfer=describe(rest, tasks, answers))
+
+
+def _quantity_controls(inputs, labels):
+    """Pair a real annotated amount with a wrong dimension and an incomplete unit."""
+    for uid, sessions in inputs.items():
+        refs = labels[uid]
+        for allowed, (pos, _, slot) in zip(refs["y"], refs["meta"], strict=True):
+            if slot not in UNITS:
+                continue
+            number = allowed[0]
+            value = number + UNITS[slot]
+            text = sessions[0]["turns"][pos]["content"]
+            if value not in text:
+                raise ValueError("Reference is missing from its labelled turn")
+            attribute = {"人均消费": "金额", "门票": "价格", "价格": "价格",
+                         "游玩时间": "时长", "评分": "内容"}[slot]
+            swapped = "时长" if UNITS[slot] == "元" else "价格"
+            for clause in re.split(r"[。；;！]", text):
+                if value not in clause:
+                    continue
+                limits = ["人均"] if slot == "人均消费" and "人均" in clause else []
+                yield uid, "reference", clause, attribute, value, limits
+                yield uid, "label", clause, swapped, value, limits
+                yield uid, "unit", clause, attribute, number, limits
+
+
+def _check_quantities(inputs, labels):
+    """Run the field validator in isolation. Never call the extractor or print dialogue text."""
+    from systems.zh_recovery import Detail, _field
+
+    cases = list(_quantity_controls(inputs, labels))
+    by_kind = {}
+    for _, kind, text, label, value, terms in cases:
+        field = _field(Detail(id=0, name="", attribute=label, value=value, limits=terms), text)
+        stats = by_kind.setdefault(kind, dict(n=0, accepted=0))
+        stats["n"] += 1
+        if field and (kind != "reference" or
+                      (field.value == value and all(s in field.role for s in terms))):
+            stats["accepted"] += 1
+    return dict(count=len({r[0] for r in cases}), after=by_kind, inputs=fingerprint(cases))
+
+
+def quantity_report(path):
+    """Reserve all eligible conversations after the two earlier QA samples."""
+    items = _archive(path)
+    total, block, _, labels = choose_examples(items, limit=len(items), offset=64)
+    if total != 449 or len(block) != total - 64:
+        raise ValueError("Unexpected number of held-out dialogues")
+    return _check_quantities(block, labels)
 
 
 def normalize_answer(text):
@@ -161,8 +214,11 @@ def paired_counts(base, candidate):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path, help="Local, unchanged CrossWOZ train.json.zip")
+    parser.add_argument("--quantities", action="store_true",
+                        help="Check amount fields on the disjoint sample with the installed project")
     args = parser.parse_args()
-    print(json.dumps(sample_report(args.archive), ensure_ascii=False, indent=2))
+    report = quantity_report(args.archive) if args.quantities else sample_report(args.archive)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

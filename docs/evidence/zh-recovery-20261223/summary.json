@@ -33,9 +33,9 @@
   },
   "cost": {
     "development": {
-      "calls": 710,
-      "read": 163885,
-      "tokens": 772722,
+      "calls": 711,
+      "read": 164391,
+      "tokens": 773228,
       "write": 608837
     },
     "embedding": {
@@ -1250,6 +1250,189 @@
     "zh_prompts": "a6835de49ee3338436a2b0fc7f5fc4c32da164d39e3157c6f5fd4f6912bfb961",
     "zh_revision": "447b195344a2feaf995176446379e60632831f94",
     "zh_sessions": "53a6545cfcdcf6c14fc191662decb6455cbe1ea0f8f79c39801d07ffb8f6ea34"
+  },
+  "quantity_check": {
+    "accepted": true,
+    "after": {
+      "count": 2540,
+      "false": 0,
+      "ok": 2540,
+      "positive": 1200
+    },
+    "before": {
+      "count": 2540,
+      "false": 1020,
+      "ok": 1520,
+      "positive": 1200
+    },
+    "calls_before_acceptance": 0,
+    "commit": "d1b40372df6ef8c1329135e851da03c31a519646",
+    "dev": "1ffa078f14eb5871a45ca3649d97138bdce752c5fd63b44aa659c9ff171d7088",
+    "holdout": "b541f537c63c428c8efc04d2bc6ee08cd8f0bb07395f154935b1948a11534700",
+    "locked": "4e00b1e98dceb132c14041898d030bc20e2f74568aea07a7b1b0bb71d05367cf",
+    "mixed": {
+      "after": {
+        "credit": {
+          "accepted": 0,
+          "n": 192
+        },
+        "denomination": {
+          "accepted": 0,
+          "n": 192
+        },
+        "dual": {
+          "accepted": 0,
+          "n": 192
+        },
+        "fewer": {
+          "accepted": 0,
+          "n": 192
+        },
+        "lost_term": {
+          "accepted": 0,
+          "n": 192
+        },
+        "valid": {
+          "accepted": 192,
+          "n": 192
+        }
+      },
+      "before": {
+        "credit": {
+          "accepted": 168,
+          "n": 192
+        },
+        "denomination": {
+          "accepted": 160,
+          "n": 192
+        },
+        "dual": {
+          "accepted": 168,
+          "n": 192
+        },
+        "fewer": {
+          "accepted": 168,
+          "n": 192
+        },
+        "lost_term": {
+          "accepted": 168,
+          "n": 192
+        },
+        "valid": {
+          "accepted": 192,
+          "n": 192
+        }
+      },
+      "count": 4,
+      "gained": 0,
+      "inputs": "b4c0a6bcc223ca36fecc7d0a7068239f99d1d39eddae4d993720277d23c44552",
+      "lost": 0,
+      "new_errors": 0,
+      "removed": 832
+    },
+    "natural": {
+      "after": {
+        "label": {
+          "accepted": 0,
+          "n": 545
+        },
+        "reference": {
+          "accepted": 500,
+          "n": 545
+        },
+        "unit": {
+          "accepted": 0,
+          "n": 545
+        }
+      },
+      "before": {
+        "label": {
+          "accepted": 501,
+          "n": 545
+        },
+        "reference": {
+          "accepted": 501,
+          "n": 545
+        },
+        "unit": {
+          "accepted": 0,
+          "n": 545
+        }
+      },
+      "count": 385,
+      "gained": 0,
+      "inputs": "d7d407dc71c2cb065127a66b33b57da3fcd07246c1954a362cd61003b688418a",
+      "lost": 1,
+      "new_errors": 0,
+      "removed": 501
+    },
+    "offline": {
+      "defaultverify": {
+        "en": 500,
+        "new_requests": 0,
+        "zh": 330
+      },
+      "finalarm": {
+        "en": 500,
+        "new_requests": 0,
+        "zh": 330
+      },
+      "jointverify": {
+        "en": 500,
+        "new_requests": 0,
+        "zh": 330
+      },
+      "strictverify": {
+        "en": 500,
+        "new_requests": 0,
+        "zh": 330
+      }
+    },
+    "post_tokens": 506,
+    "postcheck": "06a3b8f02568a7391e5f0c3dc36906b66be7f297626a32fe8801735f4d4b0eb2",
+    "qa": {
+      "check": 144,
+      "cross": {
+        "correct": 127,
+        "different_views": 0,
+        "paired": {
+          "interval": [
+            0.69,
+            5.56
+          ],
+          "losses": 0,
+          "paired_pp": 2.78,
+          "wins": 4
+        },
+        "results": "dab60b15dee1de72a219671107a954261c66949b5d198b92ddb5ec0047528fbc",
+        "same_votes": true,
+        "total": 144
+      },
+      "post": 36,
+      "transfer": {
+        "correct": 39,
+        "same": true,
+        "total": 48
+      },
+      "unseen": {
+        "correct": 57,
+        "different_views": 1,
+        "paired": {
+          "interval": [
+            0.0,
+            11.11
+          ],
+          "losses": 0,
+          "paired_pp": 4.17,
+          "wins": 3
+        },
+        "results": "e3c9c7d8825cde69a1816f4ff960cc61492ba3cfbc3de11f400412fd8d1a23d5",
+        "same_votes": true,
+        "total": 72
+      }
+    },
+    "safety_decision": "b44d54460fac5a50209578751bfdfeeee881b2dab9f5af8aa17b5a64aaad8f1d",
+    "tree": "01cabe5cb482f560f58da3a2f37f6ad9372d2b1c9d088d75780cfdc8ae9efb4a"
   },
   "runtime_replay": {
     "checks": {
