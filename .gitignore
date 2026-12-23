@@ -84,6 +84,7 @@ deliverables/lmem-clean-*/
 !/tests/test_memory_quality.py
 !/tests/test_snapshot_replay.py
 !/tests/test_state_evolution.py
+!/tests/test_dialogue_state_audit.py
 !/tests/test_typed_memory_interfaces.py
 !/tests/test_working_memory.py
 !/tests/test_desktop_first_use.py

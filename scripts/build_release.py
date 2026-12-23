@@ -42,6 +42,7 @@ ROOT_FILES = frozenset({
 BENCH_SCRIPTS = frozenset({
     "benchmark_working_memory.py", "benchmark_product_oracle.py",
     "benchmark_memory_types.py", "benchmark_frozen_types.py",
+    "audit_dialogue_state.py",
     "frozen_oracle.py", "oracle_local_reader.py", "oracle_snapshot.py",
     "benchmark_archive_reader.py", "oracle_frozen_embeddings.py",
     "benchmark_fact_transfer.py", "benchmark_event_dates.py", "benchmark_event_holdout.py",
@@ -130,6 +131,7 @@ REQUIRED_FILES = frozenset({
     "src/lmem/assets/fonts/OFL-Saira.txt",
     "src/lmem/assets/fonts/Saira-w112-400.ttf", "src/lmem/webui/index.html",
     "scripts/build_release.py", "scripts/check_wheel_install.py",
+    "tests/test_dialogue_state_audit.py",
     "docs/助手跨会话验收.md", "docs/记忆类型实验.md", "docs/记忆质量与回退.md",
     "docs/结构化事实抽取与泛化.md", "docs/结构化事件与助手答复.md", "docs/结构化事件评测.md",
     "tests/test_benchmark_routes.py", "tests/test_numbered_evidence_probe.py", "tests/test_event_evaluation_report.py",

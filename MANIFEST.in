@@ -39,6 +39,7 @@ include docs/evidence/oracle500-20261127/gpt61-sol-judge/batch-0[1-9]/manifest.j
 include docs/evidence/oracle500-20261127/gpt61-sol-judge/batch-1[0-9]/manifest.json docs/evidence/oracle500-20261127/gpt61-sol-judge/batch-1[0-9]/attempt-01.json
 include docs/evidence/oracle500-20261127/gpt61-sol-judge/batch-2[0-5]/manifest.json docs/evidence/oracle500-20261127/gpt61-sol-judge/batch-2[0-5]/attempt-01.json
 include scripts/benchmark_semantic_updates.py scripts/benchmark_glm_updates.py
+include scripts/audit_dialogue_state.py
 include scripts/benchmark_working_memory.py scripts/benchmark_product_oracle.py
 include scripts/oracle_snapshot.py
 include scripts/benchmark_memory_types.py scripts/benchmark_frozen_types.py
@@ -59,6 +60,7 @@ prune research
 prune reports
 prune deliverables
 prune tests
+include tests/test_dialogue_state_audit.py
 include tests/test_api_validation.py tests/test_assistant_onboarding.py tests/test_attribution_and_derived.py tests/test_bitemporal_queries.py
 include tests/test_answer_budget.py tests/test_bounded_evidence.py tests/test_desktop_first_use.py tests/test_dialogue_retrieval.py
 include tests/test_fact_projection.py
