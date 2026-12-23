@@ -1164,6 +1164,7 @@ class AtomStore:
             store.conn.commit()
         store.run_write(initialize_meta)
         self.sources = SourceRepository(store, derived_only=derived_only)
+        self.event_history = None
         self.derived_only = derived_only
 
     def _find_duplicate(self, a: dict, session: Session, *, indexed: bool = False) -> MemoryCard | None:
@@ -1641,6 +1642,7 @@ class AtomStore:
             atom_dicts = checked
         ordered = _order_semantic_atoms(atom_dicts) if semantic_updates else atom_dicts
         stats.atoms_withdrawn += len(atom_dicts) - len(ordered)
+        landed = []
         for a in ordered:
             corrections, confirmations = (), []
             if self.guard_updates:
@@ -1667,10 +1669,14 @@ class AtomStore:
             stats.cards_evicted += r.get("cards_evicted", 0)
             if r["status"] == "landed":
                 stats.atoms_added += 1
+                if self.event_history is not None:
+                    landed.append((a, r["card_id"]))
             elif r["status"] == "deduped":
                 stats.atoms_deduped += 1
             else:
                 stats.atoms_skipped_tombstone += 1
+        if landed:
+            self.event_history.record(session, landed)
         # Rules supplement missing facts, never append a transcript to the semantic layer.
         # An interpreted slot (including a withheld update) belongs to the model.
         for item in (() if self.derived_only else rule_facts(session, skip_turns=deferred_turns)):

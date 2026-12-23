@@ -63,6 +63,7 @@ include tests/test_api_validation.py tests/test_assistant_onboarding.py tests/te
 include tests/test_answer_budget.py tests/test_bounded_evidence.py tests/test_desktop_first_use.py tests/test_dialogue_retrieval.py
 include tests/test_fact_projection.py
 include tests/test_zh_recovery.py
+include tests/test_zh_event_history.py
 include tests/test_fact_quality.py tests/test_memory_quality.py tests/test_snapshot_replay.py tests/test_state_evolution.py
 include tests/test_extraction_cooldown.py tests/test_fused_excerpts.py tests/test_host_lookup.py
 include tests/test_host_memory_hooks.py tests/test_host_recall.py tests/test_memory_types.py

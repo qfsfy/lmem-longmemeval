@@ -196,7 +196,7 @@ class InteractiveMemory:
                  typed_memory: bool = False, answer_max_tokens: int = 8192,
                  answer_timeout_s: float | None = None, adaptive_retrieval: bool = False,
                  detailed_events: bool = False, repair_replies: bool = False,
-                 recover_zh_replies: bool = False) -> None:
+                 recover_zh_replies: bool = False, link_zh_states: bool = False) -> None:
         from lmem.spaces import validate_space
         if verification_strategy is None:
             verification_strategy = getattr(harness_config, "verification_strategy", DEFAULT_VERIFICATION_STRATEGY)
@@ -212,6 +212,8 @@ class InteractiveMemory:
         self.typed_memory = typed_memory
         if type(recover_zh_replies) is not bool:
             raise ValueError("recover_zh_replies must be a boolean")
+        if type(link_zh_states) is not bool:
+            raise ValueError("link_zh_states must be a boolean")
         self.detailed_events = detailed_events
         self.repair_replies = repair_replies
         self.recover_zh_replies = recover_zh_replies
@@ -283,6 +285,10 @@ class InteractiveMemory:
         if harness_config is not None:
             self.atoms.supersede_on_conflict = harness_config.writer.supersede_on_conflict
         self.sources = self.atoms.sources
+        self.event_history = None
+        if link_zh_states and semantic_updates:
+            from lmem.memory.event_history import EventHistory
+            self.event_history = self.atoms.event_history = EventHistory(self.sources)
         self.sources.configure_retention(self.source_retention_minutes)
         self.sources.expire_due()
         self.embed_status = "ok"
@@ -1375,6 +1381,8 @@ class InteractiveMemory:
                        "as_of_filter": retrieval_config.as_of_filter}
         if for_host:
             options["include_profile_padding"] = False
+        if self.event_history is not None:
+            options["event_history"] = self.event_history
         if excerpts_enabled:
             options["exclude_forgotten"] = True
         reference = numbered_reference(question, host=for_host,
@@ -1883,12 +1891,19 @@ class InteractiveMemory:
                 raise ValueError("Historical search cannot be combined with include_invalid")
             pool = self.store.temporal_cards(valid_at or as_of or known_at, known_at or as_of,
                                              legacy_as_of=bool(as_of))
+            if self.event_history is not None:
+                pool = self.event_history.project(pool, valid_at=valid_at or as_of or known_at,
+                                                  known_at=known_at or as_of)
             if excerpts_enabled:
                 pool = [c for c in pool if not c.forgotten]
             cards = self.store.rank_lexical(query, candidate_k, {c.id: c for c in pool})
         else:
             pool = self.store.candidate_cards(visibility)
-            cards = self.store.search(query, k=candidate_k, visibility=visibility, apply_decay=False)
+            if self.event_history is not None and not include_invalid:
+                pool = self.event_history.project(pool)
+                cards = self.store.rank_lexical(query, candidate_k, {c.id: c for c in pool})
+            else:
+                cards = self.store.search(query, k=candidate_k, visibility=visibility, apply_decay=False)
         allowed = {c.id for c in pool}
         by_id = {c.id: (c, s) for c, s in cards}
         scores: dict[str, float] = {c.id: 1.0 / (60 + r + 1)

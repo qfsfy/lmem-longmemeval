@@ -49,7 +49,7 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
                     session_quota: int = 3,
                     as_of_filter: bool = True, *, valid_at=None, known_at=None,
                     include_visible_ids: bool = False, include_profile_padding: bool = True,
-                    exclude_forgotten: bool = False) -> Evidence:
+                    exclude_forgotten: bool = False, event_history=None) -> Evidence:
     """混合检索入口。
 
     流程：查询分析 → as-of 过滤决策 → 召回预算 → BM25（必有）∥ 稠密（index 非空时）
@@ -97,6 +97,9 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
         cutoff = parse_day(as_of or today_iso())
         pool = [c for c in pool if c.assertion_type != "fact"
                 or (parse_day(c.valid_from) or cutoff) <= cutoff]
+    if event_history is not None:
+        pool = event_history.project(pool, history=visibility == "HISTORY", valid_at=view_as_of,
+                                     known_at=known_at or (as_of if as_of_filter else None))
     allowed = {c.id for c in pool}
     by_id = {c.id: c for c in pool}
 
