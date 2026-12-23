@@ -134,6 +134,8 @@ def test_scripted_controls_are_local_and_identify_the_kind_of_transition(case, m
     assert empty["priors"] == 0
     for result in (empty, retained):
         assert result["calls"] >= 2
+        assert len(bytes.fromhex(result["evidence_sha256"])) == 32
+        assert "测绘师" not in str(result) and "晨光" not in str(result)
         if case in ("explicit", "change"):
             assert result["new_active"] and not result["old_active"]
             assert result["corrected" if case == "explicit" else "superseded"] == 1
@@ -142,6 +144,28 @@ def test_scripted_controls_are_local_and_identify_the_kind_of_transition(case, m
     if case in ("missed", "implicit"):
         assert retained["priors"] == 1 and retained["corrected"] == 1
         assert not retained["old_active"] and retained["new_active"]
+
+
+def test_control_fingerprints_reader_evidence_instead_of_current_values_only():
+    corrected = audit.control("explicit", 0)
+    changed = audit.control("change", 0)
+    assert corrected["new_active"] == changed["new_active"]
+    assert corrected["old_active"] == changed["old_active"]
+    assert corrected["evidence_sha256"] != changed["evidence_sha256"]
+    assert corrected["evidence_sha256"] == audit.control("explicit", 0)["evidence_sha256"]
+
+
+def test_full_sentence_across_items_is_excluded_without_disabling_copy_checks(monkeypatch):
+    import socket
+
+    def reject_network(*args, **kwargs):
+        pytest.fail("Unexpected network access")
+
+    monkeypatch.setattr(socket.socket, "connect", reject_network)
+    assert audit.reply_control() == {
+        "near_copy": {"atoms_extracted": 1, "cards_added": 0, "atoms_skipped_source_copy": 1},
+        "fields": {"atoms_extracted": 1, "cards_added": 1, "atoms_skipped_source_copy": 0},
+    }
 
 
 def test_release_includes_only_public_state_tools():

@@ -194,6 +194,13 @@ def audit_snapshots(sessions: Path):
     return dict(counts)
 
 
+def _check_empty_sources(memory):
+    conn = memory.store.conn
+    if (conn.execute("SELECT 1 FROM source_messages WHERE content<>''").fetchone()
+            or conn.execute("SELECT 1 FROM pending_inputs WHERE quote<>''").fetchone()):
+        raise ValueError("Unexpected original text")
+
+
 def control(scenario, retention):
     """Run a scripted two-session update through the product, with no model traffic."""
     from lmem.llm.client import Completion, MockBackend
@@ -201,6 +208,7 @@ def control(scenario, retention):
     from lmem.memory.schema import Session, Turn
     from lmem.runtime import FallbackConfig
     from systems.interactive import EmbedChoice, InteractiveMemory, LLMChoice
+    from systems.prompts import evidence_lines
     from systems.update_review import load_prior_states
 
     project = scenario.startswith("project_")
@@ -208,7 +216,7 @@ def control(scenario, retention):
     initial = "晨光计划例会定在八点。" if project else "我目前的职业是园艺师。"
     update, intent, named = SCENARIOS[scenario]
     first = Session("old", "2026-02-04", [Turn("user", initial)], "first")
-    second = Session("new", "2026-02-11", [Turn("user", update)], "second")
+    second = Session("new", "2026-02-11", [Turn("user", update)], "first" if project else "second")
     tasks = []
 
     class Replay(MockBackend):
@@ -248,22 +256,67 @@ def control(scenario, retention):
             if result["extract_status"] not in ("ok", "valid_empty"):
                 raise ValueError("The scripted extraction failed")
             if retention == 0:
-                conn = memory.store.conn
-                if (conn.execute("SELECT 1 FROM source_messages WHERE content<>''").fetchone()
-                        or conn.execute("SELECT 1 FROM pending_inputs WHERE quote<>''").fetchone()):
-                    raise ValueError("Unexpected original text")
+                _check_empty_sources(memory)
 
         ingest(first)
         priors = load_prior_states(memory.store, memory.sources, second)
         ingest(second)
         current = {c.value for c in memory.store.active_at(second.date)}
         cards = memory.store.all_cards()
+        # Two histories can share the same active values and still convey
+        # different evidence. Compare the reader's lines, excluding raw text.
+        lines = evidence_lines(cards, mark_superseded=True)
+        lines = [("[旧报告已被更正] " if c.corrected_by else "") + line
+                 for c, line in zip(cards, lines, strict=True)]
+        digest = hashlib.sha256(json.dumps(lines, ensure_ascii=False).encode()).hexdigest()
         pending = memory.store.conn.execute(
             "SELECT COUNT(*) FROM pending_inputs WHERE status='pending'").fetchone()[0]
         return {"priors": len(priors), "calls": len(tasks), "pending": pending,
+                "evidence_lines": len(lines), "evidence_sha256": digest,
                 "old_active": old in current, "new_active": new in current,
                 "corrected": sum(bool(c.corrected_by) for c in cards),
                 "superseded": sum(bool(c.superseded_by) for c in cards)}
+
+
+def reply_control():
+    """Check what the copy filter actually discards, using an offline writer."""
+    from lmem.llm.client import Completion, MockBackend
+    from lmem.memory.schema import Session, Turn
+    from lmem.runtime import FallbackConfig
+    from systems.interactive import EmbedChoice, InteractiveMemory, LLMChoice
+
+    session = Session("room", "2026-03-08", [
+        Turn("user", "请比较两个活动厅的容量。"),
+        Turn("assistant", "山茶厅最多坐四十人，木兰厅最多坐八十人。"),
+    ], "workshop")
+
+    class Answer(MockBackend):
+        def __init__(self, items):
+            super().__init__()
+            self.items = items
+
+        def complete(self, *, task, schema, **kwargs):
+            if task != "extract":
+                raise ValueError("Unexpected model task")
+            row = dict(turn=1, topic="活动厅容量", items=self.items, quote="山茶厅")
+            return Completion(data=schema.model_validate({"atoms": [], "replies": [row]}))
+
+    result = {}
+    choice = LLMChoice("openai", "replay", "http://127.0.0.1:1/v1", "dummy")
+    for tag, items in [
+        ("near_copy", ["山茶厅 — 最多坐四十人", "木兰厅 — 最多坐八十人"]),
+        ("fields", ["山茶厅 — 上限四十人", "木兰厅 — 上限八十人"]),
+    ]:
+        with InteractiveMemory(choice, EmbedChoice("none"), ":memory:", backend=Answer(items),
+                               source_retention_minutes=0, source_recall=False, source_excerpts=False,
+                               fallback=FallbackConfig(enabled=False)) as memory:
+            status = memory.ingest_session(session)
+            if status["extract_status"] != "ok":
+                raise ValueError("Invalid extraction")
+            _check_empty_sources(memory)
+            result[tag] = {k: status[k] for k in (
+                "atoms_extracted", "atoms_skipped_source_copy", "cards_added")}
+    return result
 
 
 SCENARIOS = {
@@ -285,6 +338,7 @@ def main():
     args = parser.parse_args()
     if args.control:
         result = {case: {minutes: control(case, minutes) for minutes in (0, 30)} for case in SCENARIOS}
+        result["assistant_copy"] = reply_control()
     else:
         result = crosswoz(args.crosswoz) if args.crosswoz else audit_snapshots(args.sessions)
     print(json.dumps(result, sort_keys=True, indent=2))
