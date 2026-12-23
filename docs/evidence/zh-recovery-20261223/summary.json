@@ -87,6 +87,55 @@
       "turns": 214
     }
   },
+  "deferred_check": {
+    "accepted": false,
+    "check": {
+      "additional_links": 0,
+      "changed_control": 0,
+      "changed_evidence": 0,
+      "controls": 16,
+      "false_links": 0,
+      "fixed": 0,
+      "gained_evidence": 0,
+      "lost": 0,
+      "lost_evidence": 0,
+      "new_correct": 0,
+      "new_wrong": 0,
+      "seeds": 6,
+      "views": 144
+    },
+    "dev": {
+      "additional_links": 1,
+      "changed_control": 0,
+      "changed_evidence": 1,
+      "controls": 6,
+      "false_links": 0,
+      "fixed": 0,
+      "gained_evidence": 1,
+      "lost": 0,
+      "lost_evidence": 0,
+      "new_correct": 2,
+      "new_wrong": 0,
+      "seeds": 6,
+      "views": 54
+    },
+    "frozen": "05b336963b10487e3b2efdd6afa35b8d372893e321adc29dafa4d1face2e6426",
+    "post": {
+      "additional_links": 0,
+      "changed_control": 0,
+      "changed_evidence": 0,
+      "controls": 4,
+      "false_links": 0,
+      "fixed": 0,
+      "gained_evidence": 0,
+      "lost": 0,
+      "lost_evidence": 0,
+      "new_correct": 0,
+      "new_wrong": 0,
+      "seeds": 0,
+      "views": 36
+    }
+  },
   "en": {
     "main": {
       "coverage": {
@@ -1235,6 +1284,59 @@
         "write_tokens": 72042
       }
     }
+  },
+  "parallel_history": {
+    "after": {
+      "all_views_matched": 288,
+      "change": 144,
+      "controls": 360,
+      "correction": 144,
+      "false_links": 0,
+      "marked": 576,
+      "matched": 1440,
+      "parallel_views": 576,
+      "single_marked": 0,
+      "unexpected": 0,
+      "views": 1440
+    },
+    "before": {
+      "all_views_matched": 0,
+      "change": 144,
+      "controls": 360,
+      "correction": 144,
+      "false_links": 0,
+      "marked": 0,
+      "matched": 1008,
+      "parallel_views": 576,
+      "single_marked": 0,
+      "unexpected": 0,
+      "views": 1440
+    },
+    "commit": "58d5c48f295993e96e6fd22067cc0c809f9af57c",
+    "frozen": "8ba060f6b2225a9252c8adc1b5392a5059918fd0ec52ba3b65c57fa24c5383fa",
+    "policy": "d956dfb855eb9333452b7dd5ac99241c0400c71f2036cd635863dca65f01916b",
+    "replay": {
+      "en": {
+        "card_appearances": 15366,
+        "final_appearances": 12968,
+        "same_packets": 500,
+        "source_remaining": 0,
+        "uncached": 0,
+        "write_requests": 2219,
+        "writes": 948
+      },
+      "zh": {
+        "card_appearances": 14695,
+        "final_appearances": 9310,
+        "same_packets": 330,
+        "source_remaining": 0,
+        "uncached": 0,
+        "write_requests": 577,
+        "writes": 499
+      }
+    },
+    "tree": "29ac3477e12372e02fdce858a4e2b1926878cea5209d9ba6e5e188a877eb2a8f",
+    "unchanged_views": 180
   },
   "pins": {
     "candidate-lock": "208623a0ce95c2a980d90ea9a77f6a3c381d6104f74495d7c68ca221f028df29",

@@ -284,3 +284,17 @@ def test_amount_guard_replay_retains_scores_on_independent_and_bilingual_sets(da
     assert set(x["offline"]) == set(data["runtime_replay"]["checks"])
     for group in x["offline"].values():
         assert group == {"zh": 330, "en": 500, "new_requests": 0}
+
+
+def test_parallel_history_distinguishes_simulation_from_the_unchanged_model_replay(data):
+    experiment = data["parallel_history"]
+    before, after = experiment["before"], experiment["after"]
+    for group in (before, after):
+        assert group["change"] + group["correction"] == 288
+        assert group["views"] == 1440 and group["parallel_views"] == 576
+        assert group["controls"] == 360
+        assert not any(group[key] for key in ("unexpected", "false_links", "single_marked"))
+    assert before["matched"] == 1008 and after["matched"] == after["views"]
+    assert after["all_views_matched"] == 288 and after["marked"] == after["parallel_views"]
+    assert experiment["unchanged_views"] == 180
+    assert experiment["replay"] == data["runtime_replay"]["checks"]["jointverify"]["matching"]
