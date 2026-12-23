@@ -99,7 +99,9 @@ def _fields(card):
     if (not 2 <= len(focus) <= 36 or focus in _GENERIC or project and project not in focus
             or not re.fullmatch(r"[\w ·-]+", focus)):
         return
-    slot = card.subject, pred, project or focus, focus
+    # Personal facts and a namesake project are separate even when the
+    # event title is identical to the project's name.
+    slot = card.subject, pred, card.scope, focus
     if frame is None:
         if project and "|" not in card.value:
             yield _Field(-1, focus, pred, card.value, (*slot, ""))
@@ -338,6 +340,18 @@ def _withheld_dates(reports):
     return {r.parent for r in reports.values() if r.kind == "change" and not r.visible}
 
 
+def _predecessor(current, atom, text):
+    """Multiple live values require an explicitly named, unique predecessor."""
+    if len(current) <= 1:
+        return current[0] if current else None
+    old = atom.get("previous_value", "")
+    if (atom.get("update_intent") not in ("change", "correction") or not atom.get("intent_grounded")
+            or not old or not _literal(old, text)):
+        return None
+    cited = [r for r in current if r.field.value in text]
+    return cited[0] if len(cited) == 1 and cited[0].field.value == old else None
+
+
 def _overrides(reports, day):
     """A corrected ordinary assignment still yields to a dated exception."""
     hidden = {r.parent for r in reports.values() if r.kind == "exception" and r.active(day)}
@@ -352,7 +366,7 @@ def _overrides(reports, day):
 def _reports(store, *, conversation="", known_at=""):
     """Rebuild intervals in observation order. Read only facts and source coordinates."""
     sql = """
-        SELECT e.card_id,e.position,e.relation,e.parent_id,e.parent_position,e.instance,r.rowid,
+        SELECT e.card_id,e.position,e.relation,e.parent_id,e.parent_position,e.instance,r.rowid,r.conversation_id,
                (h.revision_id=e.revision_id AND EXISTS (
                    SELECT 1 FROM memory_evidence v WHERE v.card_id=e.card_id AND v.source_id=e.source_id)
                 AND NOT EXISTS (
@@ -368,13 +382,22 @@ def _reports(store, *, conversation="", known_at=""):
         return {}
     cards = {}
     reports = {}
-    for cid, pos, kind, parent, parent_pos, instance, order, live in selected:
+    conversations = {}
+    for cid, pos, kind, parent, parent_pos, instance, order, thread, live in selected:
         if cid not in cards:
             cards[cid] = store.get(cid)
         card = cards[cid]
         field = next((f for f in _fields(card) if f.position == pos), None)
         if not field:
             continue
+        if parent:
+            # An earlier experimental database may contain a relation
+            # across scopes. It must not override or backfill either side.
+            prior = reports.get((parent, parent_pos))
+            if (not prior or prior.field.slot != field.slot or prior.instance != instance
+                    or conversations[parent] != thread):
+                continue
+        conversations[cid] = thread
         visible = bool(live and not card.forgotten and not card.corrected_by and not card.valid_to)
         _observe(reports, _Report(card, field, kind, card.valid_from, visible, (parent, parent_pos),
                                  instance, order))
@@ -442,12 +465,15 @@ class EventHistory:
                 continue
             current = [r for r in related if r.active(session.date) and r.kind != "exception"
                        and parse_day(r.start) <= parse_day(card.valid_from)]
-            previous = current[0] if len(current) == 1 else None
+            previous = _predecessor(current, atom, text)
             deps = {cid for cid, _ in atom.get("_fact_dependencies", ())}
             bound = bool(previous and deps == {previous.card.id})
             if (deps and not bound) or (field.focus not in text and not bound):
                 continue
             kind = _movement(atom, text, previous, field, bound) if previous else ""
+            if len(current) > 1 and not kind and previous:
+                # A weak link must not remove a member of a parallel set.
+                continue
             # This is a visibility barrier only for explicit resolved-state
             # queries. Never rewrite a report, invent a link, or hide evidence
             # from the normal reader when direction or timing remains unclear.
@@ -471,7 +497,7 @@ class EventHistory:
                                     True, parent, instance, order))
 
     def at(self, conversation_id, valid_at, known_at=None):
-        """Read verified field versions for one conversation. Both cutoffs are end of day."""
+        """Read verified reports at two day cutoffs. Multiple reports need not be exclusive."""
         _, day, known = query_dates(None, valid_at, known_at)
         if not conversation_id or not day or known_at is not None and not known:
             raise ValueError("A conversation id and valid day cutoffs are required")
@@ -484,16 +510,25 @@ class EventHistory:
             conflicts = set(self.store.conn.execute(
                 "SELECT d.parent_id,d.parent_position FROM event_conflicts_v1 d"
                 " JOIN cards c ON c.id=d.child_id"
+                " JOIN cards p ON p.id=d.parent_id AND p.scope=c.scope"
                 " JOIN event_reports_v1 e ON e.card_id=d.parent_id AND e.position=d.parent_position"
                 " JOIN source_revisions r ON r.revision_id=e.revision_id"
                 " WHERE r.conversation_id=? AND (?='' OR c.observed_at<=?)"
                 " AND (d.retrospective=1 OR c.observed_at<=?)",
                 (conversation_id, known or "", known or "", day)))
             withheld = _withheld_dates(reports)
-            return [dict(card_id=r.card.id, turn=r.card.turn_start, focus=r.field.focus,
+            selected = [r for r in active if r.key not in conflicts
+                        and (r.kind == "exception" or r.key not in overrides)]
+            # Count visible alternatives only. A hidden value cannot leak
+            # through the multiplicity flag on a surviving report.
+            values = defaultdict(set)
+            for r in selected:
+                values[r.field.slot, r.instance].add(r.field.value)
+            return [dict(card_id=r.card.id, turn=r.card.turn_start, focus=r.field.focus, scope=r.card.scope,
                          role=r.field.role, value=r.field.value, relation=r.kind, valid_from=r.start,
+                         multiple_values=len(values[r.field.slot, r.instance]) > 1,
                          valid_to=None if r.key in withheld else r.end or None, observed_at=r.card.observed_at)
-                    for r in active if r.key not in conflicts and (r.kind == "exception" or r.key not in overrides)]
+                    for r in selected]
 
     def project(self, cards, *, valid_at=None, known_at=None, history=False):
         """Return copies for ranking and budgeting, preserving the ids of the supporting facts."""

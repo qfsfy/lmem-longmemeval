@@ -424,3 +424,120 @@ def test_unresolved_parent_purge_discards_warning_without_linking_a_new_report()
         assert not values(m, 7)
         write(m, "fresh", 9, "书展负责人是乐羽。", "书展 | 负责人=乐羽")
         assert values(m, 12) == ["乐羽"]
+
+
+def _parallel_reports(m):
+    write(m, "first", 1, "书展负责人是知远，地点在北楼。", "书展 | 负责人=知远 | 地点=北楼")
+    write(m, "second", 3, "书展负责人是夏雪。", "书展 | 负责人=夏雪")
+
+
+def _visible_versions(m, at, known):
+    rows = m.event_history.at("book", day(at), day(known))
+    return {r["value"]: r["multiple_values"] for r in rows}
+
+
+@pytest.mark.parametrize("mode,text", [
+    ("change", "书展负责人从知远换成了遥遥。"),
+    ("correction", "书展负责人上次说错了，不是知远，实际是遥遥。"),
+])
+@pytest.mark.parametrize("minutes", [0, 30, None])
+def test_parallel_versions_only_change_the_one_named_in_the_evidence(mode, text, minutes):
+    with memory(minutes=minutes) as m:
+        _parallel_reports(m)
+        write(m, "replacement", 6, text, "书展 | 负责人=遥遥", intent=mode, prior="知远")
+        assert _visible_versions(m, 8, 2) == {"知远": False, "北楼": False}
+        assert _visible_versions(m, 4, 4) == {"知远": True, "夏雪": True, "北楼": False}
+        earlier = "知远" if mode == "change" else "遥遥"
+        assert _visible_versions(m, 2, 8) == {earlier: False, "北楼": False}
+        assert _visible_versions(m, 4, 8) == {earlier: True, "夏雪": True, "北楼": False}
+        assert _visible_versions(m, 7, 8) == {"遥遥": True, "夏雪": True, "北楼": False}
+        for at, name in ((2, earlier), (8, "遥遥")):
+            evidence = str(m.search("书展负责人和地点", valid_at=day(at), known_at=day(8)))
+            assert name in evidence and "北楼" in evidence
+            assert ("夏雪" in evidence) == (at == 8)
+            assert ("知远" in evidence) == (name == "知远")
+        assert all(not c.corrected_by and not c.valid_to for c in m.store.all_cards())
+
+
+@pytest.mark.parametrize("text,prior", [
+    ("书展负责人从知远换成了遥遥。", "夏雪"), ("书展负责人从知远换成了遥遥。", ""),
+    ("书展负责人从知远换成了遥遥，其他人夏雪不变。", "知远"),
+    ("书展负责人从小知远换成了遥遥。", "知远"), ("书展负责人换成遥遥，不再是知远。", "知远"),
+    ("有人提议书展负责人从知远换成了遥遥。", "知远"),
+    ("书展负责人换成了遥遥。", "知远"),
+])
+def test_parallel_versions_do_not_guess_a_predecessor(text, prior):
+    with memory() as m:
+        _parallel_reports(m)
+        write(m, "third", 6, text, "书展 | 负责人=遥遥", intent="change", prior=prior)
+        assert _visible_versions(m, 7, 8) == {"知远": True, "夏雪": True, "北楼": False}
+        assert not m.store.conn.execute("SELECT 1 FROM event_reports_v1 WHERE parent_id<>''").fetchone()
+
+
+@pytest.mark.parametrize("mode", ["forget", "replace", "purge"])
+def test_parallel_marker_only_counts_visible_reports(mode):
+    with memory() as m:
+        _parallel_reports(m)
+        other = m.store.all_cards()[-1]
+        if mode == "forget":
+            m.store.apply_forget("privacy", [other.id], [], day(4))
+        elif mode == "replace":
+            m.capture_source_session(Session("second", day(3), [Turn("user", "消息已更新。")],
+                                             conversation_id="book"))
+        else:
+            m.sources.purge_session("second", preview=False)
+        assert _visible_versions(m, 8, 8) == {"知远": False, "北楼": False}
+        if mode == "forget":
+            m.store.restore_forget_cards("privacy")
+            assert _visible_versions(m, 8, 8) == {"知远": True, "夏雪": True, "北楼": False}
+
+
+@pytest.mark.parametrize("source,destination", [("personal", "project:书展"), ("project:书展", "personal")])
+@pytest.mark.parametrize("mode,text", [
+    ("change", "书展负责人从知远换成了夏雪。"),
+    ("correction", "书展负责人上次说错了，不是知远，实际是夏雪。"),
+    ("change", "书展负责人换成夏雪，不再是知远。"),
+    ("change", "今天书展负责人临时从知远换成夏雪。"),
+])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_namesake_project_cannot_override_a_personal_field_or_the_reverse(
+        source, destination, mode, text, legacy, monkeypatch):
+    from dataclasses import replace
+    from lmem.memory import event_history
+
+    fields = event_history._fields
+
+    def legacy_fields(card):
+        for field in fields(card):
+            yield replace(field, slot=(*field.slot[:2], field.focus, *field.slot[3:]))
+
+    with memory() as m:
+        with monkeypatch.context() as patch:
+            if legacy:
+                patch.setattr(event_history, "_fields", legacy_fields)
+            write(m, "a", 1, "书展负责人是知远。", "书展 | 负责人=知远", scope=source)
+            timed = dict(date=day(5), time_precision="day") if "今天" in text else {}
+            write(m, "b", 5, text, "书展 | 负责人=夏雪", scope=destination, intent=mode, prior="知远", **timed)
+        rows = m.store.conn.execute(
+            "SELECT parent_id FROM event_reports_v1 WHERE parent_id<>'' UNION ALL "
+            "SELECT parent_id FROM event_conflicts_v1").fetchall()
+        assert len(rows) == int(legacy)
+        assert _visible_versions(m, 5, 8) == {"知远": False}
+        assert _visible_versions(m, 8, 8) == {"知远": False}
+        assert _visible_versions(m, 2, 8) == {"知远": False}
+        earlier = m.search("书展负责人", valid_at=day(2), known_at=day(8))
+        assert "夏雪" not in str(earlier) and "知远" in str(earlier)
+        assert m.event_history.at("book", day(5))[0]["scope"] == source
+        assert len(m.store.all_cards()) == 2
+
+
+def test_namesake_fields_only_count_alternatives_within_their_own_scope():
+    with memory() as m:
+        _parallel_reports(m)
+        write(m, "third", 5, "书展负责人是安晴。", "书展 | 负责人=安晴", scope="personal")
+        write(m, "later", 7, "书展负责人从安晴换成遥遥。", "书展 | 负责人=遥遥",
+              intent="change", prior="安晴", scope="personal")
+        rows = m.event_history.at("book", day(8))
+        assert {(r["scope"], r["value"], r["multiple_values"]) for r in rows} == {
+            ("project:书展", "知远", True), ("project:书展", "夏雪", True),
+            ("project:书展", "北楼", False), ("personal", "遥遥", False)}
