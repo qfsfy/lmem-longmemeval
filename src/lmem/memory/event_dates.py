@@ -246,6 +246,19 @@ def weekday_commas(text: str, left: int) -> set[int]:
             for i in range(pair.start(), pair.end()) if text[i] == ","}
 
 
+_PARTIAL_OR_NAMED = re.compile(rf"{PARTIAL_DAY.pattern}|\b{_MONTH_DAY}\b", re.I)
+
+
+def english_partial_day(clause: str) -> re.Match | None:
+    """Accept one local month/day, with or without 'on'. Weekday pairs need a full date."""
+    if _WEEK_LABEL.search(clause):
+        return None
+    matches = list(_PARTIAL_OR_NAMED.finditer(clause))
+    if len(matches) == 1 and matches[0][0].isascii() and not PERIOD_RANGE.match(clause, matches[0].end()):
+        return matches[0]
+    return None
+
+
 def paired_weekday(clause: str) -> tuple[re.Match | None, bool]:
     """A paired weekday must be unique and consistent with the absolute date."""
     pair = _WEEKDAY_DATE.search(clause) if _WEEK_LABEL.search(clause) else None

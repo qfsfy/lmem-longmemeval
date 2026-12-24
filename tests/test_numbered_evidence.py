@@ -84,6 +84,8 @@ def test_time_and_option_can_coexist_without_protecting_a_second_item():
     "第一项适合哪个年龄组？", "你推荐的第一项包含小组课吗？", "第一项包不包括第二个自然月？",
     "How much was the first option for a group of four?",
     "Does the first option include the group discount?",
+    "Was your first option near 第一家 restaurant?",
+    "Did my 第二部手机 cost more than the first option?",
 ])
 def test_descriptive_nouns_do_not_change_the_requested_position(question):
     from systems.evidence import host_fact
@@ -97,6 +99,7 @@ def test_descriptive_nouns_do_not_change_the_requested_position(question):
     "第一或第二项选哪个？", "第 １、２ 项价格呢？", "第一和最后一项哪个好？",
     "Was the first or second one cheaper?", "Compare the 1st and 2nd options.",
     "How much were the first and the last entries?",
+    "Which of the first and second options works with my 第一部手机?",
 ])
 def test_parallel_ordinals_share_the_classifier_and_keep_all_targets(question):
     card = reversed_list()
@@ -151,7 +154,8 @@ def test_two_distinct_requested_entries_cannot_be_reduced_to_one():
     assert budget_evidence([card], question)[0] == [card]
 
 
-@pytest.mark.parametrize("question", ["What was the first item?", "第三项是什么？", "What was the 4th option?"])
+@pytest.mark.parametrize("question", ["What was the first item?", "第三项是什么？", "What was the 4th option?",
+                                      "Was your first option near 第一家 restaurant?"])
 def test_missing_original_position_is_not_filled_by_the_next_name(question):
     frame = EventFrame("Places", items=("Birch", "Aspen"), layout=((None, (0, 0, 5), None, None, (1, 0, 5)),))
     card = card_for(frame)
@@ -258,6 +262,9 @@ def test_independently_indexed_sections_keep_original_prices_and_conditions():
     assert "Ferry" not in prompt and "€90" not in prompt
     assert not budget_evidence([card], "第二组第二项的价格是多少？")[0]
     assert not budget_evidence([card], question, per_card_tokens=limit - 1)[0]
+    mixed = "Did my 第一部手机 cost more than the last option of group 2?"
+    assert budget_evidence([card], mixed, per_card_tokens=limit)[0] == [wanted]
+    assert not budget_evidence([card], "Is the second option of group 2 near 第一家 restaurant?")[0]
 
 
 def test_real_generator_receives_the_same_titles_as_the_budgeted_card():

@@ -1511,10 +1511,8 @@ class InteractiveMemory:
         if (not meta.get("source_recall_attempted") and self.llm_choice.protocol != "mock" and budget.remaining >= 64
                 and ans.lower().strip(". !") == ABSTAIN_PHRASE and bm25_top >= 3):
             focus = final_cards[:8]
-            lines2 = evidence_lines(focus, question=question)
             _, retry_answer = self._generate_cited(
-                question, (f"Question date: {as_of or 'unknown'}\nQuestion: {question}\n"
-                      "\nMemories:\n" + "\n".join(lines2)),
+                question, build_prompt(focus, question, as_of),
                 [c.brief(i) for i, c in enumerate(focus, 1)], budget=budget, retry=True)
             ans2 = retry_answer.answer
             meta["retried"] = True
@@ -1685,16 +1683,17 @@ class InteractiveMemory:
     def _verify_quality(self, question, check, final_cards):
         """Verify one group using only its own sources, preserving original numbers."""
         from lmem.pipeline.generator import parse_verdict, ReaderVerdict
-        from systems.prompts import SOURCE_QUOTE_INSTRUCTIONS, VERIFY_SYSTEM
+        from systems.prompts import SOURCE_QUOTE_INSTRUCTIONS, VERIFY_SYSTEM, verification_body
         indices, proposed = check
-        lines = evidence_lines(final_cards, question=question)
-        body = "\n".join(lines[i - 1] for i in indices)
-        selected = [final_cards[i - 1].brief(i) for i in indices]
+        # Uncited turns must leave neither an order label nor a gap.
+        cards = [final_cards[i - 1] for i in indices]
+        body = verification_body(cards, question, indices)
+        selected = [card.brief(i) for card, i in zip(cards, indices, strict=True)]
         quote_rules = SOURCE_QUOTE_INSTRUCTIONS if any(e["kind"] == "source_excerpt" for e in selected) else ""
         try:
             comp = self._complete(
                 task="verify", system=VERIFY_SYSTEM + quote_rules,
-                user=f"Question: {question}\nDraft and claims to check: {proposed}\nMemories:\n{body}",
+                user=f"Question: {question}\nDraft and claims to check: {proposed}\n{body}",
                 extra={"evidence": selected, "question": question, "reader_stage": "verify"})
             return parse_verdict(comp.text, question)
         except Exception:
@@ -1703,19 +1702,19 @@ class InteractiveMemory:
     def _check_legacy_reader(self, question, answer, cards):
         """Released whole-packet yes/no protocol; an explicit no shows the records."""
         from lmem.pipeline.generator import ReaderVerdict
-        from systems.prompts import LEGACY_VERIFY_SYSTEM, SOURCE_QUOTE_INSTRUCTIONS
+        from systems.prompts import LEGACY_VERIFY_SYSTEM, SOURCE_QUOTE_INSTRUCTIONS, verification_body
         evidence = [c.brief(i) for i, c in enumerate(cards, 1)]
         claims = answer.supported_claims(len(cards))
         mapping = "\n".join(f"{item['claim']} -> {item['citations']}" for item in claims)
         proposed = answer.answer
         if mapping:
             proposed += "\nCheck each claim using ONLY its indicated memory numbers:\n" + mapping
-        body = "\n".join(evidence_lines(cards, question=question))
+        body = verification_body(cards, question)
         quote_rules = SOURCE_QUOTE_INSTRUCTIONS if any(c.kind == "source_excerpt" for c in cards) else ""
         try:
             result = self._complete(
                 task="verify", system=LEGACY_VERIFY_SYSTEM + quote_rules,
-                user=f"Question: {question}\nProposed answer: {proposed}\nMemories:\n{body}",
+                user=f"Question: {question}\nProposed answer: {proposed}\n{body}",
                 extra={"evidence": evidence, "question": question, "reader_stage": "verify"})
             text = (result.text or "").strip().lower()
             if text.startswith("yes"):

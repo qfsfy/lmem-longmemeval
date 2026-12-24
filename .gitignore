@@ -43,6 +43,12 @@ deliverables/lmem-clean-*/
 
 # 本地保留但不再发布的资料（评测、回归、答辩与个人素材）
 /tests/*
+!/tests/test_chinese_time.py
+!/tests/test_chinese_choices.py
+!/tests/test_chinese_quantity.py
+!/tests/test_chinese_chronology.py
+!/tests/test_chinese_context_probe.py
+!/tests/test_chinese_evaluation_report.py
 !/tests/test_benchmark_routes.py
 !/tests/test_frozen_session_audit.py
 !/tests/test_fact_context.py

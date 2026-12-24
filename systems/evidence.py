@@ -6,11 +6,12 @@ import re
 import unicodedata
 from dataclasses import dataclass, replace
 
+from lmem.memory import chinese_choice
 from lmem.memory.input_pipeline import _token_units, estimate_tokens
 from lmem.memory.events import _ORDINALS, requested_items as _requested_items
 from lmem.textutils import tokenize
 
-EVIDENCE_VERSION = "bounded-evidence-v3"
+EVIDENCE_VERSION = "bounded-evidence-v6"
 DEFAULT_EVIDENCE_TOKENS = 6000
 DEFAULT_CARD_TOKENS = 1000
 
@@ -50,7 +51,7 @@ _TIME_UNIT = re.compile(r"\s*(?:(?:自然|工作|交易)\s*[年月周日]|[年�
 _NUMBER = r"[\d一二三四五六七八九十]+"
 _ZH_ORDINAL = rf"(?:第\s*{_NUMBER}|最后\s*一)"
 _ZH_POSITIONS = re.compile(
-    rf"({_ZH_ORDINAL}(?:\s*(?:或者|[和或与及、,/])\s*(?:{_ZH_ORDINAL}|{_NUMBER}))*)\s*([项条个种款组組])")
+    rf"({_ZH_ORDINAL}(?:\s*(?:或者|[和或与及、,/])\s*(?:{_ZH_ORDINAL}|{_NUMBER}))*)\s*([{chinese_choice.UNITS}组組])")
 _EN_ORDINAL = r"\b(?:" + "|".join(_ORDINALS) + r"|last|\d{1,3}(?:st|nd|rd|th))\b"
 _EN_SERIES = re.compile(
     rf"({_EN_ORDINAL}(?:\s*(?:(?:,\s*)?(?:and|or)\b|[,&/])\s*(?:the\s+)?{_EN_ORDINAL})+)\s+(\w+)", re.I)
@@ -80,7 +81,7 @@ def _position_text(text: str) -> str:
         numbers = re.findall(r"最后\s*一|" + _NUMBER, words)
         if unit in "组組":
             return "第0组" if len(numbers) > 1 else match[0]
-        return "".join(ordinal(number) + unit for number in numbers)
+        return " ".join(ordinal(number) + unit for number in numbers)
 
     def english(match):
         words, noun = match.groups()
@@ -115,8 +116,12 @@ def _original_positions(card, question) -> tuple[_Choice, ...] | None:
         if group is not None and group != g:
             return None
         options = frame.options
+        names = tuple(o.name if o else None for o in options)
+        positions = _requested_items(question, len(options), topic=(frame.focus, names))
+        if not positions:
+            return ()
         targets = []
-        for n in sorted(_requested_items(question, len(options))):
+        for n in sorted(positions):
             if not 1 <= n <= len(options) or options[n - 1] is None:
                 return None
             targets.append(_Choice(n - 1, g if total > 1 else None, n, options[n - 1].name))
@@ -129,7 +134,10 @@ def _original_positions(card, question) -> tuple[_Choice, ...] | None:
     for g, row in enumerate(frame.layout, 1):
         if group is not None and g != group:
             continue
-        for n in sorted(_requested_items(question, len(row))):
+        positions = _requested_items(question, len(row), topic=(frame.focus, frame.section_labels[g - 1]))
+        if not positions:
+            return ()
+        for n in sorted(positions):
             if not 1 <= n <= len(row) or row[n - 1] is None:
                 return None
             index, start, end = row[n - 1]
@@ -249,7 +257,9 @@ def host_fact(card, question: str, limit: int = 400) -> str:
 def budget_evidence(cards, question: str = "", *, max_tokens: int = DEFAULT_EVIDENCE_TOKENS,
                     per_card_tokens: int = DEFAULT_CARD_TOKENS, mark_superseded: bool = False):
     """Budget actual rendered evidence lines, retaining order and stable card IDs."""
-    from systems.prompts import evidence_line
+    from systems.prompts import chinese_question, evidence_line, turn_tags
+    ordered = chinese_question(question)
+    tag_units = 0
     selected, used_units, clipped = [], 0, 0
     for card in cards:
         remaining = max_tokens - (used_units + 5) // 6
@@ -261,6 +271,10 @@ def budget_evidence(cards, question: str = "", *, max_tokens: int = DEFAULT_EVID
         targets = _original_positions(card, question)
         if targets is None:
             continue
+        # Including a second turn can add a label retroactively. Charge the
+        # change for the whole visible packet, including multi-digit ranks.
+        new_tags = _token_units("".join(turn_tags([*selected, card]))) if ordered else 0
+        start += new_tags - tag_units
         if targets:
             # The visible names remain fixed during clipping. Charge their
             # actual rendered cost, including citation numbers and dates.
@@ -283,6 +297,7 @@ def budget_evidence(cards, question: str = "", *, max_tokens: int = DEFAULT_EVID
         clipped += candidate.content != card.content
         selected.append(candidate)
         used_units = cost
+        tag_units = new_tags
     return selected, {"evidence_budget_tokens": max_tokens, "evidence_estimated_tokens": (used_units + 5) // 6,
                       "evidence_clipped_cards": clipped, "evidence_omitted_cards": len(cards) - len(selected),
                       "evidence_budget_version": EVIDENCE_VERSION}

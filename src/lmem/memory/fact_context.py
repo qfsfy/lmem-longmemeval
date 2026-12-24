@@ -31,6 +31,8 @@ _PARTICIPANTS = frozenset((
     "当事人", "参与人", "参与者", "经办人", "负责人", "所有人", "主人", "组织者",
     "寄件人", "发件人", "收件人", "赠与人", "接收人", "买家", "卖家", "借款人",
     "借用人", "出借人", "承租人", "出租人", "房东", "司机", "作者", "发言人",
+    "付款人", "收款人", "签收人", "收货人", "退还人", "归还人", "领用人", "接收方",
+    "联系人", "委托人", "受托人", "人物", "操作人", "报名人", "保管人", "交付人",
 ))
 
 _NON_NAMES = frozenset({
@@ -259,6 +261,8 @@ def select_reply_cards(store, candidates, conversation_id, cutoff, visible_ids, 
 
 
 def _render(card, speaker, cutoff, *, section=None, followup=""):
+    from .chinese_choice import compatible
+
     data = dict(day=card.observed_at, speaker=speaker, subject=card.subject,
                 predicate=card.predicate, value=card.value)
     if card.event:
@@ -271,7 +275,7 @@ def _render(card, speaker, cutoff, *, section=None, followup=""):
         if section is not None:
             position, total = section
             names = card.event.section_labels[position - 1]
-            if not any(names):
+            if not any(names) or not compatible(followup, card.event.focus, names):
                 return ""
             data.update(group={"position": position, "total": total}, items=names)
             mentioned = requested_items(followup, len(names))

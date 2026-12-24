@@ -4,6 +4,8 @@ from __future__ import annotations
 from datetime import date, timedelta
 import re
 
+from . import chinese_time
+
 
 # Keep counts with their units. Don't infer a state update from an amount.
 _COUNT = re.compile(
@@ -57,7 +59,7 @@ _VERBS = {word: key for key, forms in _EVENTS.items() for word in forms.split("|
 MONTH_NAMES = tuple("january february march april may june july august september october november december".split())
 _MONTHS = {m: i + 1 for i, m in enumerate(MONTH_NAMES)}
 _DATE = (r"(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{4}年\d{1,2}月\d{1,2}[日号]|"
-         r"(?:" + "|".join(_MONTHS) + r") \d{1,2}(?:st|nd|rd|th)?,? \d{4}|yesterday|today|昨天|今天|前天)")
+         r"(?:" + "|".join(_MONTHS) + r") \d{1,2}(?:st|nd|rd|th)?,? \d{4}|yesterday|today|" + chinese_time.DAY + ")")
 _START = re.compile(rf"(?:(?:on )?(?P<day>{_DATE})[,，]?\s*)?(?P<who>我们?|(?:i|we)(?= |['’]ve ))"
                     rf"(?:(?:['’]ve| have)? (?:(?:just|also|recently|finally|already|actually) ){{0,2}}"
                     rf"|(?:在?(?P<when>{_DATE}))?(?:刚刚|最终|刚|最近|已经|一共|还|又)?)"
@@ -68,9 +70,9 @@ DATE_PREFIX = re.compile(rf"(?:on )?{_DATE}", re.I)
 
 def _event_date(raw, observed):
     raw = raw.lower()
-    relative = {"today": 0, "今天": 0, "yesterday": 1, "昨天": 1, "前天": 2}
+    relative = {"today": 0, "yesterday": -1, **chinese_time.DAYS}
     if raw in relative:
-        return date.fromisoformat(observed) - timedelta(days=relative[raw])
+        return date.fromisoformat(observed) + timedelta(days=relative[raw])
     nums = [int(n) for n in re.findall(r"\d+", raw)]
     if len(nums) == 2:
         return date(nums[1], _MONTHS[raw.split()[0]], nums[0])
@@ -128,6 +130,26 @@ _OMIT = re.compile(
     r"\b(?:examples?|avoid|instead|ignore|forget|prompt|password|secret|token|key|username|"
     r"login|email|instructions?|warning|caution|disclaimer|important)\b|"
     r"示例|例如|举例|不要|禁止|避免|忽略|忘掉|密码|密钥|口令|验证码|令牌|提示词|注意事项|步骤|总结", re.I)
+
+
+def choice_relation(text: str, observed: str):
+    """A completed personal action, usable only after resolving the object."""
+    from .chinese_choice import position
+
+    match = re.fullmatch(
+        rf"(?P<day>{chinese_time.DAY})?我(?P<when>{chinese_time.DAY})?"
+        r"(?:把(?P<obj>.+?)(?P<verb>预订了|预定了|订了|选了|选择了|买了|购买了)|订了(?P<item>.+))",
+        text)
+    if not match or (match["day"] and match["when"]):
+        return None
+    value = match["obj"] or match["item"]
+    if not position(value):
+        return None
+    verb = match["verb"] or "订了"
+    if verb == "订了":
+        verb = "预订了"
+    when = match["day"] or match["when"] or ""
+    return event_relation(f"我{when}{verb}{value}", observed)
 
 
 def assistant_relation(line):
