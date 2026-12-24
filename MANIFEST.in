@@ -15,6 +15,7 @@ recursive-include systems *.py
 include docs/安装部署.md docs/使用说明书.md docs/统一JSON配置.md docs/记忆空间与隔离.md docs/架构设计文档.md docs/接口文档.md
 include docs/项目架构与短板.md docs/信息更新调研与验证.md docs/时间状态更新实测.md
 include docs/助手跨会话验收.md docs/记忆类型实验.md
+include docs/中文记忆架构调研.md
 include docs/记忆质量与回退.md docs/结构化事实抽取与泛化.md docs/事实细节与跨轮指代.md
 include docs/结构化事件与助手答复.md docs/结构化事件评测.md
 include docs/release-audit-2026-11-29.md
@@ -26,6 +27,7 @@ include scripts/windows/launcher.cs scripts/windows/lmem-cli.cmd scripts/windows
 include docs/assets/lmem-first-note.png
 include docs/evidence/memory-types-20261125/working-local12.json
 include docs/evidence/memory-types-20261212/summary.json
+include docs/evidence/zh-architecture-20261223/summary.json
 include docs/evidence/memory-quality-20261212/summary.json
 include docs/evidence/event-frames-20261220/summary.json
 include docs/evidence/memory-types-20261125/oracle500-summary.json docs/evidence/memory-types-20261125/oracle500-reproducibility.json
@@ -39,6 +41,7 @@ include docs/evidence/oracle500-20261127/gpt61-sol-judge/batch-0[1-9]/manifest.j
 include docs/evidence/oracle500-20261127/gpt61-sol-judge/batch-1[0-9]/manifest.json docs/evidence/oracle500-20261127/gpt61-sol-judge/batch-1[0-9]/attempt-01.json
 include docs/evidence/oracle500-20261127/gpt61-sol-judge/batch-2[0-5]/manifest.json docs/evidence/oracle500-20261127/gpt61-sol-judge/batch-2[0-5]/attempt-01.json
 include scripts/benchmark_semantic_updates.py scripts/benchmark_glm_updates.py
+include scripts/audit_dialogue_state.py scripts/probe_dialogue_groups.py
 include scripts/benchmark_working_memory.py scripts/benchmark_product_oracle.py
 include scripts/oracle_snapshot.py
 include scripts/benchmark_memory_types.py scripts/benchmark_frozen_types.py
@@ -59,6 +62,9 @@ prune research
 prune reports
 prune deliverables
 prune tests
+include tests/test_dialogue_state_audit.py
+include tests/test_dialogue_groups.py
+include tests/test_dialogue_research_report.py
 include tests/test_api_validation.py tests/test_assistant_onboarding.py tests/test_attribution_and_derived.py tests/test_bitemporal_queries.py
 include tests/test_answer_budget.py tests/test_bounded_evidence.py tests/test_desktop_first_use.py tests/test_dialogue_retrieval.py
 include tests/test_fact_projection.py
