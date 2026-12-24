@@ -1164,6 +1164,7 @@ class AtomStore:
             store.conn.commit()
         store.run_write(initialize_meta)
         self.sources = SourceRepository(store, derived_only=derived_only)
+        self.event_history = None
         self.derived_only = derived_only
 
     def _find_duplicate(self, a: dict, session: Session, *, indexed: bool = False) -> MemoryCard | None:
@@ -1184,6 +1185,10 @@ class AtomStore:
                    and predicate in UPDATE_PREDICATES
                    else self.store.active_at(day))
         for old in options:
+            # A later, independently grounded primary must survive when the
+            # optional detail channel is disabled. Keep its provenance separate.
+            if old.is_reply_detail != bool(a.get("_reply_detail")):
+                continue
             if (old.forgotten or old.subject != a.get("subject", "user") or old.scope != a.get("scope", "personal")
                     or old.assertion_type != a.get("assertion_type", "fact")
                     or old.condition != a.get("condition", "")):
@@ -1229,6 +1234,8 @@ class AtomStore:
                                                   if r.get("evidence_kind") != "antecedent"])
             return {"status": "deduped", "card_id": hit.id}
         card = atom_to_card(a, session)
+        if a.get("_reply_detail") and card.is_assistant_statement:
+            card.atom_kind = "reply_detail"
         if corrections:
             self._inherit_corrected_interval(card, corrections)
 
@@ -1398,6 +1405,37 @@ class AtomStore:
         r = self.add_atom_with_status(a, session)
         return r["card_id"] if r["status"] == "landed" else None
 
+    def reply_detail_room(self, requested: int = 1) -> int:
+        """Check before paying for recovery and again under the publication lock."""
+        limit = self.CAPACITY if self._capacity_override is _DEFAULT_CAPACITY else self._capacity_override
+        if limit is None:
+            return requested
+        with self.store.read_snapshot():
+            count = self.store.conn.execute("SELECT count(*) FROM cards WHERE forget_request_id IS NULL").fetchone()[0]
+        return min(requested, max(0, limit - count))
+
+    def publish_reply_details(self, session, extra: list[dict], stats: AtomApplyStats) -> int:
+        """Append verified assistant fields under the primary publish lock, after rules."""
+        room = self.reply_detail_room(len(extra))
+        added = 0
+        for atom in extra:
+            if (added >= room or stats.choice_unavailable or not atom.get("source_refs")
+                    or atom.get("assertion_type") != "assistant_statement"
+                    or not self.sources.supports_available(session, atom["source_refs"])):
+                stats.atoms_withdrawn += 1
+                continue
+            status = self.add_atom_with_status(dict(atom, _reply_detail=True), session)["status"]
+            if status == "landed":
+                added += 1
+                stats.atoms_added += 1
+            elif status == "deduped":
+                stats.atoms_deduped += 1
+            elif status == "skipped_source_copy":
+                stats.atoms_skipped_source_copy += 1
+            else:
+                stats.atoms_skipped_tombstone += 1
+        return added
+
     # -------- Forget：容量 × (重要度主导 + 时效/访问加性修正) --------
     def _enforce_capacity(self, today: str) -> int:
         """容量淘汰（既有物理删除兜底路径，非 forget 链路）。
@@ -1428,7 +1466,9 @@ class AtomStore:
             # 加性混合：重要度始终占主导（乘法形式在 acc=0 时会坍缩为 0）
             return imp * (0.7 * recency + 0.3 * access)
 
-        ranked = sorted(cards, key=evict_score)
+        # Spare capacity is temporary. On a later write, reclaim details
+        # before applying the existing eviction policy to ordinary cards.
+        ranked = sorted(cards, key=lambda c: (not c.is_reply_detail, evict_score(c)))
         doomed = ranked[: len(cards) - limit]
 
         def _purge() -> int:
@@ -1617,6 +1657,7 @@ class AtomStore:
             atom_dicts = checked
         ordered = _order_semantic_atoms(atom_dicts) if semantic_updates else atom_dicts
         stats.atoms_withdrawn += len(atom_dicts) - len(ordered)
+        landed = []
         for a in ordered:
             corrections, confirmations = (), []
             if self.guard_updates:
@@ -1643,10 +1684,14 @@ class AtomStore:
             stats.cards_evicted += r.get("cards_evicted", 0)
             if r["status"] == "landed":
                 stats.atoms_added += 1
+                if self.event_history is not None:
+                    landed.append((a, r["card_id"]))
             elif r["status"] == "deduped":
                 stats.atoms_deduped += 1
             else:
                 stats.atoms_skipped_tombstone += 1
+        if landed:
+            self.event_history.record(session, landed)
         # Rules supplement missing facts, never append a transcript to the semantic layer.
         # An interpreted slot (including a withheld update) belongs to the model.
         for item in (() if self.derived_only else rule_facts(session, skip_turns=deferred_turns)):

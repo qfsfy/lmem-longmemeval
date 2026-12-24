@@ -362,6 +362,7 @@ def recent_facts(store, session: Session, *, max_tokens: int = 360,
             " WHERE r.conversation_id=? AND r.session_id<>? AND r.date<=? AND (? IS NULL OR r.rowid<?)"
             " AND c.kind IN ('atom','profile','fact','note') AND c.forget_request_id IS NULL"
             " AND c.subject<>'' AND c.predicate<>'' AND c.value<>'' AND c.assertion_type<>'unresolved'"
+            " AND c.atom_kind IS NOT 'reply_detail'"
             " AND (c.assertion_type='assistant_statement')=?"
             " ORDER BY r.date DESC,r.rowid DESC,c.turn_start DESC,c.rowid DESC LIMIT 16")
         params = (session.conversation_id, session.session_id, cutoff.isoformat(), horizon, horizon)

@@ -271,6 +271,7 @@ class MemoryStore:
             self._migrate()
             self.conn.executescript(_INDEX_DDL)
         self._index = _BM25()
+        self._ordinary_index = self._index
         self._lexical_revision = None
         # 唯一 DecayConfig 挂载点（design §4.1：默认关闭；InteractiveMemory/V8 注入）
         self.decay_cfg = DecayConfig()
@@ -805,22 +806,33 @@ class MemoryStore:
         if revision == self._lexical_revision:
             return
         from .facts import index_text
-        self._index.rebuild([(cid, index_text(text, predicate)) for cid, text, predicate
-                             in self.conn.execute("SELECT id,content,predicate FROM cards")])
+        rows = self.conn.execute("SELECT id,content,predicate,atom_kind FROM cards").fetchall()
+        docs = [(cid, index_text(text, predicate)) for cid, text, predicate, _ in rows]
+        self._index.rebuild(docs)
+        # Even a filtered-out document changes IDF and average length. Preserve
+        # ordinary ranking when only the supplementary claims have changed.
+        self._ordinary_index = self._index
+        extras = {cid for cid, _, _, kind in rows if kind == "reply_detail"}
+        if extras:
+            self._ordinary_index = _BM25()
+            self._ordinary_index.rebuild([d for d in docs if d[0] not in extras])
         self._lexical_revision = revision
 
     def rank_lexical(self, query, k, by_id):
         """Rank caller-selected cards without replacing their historical projections."""
         with self._lock:
             self._ensure_index()
-            hits = self._index.search(query, k, by_id.keys())
+            index = self._ordinary_index
+            if index is not self._index and any(c.is_reply_detail for c in by_id.values()):
+                index = self._index
+            hits = index.search(query, k, by_id.keys())
         return [(by_id[cid], score) for cid, score in hits]
 
     def search(
         self, query: str, k: int, date: str | None = None, kinds: list[str] | None = None,
         visibility: str | None = None, as_of: str | None = None,
         apply_decay: bool = True,
-        allowed_ids: set[str] | None = None,
+        allowed_ids: set[str] | None = None, *, exclude_reply_details: bool = False,
     ) -> list[tuple[MemoryCard, float]]:
         """BM25 检索（五视图 + decay 集合内重排）。
 
@@ -839,6 +851,8 @@ class MemoryStore:
         pool = self.candidate_cards(visibility, as_of=as_of, kinds=kinds)
         if allowed_ids is not None:
             pool = [c for c in pool if c.id in allowed_ids]
+        if exclude_reply_details:
+            pool = [c for c in pool if not c.is_reply_detail]
         by_id = {c.id: c for c in pool}
         out = self.rank_lexical(query, k, by_id)
         if apply_decay and self.decay_cfg.enabled:
@@ -1069,6 +1083,7 @@ class MemoryStore:
             self.conn.close()
             self._closed = True
             self._index = _BM25()
+            self._ordinary_index = self._index
 
     def __enter__(self):
         if self._closed:

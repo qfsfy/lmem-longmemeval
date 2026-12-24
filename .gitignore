@@ -47,6 +47,9 @@ deliverables/lmem-clean-*/
 !/tests/test_frozen_session_audit.py
 !/tests/test_fact_context.py
 !/tests/test_detail_recovery.py
+!/tests/test_zh_recovery.py
+!/tests/test_zh_event_history.py
+!/tests/test_zh_recovery_report.py
 !/tests/test_event_frames.py
 !/tests/test_event_calendar.py
 !/tests/test_event_date_resolution.py

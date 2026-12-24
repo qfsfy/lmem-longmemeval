@@ -40,6 +40,7 @@ class Evidence:
     as_of: Optional[str] = None
     lexical_hits: int = 0
     visible_ids: set[str] | None = None
+    reply_details: list[MemoryCard] = field(default_factory=list)
 
 
 def hybrid_retrieve(store: MemoryStore, index, question: str,
@@ -49,7 +50,8 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
                     session_quota: int = 3,
                     as_of_filter: bool = True, *, valid_at=None, known_at=None,
                     include_visible_ids: bool = False, include_profile_padding: bool = True,
-                    exclude_forgotten: bool = False) -> Evidence:
+                    exclude_forgotten: bool = False, event_history=None,
+                    read_reply_details: bool = False, conversation_id: str = "") -> Evidence:
     """混合检索入口。
 
     流程：查询分析 → as-of 过滤决策 → 召回预算 → BM25（必有）∥ 稠密（index 非空时）
@@ -97,6 +99,16 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
         cutoff = parse_day(as_of or today_iso())
         pool = [c for c in pool if c.assertion_type != "fact"
                 or (parse_day(c.valid_from) or cutoff) <= cutoff]
+    if event_history is not None:
+        pool = event_history.project(pool, history=visibility == "HISTORY", valid_at=view_as_of,
+                                     known_at=known_at or (as_of if as_of_filter else None))
+    details = [c for c in pool if c.is_reply_detail]
+    if details:
+        pool = [c for c in pool if not c.is_reply_detail]
+    supplemental = []
+    if details and read_reply_details:
+        from systems.zh_recovery import matched_details
+        supplemental = matched_details(store, question, details, conversation_id)
     allowed = {c.id for c in pool}
     by_id = {c.id: c for c in pool}
 
@@ -167,7 +179,7 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
 
     return Evidence(cards=cards, bm25_top=bm25_top, cos_top=cos_top, info=info,
                     visibility=visibility, as_of=as_of or view_as_of, lexical_hits=len(bm25_hits),
-                    visible_ids=allowed if include_visible_ids else None)
+                    visible_ids=allowed if include_visible_ids else None, reply_details=supplemental)
 
 
 def evidence_coverage(evidence: Evidence) -> float:

@@ -956,7 +956,7 @@ class SourceRepository:
     @staticmethod
     def _lookup_visible(card, day: str, cutoff) -> bool:
         observed = parse_day(card.observed_at)
-        return (card.forget_request_id is None and card.active_at(day)
+        return (not card.is_reply_detail and card.forget_request_id is None and card.active_at(day)
                 and (cutoff is None or observed is None or observed <= cutoff))
 
     def _lookup_card_ids(self, query: str, session: Session, cutoff, *, index=None,
@@ -972,8 +972,11 @@ class SourceRepository:
                                if self._lookup_visible(card, session.date, cutoff)}
                     if not allowed:
                         return []
+            # Supplemental facts must never authorize reopening archived text,
+            # even after this database is reopened with recovery disabled.
             lexical = [card.id for card, _ in self.store.search(
-                query, k=_HISTORY_LOOKUP_K, as_of=session.date, allowed_ids=allowed)]
+                query, k=_HISTORY_LOOKUP_K, as_of=session.date, allowed_ids=allowed,
+                exclude_reply_details=True)]
         if allowed is None:
             return lexical
 

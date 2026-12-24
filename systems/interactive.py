@@ -195,7 +195,8 @@ class InteractiveMemory:
                  excerpt_ranking: str = "passage", excerpt_limit: int = MAX_EXCERPTS,
                  typed_memory: bool = False, answer_max_tokens: int = 8192,
                  answer_timeout_s: float | None = None, adaptive_retrieval: bool = False,
-                 detailed_events: bool = False, repair_replies: bool = False) -> None:
+                 detailed_events: bool = False, repair_replies: bool = False,
+                 recover_zh_replies: bool = False, link_zh_states: bool = False) -> None:
         from lmem.spaces import validate_space
         if verification_strategy is None:
             verification_strategy = getattr(harness_config, "verification_strategy", DEFAULT_VERIFICATION_STRATEGY)
@@ -209,8 +210,13 @@ class InteractiveMemory:
             raise ValueError(f"excerpt_limit must be an integer from 1 to {max_excerpts}")
         self.excerpt_limit = excerpt_limit
         self.typed_memory = typed_memory
+        if type(recover_zh_replies) is not bool:
+            raise ValueError("recover_zh_replies must be a boolean")
+        if type(link_zh_states) is not bool:
+            raise ValueError("link_zh_states must be a boolean")
         self.detailed_events = detailed_events
         self.repair_replies = repair_replies
+        self.recover_zh_replies = recover_zh_replies
         self.adaptive_retrieval = adaptive_retrieval
         if derived_only and source_excerpts:
             raise ValueError("Source excerpts require archive storage (derived_only=False)")
@@ -279,6 +285,10 @@ class InteractiveMemory:
         if harness_config is not None:
             self.atoms.supersede_on_conflict = harness_config.writer.supersede_on_conflict
         self.sources = self.atoms.sources
+        self.event_history = None
+        if link_zh_states and semantic_updates:
+            from lmem.memory.event_history import EventHistory
+            self.event_history = self.atoms.event_history = EventHistory(self.sources)
         self.sources.configure_retention(self.source_retention_minutes)
         self.sources.expire_due()
         self.embed_status = "ok"
@@ -874,6 +884,21 @@ class InteractiveMemory:
         effective_status = (trace["fallback_extract_status"] if trace["degraded_to"] == "fallback"
                             else trace["extract_status"])
 
+        # The optional second pass has no fallback or retry. Only use a healthy
+        # foreground extraction, never a saved conversation or a pinned choice.
+        extra = []
+        if (self.recover_zh_replies and not (self.repair_replies or self.detailed_events or choice)
+                and trace["primary_extract_status"] == "ok" and not trace["degraded_to"]
+                and not (pending or raw_detail.get("history_lookup") or raw_detail.get("update_review_calls"))
+                and self.atoms.reply_detail_room()):
+            from systems.zh_recovery import recover
+            extra, info = recover(self.backend, cfg, session, episodes, atoms, self.sources)
+            if info["reply_recovery_calls"] or "reply_recovery_status" in info:
+                raw_detail.update(info)
+                raw_detail["model_calls"] = raw_detail.get("model_calls", 0) + info["reply_recovery_calls"]
+                atoms_extracted += len(extra)
+                raw_detail["kept_count"] = atoms_extracted
+
         def publish():
             self.sources.require_current(session)
             stats = self.atoms.apply_atoms_with_stats(session, atoms, sources_captured=True,
@@ -882,6 +907,8 @@ class InteractiveMemory:
                                                        semantic_updates=self.semantic_updates)
             if stats.choice_unavailable:
                 pending.clear()
+            if extra:
+                raw_detail["recovered_replies"] = self.atoms.publish_reply_details(session, extra, stats)
             self.sources.defer(session, pending)
             self.sources.finish(session, effective_status)
             if revision:
@@ -1355,10 +1382,14 @@ class InteractiveMemory:
                        "as_of_filter": retrieval_config.as_of_filter}
         if for_host:
             options["include_profile_padding"] = False
+        if self.event_history is not None:
+            options["event_history"] = self.event_history
         if excerpts_enabled:
             options["exclude_forgotten"] = True
         reference = numbered_reference(question, host=for_host,
                                        scoped_history=bool(conversation_id and (as_of or valid_at or known_at)))
+        if self.recover_zh_replies and not reference:
+            options.update(read_reply_details=True, conversation_id=conversation_id)
         ev = hybrid_retrieve(self.store, self._ready_index(), question, as_of,
                              valid_at=valid_at, known_at=known_at,
                              include_visible_ids=excerpts_enabled or bool(reference), **options)
@@ -1393,7 +1424,9 @@ class InteractiveMemory:
         if not excerpts and (not cards or (bm25_top < ZERO_SIGNAL_BM25
                              and (self.index is None or cos_top < 0.35)
                              and not (ev.lexical_hits and direct_fact_hit(question, cards)))):
-            return ev, None, meta
+            if not ev.reply_details:
+                return ev, None, meta
+            cards = []
 
         cards = dedupe_atoms(cards, info["qtype"] in ("temporal_reasoning",
                                                        "knowledge_update"))
@@ -1415,6 +1448,11 @@ class InteractiveMemory:
         if self.adaptive_retrieval:
             cards, routing = plan_evidence(cards, question, info, self.evidence_tokens)
             meta.update(routing)
+        # Supplemental evidence uses only the remaining room. It never enters
+        # RRF, list binding, profile padding, or the next write's antecedents.
+        if ev.reply_details:
+            cards = [*cards, *ev.reply_details]
+            ev.cards = [*ev.cards, *ev.reply_details]
         cards, budget_meta = budget_evidence(cards, question, max_tokens=self.evidence_tokens)
         if compare_replies:
             # A comparison cannot be answered from one surviving side. Account
@@ -1863,11 +1901,24 @@ class InteractiveMemory:
                 raise ValueError("Historical search cannot be combined with include_invalid")
             pool = self.store.temporal_cards(valid_at or as_of or known_at, known_at or as_of,
                                              legacy_as_of=bool(as_of))
+            if self.event_history is not None:
+                pool = self.event_history.project(pool, valid_at=valid_at or as_of or known_at,
+                                                  known_at=known_at or as_of)
             if excerpts_enabled:
                 pool = [c for c in pool if not c.forgotten]
-            cards = self.store.rank_lexical(query, candidate_k, {c.id: c for c in pool})
         else:
             pool = self.store.candidate_cards(visibility)
+            if self.event_history is not None and not include_invalid:
+                pool = self.event_history.project(pool)
+        details = [c for c in pool if c.is_reply_detail] if not include_invalid else []
+        if details:
+            pool = [c for c in pool if not c.is_reply_detail]
+            if self.recover_zh_replies:
+                from systems.zh_recovery import matched_details
+                pool.extend(matched_details(self.store, query, details, conversation_id))
+        if as_of or valid_at or known_at or details or self.event_history is not None and not include_invalid:
+            cards = self.store.rank_lexical(query, candidate_k, {c.id: c for c in pool})
+        else:
             cards = self.store.search(query, k=candidate_k, visibility=visibility, apply_decay=False)
         allowed = {c.id for c in pool}
         by_id = {c.id: (c, s) for c, s in cards}
