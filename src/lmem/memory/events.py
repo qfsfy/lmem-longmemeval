@@ -15,8 +15,8 @@ import unicodedata
 from . import chinese_choice, chinese_time
 from .event_dates import (CLOCK, DAY_PATTERNS, JOINED_DAY, MONTH_END, MONTH_PATTERNS, PARTIAL_DAY,
                           PERIOD, PERIOD_RANGE, WEEK_PHRASE, absolute_day, absolute_month, calendar_number,
-                          date_in_period, numeric_stamp, paired_weekday, qualified_clock, weekday_commas,
-                          weekday_shift)
+                          date_in_period, english_partial_day, numeric_stamp, paired_weekday, qualified_clock,
+                          weekday_commas, weekday_shift)
 from .fact_relations import DATE_PREFIX, MONTH_NAMES
 from .timebase import parse_day
 
@@ -284,11 +284,20 @@ def valid_ordinal(ordinal: str | None) -> bool:
     return n > 0 and ordinal.endswith(suffix)
 
 
-def requested_items(question: str, count: int) -> set[int]:
+def requested_items(question: str, count: int, *,
+                    topic: tuple[str, tuple[str | None, ...]] | None = None) -> set[int]:
     """Only use ordinals that explicitly refer to a list entry."""
     wanted = set()
+    english = incompatible = False
     for match in _POSITION.finditer(question.casefold()):
         en, zh = match.groups()
+        if en:
+            english = True
+        elif topic and not chinese_choice.compatible(match[0], *topic):
+            # An incidental noun such as "my 第一部手机" cannot cancel
+            # the explicit "first option" or select a second position.
+            incompatible = True
+            continue
         if not valid_ordinal(en):
             wanted.add(0)  # Invalid position. Withhold the ordered view.
         elif en in _ORDINALS:
@@ -299,7 +308,8 @@ def requested_items(question: str, count: int) -> set[int]:
             wanted.add(int(zh or en[:-2]))
         elif en == "last" or match[0].startswith("最后一"):
             wanted.add(count)
-    return wanted
+    # A mixed set of classifiers alone still cannot identify one list.
+    return wanted if english or not incompatible else set()
 
 
 def option_label(item: str, position: int) -> str:
@@ -1030,10 +1040,15 @@ def check_report_day(frame: EventFrame, reported: str, evidence: str, quote: str
     if not clause:
         return frame, proposed
     local = _local_time(clause, anchor, reported, correcting=True)
-    # The automatic completion path deliberately skips negated events.
-    # A directly stated time on a negation ("今天没去") is still evidence
-    # of when it did not happen. Check the full anchored expression.
     if not local and not WEEK_PHRASE.search(clause):
+        # A name in Han script must not erase an English month/day with
+        # a supported contextual year. Require one local, unqualified date.
+        if (proposed == reported and not _markers(clause)
+                and (partial := english_partial_day(clause)) and _related(clause, anchor, partial)
+                and _supports_precision(clause, proposed, anchor)):
+            local = reported
+        # Directly stated time on a negation ("今天没去") is still evidence
+        # of when it did not happen. Check the full anchored expression.
         for label in ("今天", "今日", reported):
             if label in anchor or (frame.when and label == _calendar_text(frame.when)):
                 selected = EventFrame.from_fields("event", [], label)

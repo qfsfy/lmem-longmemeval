@@ -31,8 +31,10 @@ _MEASURE = re.compile(
     rf"\s*({_NUMBER})(多|余|来)?\s*({_UNIT})(左右|上下)?")
 _UNSAFE = re.compile(
     r'[，,。！?？、;；“”‘’「」《》"~—至或不没否未非]|如果|假如|比如|例如|另外|而是|说|大概|之前|之后'
-    r"|最高|最低|上限|下限|约|大致|[一二两三四五六七八九十百千万亿\d](?:元)?到"
+    r"|最高|最低|上限|下限|大约|约(?=\s*(?:$|[一二两三四五六七八九十百千万亿\d]))|大致"
+    r"|[一二两三四五六七八九十百千万亿\d](?:元)?到"
     r"|[\d一二两三四五六七八九十百千万亿元.%+\-]\s*$")
+_APPROX_INTRO = re.compile(r"(?:[了共为是有需占]|合计|总计)$")
 
 
 def _key(number, unit):
@@ -57,8 +59,15 @@ def restore_measure(frame, clause: str, quote: str, *, max_chars: int):
         return frame
     match, = matches
     prefix, number, middle, unit, suffix = match.groups("")
+    before = text[:match.start()]
+    # A standalone 约 may also be the last character of a name or noun.
+    # In continuous prose require a quantity label or grammatical cue.
+    if (prefix == "约" and before and before[-1].isalpha()
+            and not _APPROX_INTRO.search(before)
+            and not re.search(rf"(?:{_ROLES[_KIND[unit]]})$", before, re.I)):
+        return frame
     if (sum(map(bool, (prefix, middle, suffix))) != 1
-            or _UNSAFE.search(text[:match.start()].strip())
+            or _UNSAFE.search(before.strip())
             or text[match.end():].strip(" 。.!！")
             or text.index(quote) > match.start(2)
             or text.index(quote) + len(quote) < match.end(4)):

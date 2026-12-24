@@ -57,14 +57,21 @@ def specific(value: str) -> bool:
     return bool(_SPECIFIC.fullmatch(unicodedata.normalize("NFKC", value)))
 
 
+_LIST_SUFFIX = re.compile(
+    r"(?:\s+(?:recommendations?|suggestions?|options?|picks?|lists?)|推荐|备选|清单|列表|选项|排行)$")
+
+
 def _matches(topic, group):
+    # A category can be the head of a list title, or modify the list
+    # itself. A modifier of a different noun does not identify the items.
+    head = _LIST_SUFFIX.sub("", topic.strip(" \t:：")).strip()
+    if re.search(r"\b(?:and|or)\b|[&、/]", head):
+        return False  # A joint heading alone cannot establish a uniform list.
     for word in group:
         if word.isascii():
-            if re.search(rf"(?<![a-z]){word}s?(?![a-z])", topic):
+            if re.search(rf"(?<![a-z0-9]){word}s?$", head):
                 return True
-        elif word == topic or len(word) > 1 and word in topic:
-            if word == "图书" and not re.search("图书(?!馆)", topic):
-                continue
+        elif word == head or len(word) > 1 and head.endswith(word):
             return True
     return False
 

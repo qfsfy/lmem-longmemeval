@@ -116,10 +116,12 @@ def _original_positions(card, question) -> tuple[_Choice, ...] | None:
         if group is not None and group != g:
             return None
         options = frame.options
-        if not chinese_choice.compatible(question, frame.focus, [o.name for o in options if o]):
+        names = tuple(o.name if o else None for o in options)
+        positions = _requested_items(question, len(options), topic=(frame.focus, names))
+        if not positions:
             return ()
         targets = []
-        for n in sorted(_requested_items(question, len(options))):
+        for n in sorted(positions):
             if not 1 <= n <= len(options) or options[n - 1] is None:
                 return None
             targets.append(_Choice(n - 1, g if total > 1 else None, n, options[n - 1].name))
@@ -132,9 +134,10 @@ def _original_positions(card, question) -> tuple[_Choice, ...] | None:
     for g, row in enumerate(frame.layout, 1):
         if group is not None and g != group:
             continue
-        if not chinese_choice.compatible(question, frame.focus, frame.section_labels[g - 1]):
+        positions = _requested_items(question, len(row), topic=(frame.focus, frame.section_labels[g - 1]))
+        if not positions:
             return ()
-        for n in sorted(_requested_items(question, len(row))):
+        for n in sorted(positions):
             if not 1 <= n <= len(row) or row[n - 1] is None:
                 return None
             index, start, end = row[n - 1]

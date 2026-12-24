@@ -210,12 +210,19 @@ def evidence_line(c: MemoryCard, cite: int, mark_superseded: bool = False, *, qu
     return f"[{cite}] ({span}) {origin}{content}"
 
 
+# Require a second English word for additional auxiliaries that may
+# themselves be names in an otherwise Chinese question (Will, May).
+_EN_QUESTION = re.compile(
+    r"\s*(?:who|whom|whose|what|when|where|why|which|how|did|is|are|do|can|was|were|"
+    r"(?:am|does|have|has|had|could|may|might|must|shall|should|will|would)(?=\s.*\b[a-z]))\b", re.I)
+
+
 def chinese_question(text: str) -> bool:
     """Use a Chinese reading guide without switching on a name in English prose."""
     if re.search(r"[\u3040-\u30ff\uac00-\ud7af]", text):
         return False
     han = len(re.findall(r"[\u3400-\u9fff]", text))
-    if not han or re.match(r"\s*(?:who|what|when|where|why|which|how|did|is|are|do|can|was|were)\b", text, re.I):
+    if not han or _EN_QUESTION.match(text):
         return False
     if han * 2 >= sum(ch.isalpha() for ch in text):
         return True

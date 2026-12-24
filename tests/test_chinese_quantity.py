@@ -60,6 +60,15 @@ def test_ignore_ambiguous_or_mismatched_numbers(text, value):
     assert amount(text, value) == value
 
 
+@pytest.mark.parametrize("prefix,expected", [
+    ("Shipping to 纽约 ", "40美元"), ("寄到纽约", "40美元"), ("每份合约", "40美元"),
+    ("费用约", "约40美元"), ("大约", "大约40美元"), ("寄到纽约运费大约", "大约40美元"),
+    ("预计花费约 ", "约40美元"), ("Shipping: 约", "约40美元"),
+])
+def test_approximation_is_not_the_last_character_of_a_name_or_noun(prefix, expected):
+    assert amount(prefix + "40美元.", "40美元", quote="40美元", role="cost") == expected
+
+
 def test_cannot_import_a_qualifier_from_another_event_or_a_second_quantity():
     assert amount("甲跑了约40公里。乙跑了40公里。", "40公里", quote="乙跑了40公里", role="距离") == "40公里"
     assert amount("他出了约40元。", "40元", other=["总价=40元"]) == "40元"

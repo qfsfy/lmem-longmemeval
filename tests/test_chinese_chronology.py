@@ -56,6 +56,8 @@ def test_only_distinct_visible_turns_set_the_local_rank():
 
 @pytest.mark.parametrize("q", ["What time did we meet?", "What did 周阳 recommend to me?", "Who is 谷纪宁?",
                                "Where is 西北城市建设展览馆?", "What is 你吃饭了吗?",
+                               "Has 北京大学第三医院 moved?", "Have I been to 中国国家博物馆中央大厅?",
+                               "Does 深圳市南山区人民医院 open?", "Could 深圳市南山区人民医院 help?",
                                "どの時間ですか？", "요금은 얼마입니까?", ""])
 def test_unrelated_languages_and_default_evidence_are_byte_compatible(q):
     cards = [fact("a", 20), fact("b", 3)]
@@ -76,7 +78,8 @@ def test_multidigit_ranks_group_renumbering_and_skipped_candidates_use_actual_bu
     assert [c.content for c in cards] == before
 
 
-@pytest.mark.parametrize("question", ["USB-C 的呢？", "ChatGPT Plus 多少钱？", "我后来把发布会改到几号了？"])
+@pytest.mark.parametrize("question", ["USB-C 的呢？", "ChatGPT Plus 多少钱？", "我后来把发布会改到几号了？",
+                                      "May 的活动是什么？", "Will 的面试改到几点了？"])
 def test_chinese_guide_keeps_an_existing_hint_and_only_explains_visible_tags(question):
     cards = [fact("发布会", 3), fact("开幕式", 25)]
     prompt = build_prompt(cards, question, DAY, "knowledge_update", typed_memory=True)

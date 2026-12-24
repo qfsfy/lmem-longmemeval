@@ -203,3 +203,31 @@ def test_recommendation_in_source_cannot_be_reused_verbatim_as_a_topic():
 
     guard = SourceCopyGuard(Session("a", "2028-02-25", [Turn("assistant", "推荐书单\n1. 青鸟\n2. 白马")]))
     assert guard.matches({"object": "推荐书单"})
+
+
+@pytest.mark.parametrize("topic,position,action,valid", [
+    ("Hotel booking apps", "第二家酒店", "我昨天预订了第二家酒店。", False),
+    ("Book clubs", "第二本", "我买了第二本。", False),
+    ("Camera bags", "第二台相机", "我把第二台相机买了。", False),
+    ("Movie theaters", "第二部电影", "我选了第二部电影。", False),
+    ("酒店管理系统", "第二家酒店", "我昨天预订了第二家酒店。", False),
+    ("Restaurants and hotels", "第二家酒店", "我昨天预订了第二家酒店。", False),
+    ("Recommended hotels", "第二家酒店", "我昨天预订了第二家酒店。", True),
+    ("Hotel recommendations", "第二家酒店", "我昨天预订了第二家酒店。", True),
+    ("Guide books", "第二本", "我买了第二本。", True),
+])
+def test_a_category_must_describe_the_items_not_modify_another_noun(topic, position, action, valid):
+    with prior(("", topic, "Willow Acorn Birch")) as m:
+        listing, = m.store.all_cards()
+        assert ("Acorn" in option_hint(listing, position + "是什么？")) == valid
+        m.ingest_session(follow(action))
+        assert any(c.value == "Acorn" for c in new_cards(m)) == valid
+        assert bool(m.store.fact_dependents([listing.id])) == valid
+
+
+def test_english_titles_must_independently_support_the_category():
+    from lmem.memory.chinese_choice import compatible
+
+    assert compatible("第二家酒店", "Top picks", ("Bee Hotel", "Fir Hotel"))
+    assert not compatible("第二家酒店", "Top picks", ("Bee Hotel", "Fir Hotel Suites App"))
+    assert not compatible("第二本", "Top picks", ("A Book Club", "Book Fair"))

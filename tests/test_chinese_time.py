@@ -161,6 +161,39 @@ def test_unrelated_report_marker_does_not_lend_an_occurrence(raw):
     assert not event(raw, "2028-03-01", proposed="2028-03-01", linked=True)[1]
 
 
+@pytest.mark.parametrize("name,stamp,extra", [
+    ("Anne", "on March 1", ""), ("王海", "on March 1", ""),
+    ("王海", "March 1st", ""), ("Anne", "on 1 March", " Next week I'll see 王海."),
+])
+@pytest.mark.parametrize("when", ["", "2028-03-01"])
+def test_english_month_and_day_survive_a_chinese_name(name, stamp, extra, when):
+    from lmem.memory.grounding import contextual_episodes
+    from systems.write import _event_fields, _ground_event, atom_to_card
+
+    text = f"I met {name} {stamp}." + extra
+    session = Session("m", "2028-03-01", [Turn("user", text)])
+    episode, = contextual_episodes(session)
+    raw = dict(kind="event", predicate="met", object=name, quote=f"met {name}",
+               date=session.date, when=when, importance=.7)
+    atom, error = _ground_event(_event_fields(raw), episode)
+    assert atom, error
+    card = atom_to_card(atom, session)
+    assert (card.event_time, card.time_precision) == (session.date, "day")
+
+
+@pytest.mark.parametrize("raw", [
+    "I met 王海. I left on March 1.", "I met 王海 on March 1 or March 2.",
+    "I met 王海 on March 1–2.", "I met 王海 on Friday, March 1, 2028.",
+    "I met 王海 before March 1.", "I met 王海 on 3/1.", "I met 王海 on March 2.",
+    "I did not meet 王海 on March 1.", "I met 王海 on March 1 of last year.",
+    "I met 王海 on March 2 instead of March 1.", "I met 王海 on March 1 (Friday).",
+])
+def test_mixed_name_does_not_authorize_a_guessed_report_date(raw):
+    quote = "meet 王海" if "meet 王海" in raw else "met 王海"
+    frame, at = event(raw, "2028-03-01", quote=quote, proposed="2028-03-01", linked=True)
+    assert at != "2028-03-01" and frame.when != "2028-03-01"
+
+
 @pytest.mark.parametrize("when", ["昨天（相对2028-03-01）", "昨天（相对发言日2028-03-01，即2028-02-29）"])
 def test_calendar_gloss_is_not_a_second_reference(when):
     frame, at = event("我昨儿归还了这套器材。", when, proposed="2028-03-01", linked=True)
