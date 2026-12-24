@@ -21,7 +21,7 @@ from lmem.memory.grounding import ground_atom
 from lmem.memory.input_pipeline import Episode
 from lmem.memory.source_copy import SourceCopyGuard
 from lmem.memory.sources import SourceRevisionChanged
-from lmem.memory.zh_spans import _CURRENCY, _MEASURE, unsafe_boundaries
+from lmem.memory.zh_spans import _CURRENCY, _LATIN, _MEASURE, _QUALIFIER, identifier_cuts, unsafe_boundaries
 from systems.reply_repair import _BANNED, _NUMBERED_PREFIX
 
 _MAX_TURNS = 3
@@ -111,11 +111,14 @@ _RESTRICT = re.compile(r"不得|不能|不含|不超过|不低于|仅限|最多|
                        r"(?<=[元块折人份次件])起|起步|起价|起售|封顶|上限|下限|"
                        r"超过|不足|大约|左右|可能|大概|预计|暂时|原本|本来|只有|"
                        r"不|没|未|免|限|须|仅|只|约|每|另|满|前提|如果|除非|否则|才")
+_EN_CONDITION = re.compile(
+    rf"{_QUALIFIER}|(?<![a-z])(?:only|vip|members?|students?|adults?|children|weekends?|weekdays?|"
+    r"tax|fees?|extra|minimum|maximum|from|approx(?:imately)?|about|up to|at least)(?![a-z])", re.I)
 _OUTSIDE_CONDITION = re.compile(r"不含|不包括|不适用|另计|另付|须另|仅限|只有|除外|前提|才可|才开放|方可|免票")
 _PRICE = re.compile(r"(?:价格|金额|费用|价钱|单价|总价|票价|售价|报价|收费|消费|价款|租金|学费|运费|门票)$")
 _CASH = re.compile(rf"{_CURRENCY}|[€£¥￥$元块角]")
 _OTHER_UNIT = re.compile(r"(?:分钟?|秒钟?|小时|[年月日周天人次份件个张岁位折成倍%％]|[千厘毫公]?米|"
-                         r"公斤|[千毫]?克|斤|吨|毫?升|摄氏度|℃|°[CF]|[a-zA-Z]+)$")
+                         rf"公斤|[千毫]?克|斤|吨|毫?升|摄氏度|℃|°[CF]|[{_LATIN}]+)$")
 _RELATIVE = re.compile(r"相差|差价|涨幅|降幅|(?:比|较).{0,24}(?:高|低|贵|便宜|少|多|省|涨|降)|"
                        r"立减|返还|抵扣|节省|减免|优惠了|节约|省下|可省|退回|少付|多付|"
                        r"涨了|降了|上调|下调|加收|另收|减去|(?:和|与|及|、).{1,20}(?:共|总计|合计)")
@@ -163,12 +166,32 @@ def _supports_measure(row, clause, limits):
     """A number may be literal and still be the wrong kind of quantity."""
     if not _MEASURE.search(row.value):
         return True
+    before, _, after = clause.partition(row.value)
+    if after.lstrip().startswith("起") and not any(term.startswith("起") for term in limits):
+        return False
+    # Check original literals first. Width folding is only for detecting
+    # possibly omitted conditions, never for fabricating a retained term.
+    if re.search(rf"[{_LATIN}]", clause):
+        if any(re.search(rf"{_QUALIFIER}$", unicodedata.normalize("NFKC", term))
+               for term in (row.value, *limits)):
+            return False
+        left, right = before, after
+        for part in sorted(filter(None, (row.name, *limits)), key=len, reverse=True):
+            if part in left:
+                left = left.replace(part, " ", 1)
+            else:
+                right = right.replace(part, " ", 1)
+        left = unicodedata.normalize("NFKC", left)
+        # A single term in earlier prose need not qualify the amount.
+        # Reject unbound phrases, tiers and all trailing English conditions.
+        if (re.search(rf"[{_LATIN}]", right) or _EN_CONDITION.search(left)
+                or re.search(r"[a-z][\s-]+[a-z0-9]", left, re.I)):
+            return False
     cash = _CASH.search(row.value)
     if not _PRICE.search(row.attribute):
         return not (cash and row.attribute in {"时长", "时刻", "日期", "数量", "频率", "尺寸", "容量"})
     if not cash and _OTHER_UNIT.search(row.value):
         return False
-    before, _, after = clause.partition(row.value)
     if _RELATIVE.search(clause):
         return False
     if any(not any(term in part for part in (row.name, row.attribute, row.value, *limits))
@@ -213,6 +236,8 @@ def _field(row, text):
     clause = text[left:right]
     if ("分别" in clause or re.search(r"如果|除非|否则|只有|即使|以免", text) or not _attribute(row.attribute, clause)
             or _OUTSIDE_CONDITION.search(text[:left]) or _OUTSIDE_CONDITION.search(text[right:])
+            or _MEASURE.search(row.value) and _EN_CONDITION.search(
+                unicodedata.normalize("NFKC", text[:left] + " " + text[right:]))
             or any(term not in clause for term in row.limits)):
         return None
     limits = []
@@ -276,7 +301,7 @@ def _verified_matches(conn, matches, conversation):
     return matches
 
 
-def _name_spans(question, original):
+def _name_spans(question, original, cuts):
     name = unicodedata.normalize("NFKC", original).casefold().strip()
     if (len(name) < 2 or name in {"这里", "那里", "这个", "那个", "用户", "我们", "你们", "目前", "建议"}
             or not any(c.isalpha() for c in name)):
@@ -284,17 +309,19 @@ def _name_spans(question, original):
     # Keep punctuation and identifier boundaries. Negative ends make the
     # longest match at a shared start sort first.
     for match in re.finditer(r"(?<![a-z0-9])(?=" + re.escape(name) + r"(?![a-z0-9]))", question):
-        yield match.start(), -(match.start() + len(name)), original
+        start, end = match.start(), match.start() + len(name)
+        if start not in cuts and end not in cuts:
+            yield start, -end, original
 
 
-def _explicit_names(question, names):
+def _explicit_names(question, names, cuts):
     """A contained spelling counts only when mentioned independently elsewhere."""
     if len(names) <= 1:
         return names
     chosen = set()
     start = end = -1
     winner = None
-    for left, negative_end, name in merge(*(_name_spans(question, item) for item in names)):
+    for left, negative_end, name in merge(*(_name_spans(question, item, cuts) for item in names)):
         right = -negative_end
         if left >= end:
             if winner:
@@ -312,6 +339,7 @@ def _explicit_names(question, names):
 def matched_details(store, question, cards, conversation=""):
     """Supplement one unambiguous named object, preserving full attributes and conditions."""
     normalized = unicodedata.normalize("NFKC", question).casefold()
+    cuts = identifier_cuts(normalized)
     matches = []
     for card in cards:
         frame = card.event
@@ -322,18 +350,21 @@ def matched_details(store, question, cards, conversation=""):
         for arg in frame.arguments:
             label = arg.role.partition("（")[0]
             name, sep, _ = label.rpartition("·")
-            if sep and next(_name_spans(normalized, name), None):
+            if sep and next(_name_spans(normalized, name, cuts), None):
                 keep.append((name, arg))
         if keep:
             matches.append((card, keep))
     if not matches:
         return []
     with store.read_snapshot():
+        # A reset, replacement or erasure can race the initial candidate list.
+        # An empty evidence repository alone is not proof of a fact-only export.
+        matches = [(c, fields) for c, fields in matches if store.get(c.id) == c]
         matches = _verified_matches(store.conn, matches, conversation)
     if len(matches) != 1:
         return []
     card, fields = matches[0]
-    explicit = _explicit_names(normalized, {name for name, _ in fields})
+    explicit = _explicit_names(normalized, {name for name, _ in fields}, cuts)
     if not explicit:
         return []
     view = replace(card.event, arguments=tuple(arg for name, arg in fields if name in explicit))
@@ -388,7 +419,7 @@ def _compile(session, targets, statements, rows, guard):
 
 def recover(backend, config, session, episodes, atoms, sources):
     """Return additional candidates and aggregate diagnostics. Never retry the main write."""
-    info = {"reply_recovery_calls": 0, "recovered_replies": 0, "reply_recovery_version": 1}
+    info = {"reply_recovery_calls": 0, "recovered_replies": 0, "reply_recovery_version": 2}
     if not any(t.role == "assistant" and _eligible(t.content) for t in session.turns):
         return [], info
     try:

@@ -441,6 +441,54 @@ def test_intact_qualified_price_and_currency(prefix, value, tail, limits):
     assert all(term in field.role for term in ("南塔", *limits))
 
 
+@pytest.mark.parametrize("value,tail,limits", [
+    ("20 USD", " per day", ["per day"]),
+    ("30 EUR", " PER MONTH", ["PER MONTH"]),
+    ("USD 35", " for 3 nights", ["for 3 nights"]),
+    ("$40", " before tax", ["before tax"]),
+    ("22元", " per person before tax", ["per person", "before tax"]),
+    ("19 USD", "起", ["起"]),
+    ("18 USD", " 起", ["起"]),
+])
+def test_mixed_measurements_keep_the_entire_basis_or_abstain(value, tail, limits):
+    text = "南塔收费" + value + tail
+    row = Detail(id=0, name="南塔", attribute="价格", value=value, limits=limits)
+    field = _field(row, text)
+    assert field and field.value == value and all(term in field.role for term in limits)
+    for omitted in limits:
+        partial = [term for term in limits if term != omitted]
+        assert _field(row.model_copy(update={"limits": partial}), text) is None
+
+
+@pytest.mark.parametrize("tail,limits", [
+    (" per month", ["per"]), (" for 3 nights", ["3 nights"]),
+    (" before tax", ["tax"]), (", before tax", []), ("，per day", []),
+])
+def test_mixed_price_rejects_incomplete_or_detached_conditions(tail, limits):
+    row = Detail(id=0, name="南塔", attribute="价格", value="29 USD", limits=limits)
+    assert _field(row, "南塔标价29 USD" + tail) is None
+
+
+@pytest.mark.parametrize("name,amount", [
+    ("ABＣ", "3 GB"), ("ＡB-134", "3 ＧＢ"), ("AB", "3 GB"),
+])
+def test_mixed_identifier_and_unit_are_intact_in_english_followup(name, amount):
+    text = f"{name}提供{amount}存储空间，供本次现场活动使用。"
+    good = dict(id=0, name=name, attribute="容量", value=amount, limits=[])
+    rows = [dict(good, value="3"), good]
+    if name != "AB":
+        rows.append(dict(good, name=name[:2]))
+    with memory(Assistant(rows=rows)) as m:
+        m.ingest_session(replace(SOURCE, turns=[Turn("assistant", text)]))
+        card, = m.store.all_cards()
+        field, = card.event.arguments
+        assert field.role == name + "·容量" and field.value == amount
+        query = f"What is the capacity of {name}?"
+        assert amount in _packet(m, query, conversation="here")[1][0].content
+        if name != "AB":
+            assert not _packet(m, "What is the capacity of AB?", conversation="here")[1]
+
+
 def test_rejected_price_does_not_discard_an_independent_valid_price():
     text = "东场比西场多付二十元。北场每人39.6欧元。更多信息可向现场工作人员咨询。"
     rows = [dict(id=0, name="东场", attribute="价格", value="二十元", limits=[]),
@@ -566,3 +614,140 @@ def test_rechecking_a_stale_candidate_requires_only_provenance_and_forget_metada
         assert visible()
         m.sources.purge_session("s", preview=False)
         assert not visible()
+
+
+@pytest.mark.parametrize("options", [{}, {"link_zh_states": True}, {"recover_zh_replies": True}])
+def test_supplement_cannot_reopen_another_conversations_source(tmp_path, options):
+    class Retrieve(Assistant):
+        def complete(self, *, schema, **kw):
+            self.requests.append(kw)
+            data = schema(atoms=[dict(predicate="paid", object="Atlas", date="", kind="event",
+                                      quote="Atlas", importance=.7, action="retrieve")])
+            return Completion(text=data.model_dump_json(), data=data)
+
+    path = str(tmp_path / "memory.db")
+    opts = dict(store_path=path, source_retention_minutes=30, source_recall=False)
+    text = "Atlas票价25元。详情可以向主办方的服务窗口进一步核实。"
+    src = replace(SOURCE, turns=[Turn("assistant", text)])
+    rows = [dict(id=0, name="Atlas", attribute="价格", value="25元", limits=[])]
+    with InteractiveMemory(LLMChoice("mock"), backend=Assistant(rows), recover_zh_replies=True, **opts) as m:
+        m.ingest_session(src)
+        detail, = m.store.all_cards()
+        assert detail.is_reply_detail
+    with InteractiveMemory(LLMChoice("mock"), backend=Retrieve(), **opts, **options) as m:
+        request = Session("q", "2026-03-03", [Turn("user", "I paid for Atlas at the box office.")],
+                          conversation_id="another")
+        m.ingest_session(request)
+        assert all(text not in call["user"] for call in m.backend.requests)
+        assert len(m.backend.requests) == 1
+        assert not m.sources.lookup("Atlas", request, card_ids=[detail.id])
+        assert m.store.get(detail.id) == detail  # Still manageable and erasable.
+
+
+def test_supplement_is_excluded_before_lexical_and_dense_history_ranking(monkeypatch):
+    with memory(Assistant(), minutes=30) as m:
+        m.ingest_session(SOURCE)
+        detail, = m.store.all_cards()
+        other = MemoryCard(id="other", kind="atom", content="儿童票", valid_from="2026-03-01")
+        m.store.add_card(other)
+        seen = []
+        original = m.store.rank_lexical
+
+        def rank(query, k, by_id):
+            seen.append(set(by_id))
+            return original(query, k, by_id)
+
+        class Dense:
+            def search(self, query, allowed, k):
+                seen.append(set(allowed))
+                return [(detail.id, 1.0)]
+
+        monkeypatch.setattr(m.store, "rank_lexical", rank)
+        request = Session("q", "2026-03-03", [Turn("user", "What was the price?")])
+        for index in (None, Dense()):
+            assert not m.sources.lookup("儿童票", request, index=index)
+        assert seen == [{other.id}] * 3
+
+
+@pytest.mark.parametrize("minutes", [0, 30, None])
+def test_reset_rejects_in_flight_detail_even_when_source_tables_are_empty(minutes):
+    from systems.zh_recovery import matched_details
+
+    with memory(Assistant(), minutes=minutes) as m:
+        m.ingest_session(SOURCE)
+        card, = m.store.all_cards()
+        assert matched_details(m.store, "儿童票", [card])
+        m.reset()
+        assert not matched_details(m.store, "儿童票", [card])
+
+
+def test_fact_only_export_must_still_own_the_exact_candidate():
+    from lmem.memory.store import MemoryStore
+    from systems.zh_recovery import matched_details
+
+    with MemoryStore(":memory:") as store:
+        card = _detail_card("Atlas")
+        assert not matched_details(store, "Atlas", [card])
+        store.add_card(card)
+        assert matched_details(store, "Atlas", [card])
+        for stale in (replace(card, session_id="other"), replace(card, content="old " + card.content),
+                      replace(card, observed_at="2026-03-09")):
+            assert not matched_details(store, "Atlas", [stale])
+        store.apply_forget("erase", [card.id], [], "2026-03-08")
+        assert not matched_details(store, "Atlas", [card])
+
+
+@pytest.mark.parametrize("long_name", ["AB-134", "AB.134", "AB_Alpha", "5-AB", "X－ＡＢ．3"])
+def test_english_identifiers_are_checked_before_resolving_card_ambiguity(long_name):
+    from lmem.memory.store import MemoryStore
+    from systems.retrieval import hybrid_retrieve
+
+    with MemoryStore(":memory:") as store:
+        def hits(query):
+            return [c.id for c in hybrid_retrieve(store, None, query, None, read_reply_details=True).reply_details]
+
+        store.add_card(_detail_card("AB"))
+        question = f"What is the price of {long_name}?"
+        assert not hits(question)
+        assert hits("Tell me about AB.") == ["detail"]
+        assert hits("AB - is it affordable?") == ["detail"]
+        store.add_card(replace(_detail_card(long_name), id="long"))
+        assert hits(question) == ["long"]
+        assert not hits(f"Compare AB and {long_name}")
+        assert not hits(f"What about {long_name}.7?")
+
+
+def test_separate_mentions_of_two_identifiers_on_the_same_card_survive():
+    from lmem.memory.store import MemoryStore
+    from systems.zh_recovery import matched_details
+
+    with MemoryStore(":memory:") as store:
+        card = _detail_card("AB", "AB-134")
+        store.add_card(card)
+        assert matched_details(store, "Compare AB with AB-134.", [card]) == [card]
+        only, = matched_details(store, "How about AB-134?", [card])
+        assert [f.value for f in only.event.arguments] == ["23元"]
+
+
+@pytest.mark.parametrize("condition", [
+    "per person", "members only", "for 3 nights", "before tax", "excluding fees",
+    "ｐｅｒ ｄａｙ", "ＭＥＭＢＥＲＳ ＯＮＬＹ", "after 6pm", "weekends only",
+])
+def test_omitted_english_price_conditions_cannot_be_hidden_by_punctuation(condition):
+    row = Detail(id=0, name="南塔", attribute="价格", value="29元", limits=[])
+    for comma in (" ", "，", ", "):
+        for text in ("南塔票价29元" + comma + condition, condition + comma + "南塔票价29元"):
+            assert _field(row, text) is None
+            kept = _field(row.model_copy(update={"limits": [condition]}), text)
+            if comma == " ":
+                assert kept and condition in kept.role
+            else:
+                assert not kept
+
+
+def test_unrelated_english_context_does_not_replace_a_price_or_link_it_to_a_subject():
+    row = Detail(id=0, name="", attribute="价格", value="29元", limits=[])
+    text = "南塔提供WiFi票价29元"
+    assert _field(row, text).value == "29元"
+    assert not _field(row.model_copy(update={"name": "南塔"}), text)
+    assert not _field(row, "VIP 票价29元")

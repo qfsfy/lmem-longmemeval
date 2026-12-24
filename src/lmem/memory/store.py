@@ -832,7 +832,7 @@ class MemoryStore:
         self, query: str, k: int, date: str | None = None, kinds: list[str] | None = None,
         visibility: str | None = None, as_of: str | None = None,
         apply_decay: bool = True,
-        allowed_ids: set[str] | None = None,
+        allowed_ids: set[str] | None = None, *, exclude_reply_details: bool = False,
     ) -> list[tuple[MemoryCard, float]]:
         """BM25 检索（五视图 + decay 集合内重排）。
 
@@ -851,6 +851,8 @@ class MemoryStore:
         pool = self.candidate_cards(visibility, as_of=as_of, kinds=kinds)
         if allowed_ids is not None:
             pool = [c for c in pool if c.id in allowed_ids]
+        if exclude_reply_details:
+            pool = [c for c in pool if not c.is_reply_detail]
         by_id = {c.id: c for c in pool}
         out = self.rank_lexical(query, k, by_id)
         if apply_decay and self.decay_cfg.enabled:

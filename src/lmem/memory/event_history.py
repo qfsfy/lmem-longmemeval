@@ -365,16 +365,27 @@ def _overrides(reports, day):
 
 def _reports(store, *, conversation="", known_at=""):
     """Rebuild intervals in observation order. Read only facts and source coordinates."""
+    # The original revision supplies observation order. A newer head may
+    # append turns but must preserve every original (position, message ID).
+    # IDs bind the session, date, position, speaker and text, not the thread.
     sql = """
         SELECT e.card_id,e.position,e.relation,e.parent_id,e.parent_position,e.instance,r.rowid,r.conversation_id,
-               (h.revision_id=e.revision_id AND EXISTS (
+               (head.conversation_id=r.conversation_id AND head.date=r.date
+                AND s.message_id=json_extract(r.message_ids,'$['||c.turn_start||']')
+                AND CASE WHEN head.revision_id=e.revision_id THEN 1 ELSE
+                    json_array_length(head.message_ids)>json_array_length(r.message_ids)
+                    AND NOT EXISTS (SELECT key,value FROM json_each(r.message_ids)
+                                    EXCEPT SELECT key,value FROM json_each(head.message_ids))
+                END
+                AND EXISTS (
                    SELECT 1 FROM memory_evidence v WHERE v.card_id=e.card_id AND v.source_id=e.source_id)
                 AND NOT EXISTS (
                    SELECT 1 FROM source_forget_barriers b WHERE b.message_id=s.message_id))
         FROM event_reports_v1 e JOIN cards c ON c.id=e.card_id
         JOIN source_revisions r ON r.revision_id=e.revision_id AND c.session_id=r.session_id
-        JOIN source_spans s ON s.source_id=e.source_id
+        LEFT JOIN source_spans s ON s.source_id=e.source_id
         LEFT JOIN source_heads h ON h.session_id=c.session_id
+        LEFT JOIN source_revisions head ON head.session_id=h.session_id AND head.revision_id=h.revision_id
         WHERE (?='' OR r.conversation_id=?) AND (?='' OR c.observed_at<=?)
         ORDER BY c.observed_at,r.rowid,c.turn_start,e.rowid"""
     selected = store.conn.execute(sql, (conversation, conversation, known_at, known_at)).fetchall()

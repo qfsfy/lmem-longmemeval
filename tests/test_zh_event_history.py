@@ -34,10 +34,10 @@ def write(m, sid, n, text, obj, *, intent="statement", prior="", where="book", r
     return m.ingest_session(session)
 
 
-def chain(m):
+def chain(m, *, corrected_on=8):
     write(m, "s1", 1, "书展负责人是知远，地点在北楼。", "书展 | 负责人=知远 | 地点=北楼")
     write(m, "s2", 5, "书展负责人从知远换成了夏雪。", "书展 | 负责人=夏雪", intent="change", prior="知远")
-    write(m, "s3", 8, "书展负责人上次说错了，不是夏雪，实际是夏雨。",
+    write(m, "s3", corrected_on, "书展负责人上次说错了，不是夏雪，实际是夏雨。",
           "书展 | 负责人=夏雨", intent="correction", prior="夏雪")
 
 
@@ -170,6 +170,89 @@ def test_same_day_order_replay_and_out_of_order_knowledge():
         write(m, "b", 5, "书展负责人从知远换成夏雪。", "书展 | 负责人=夏雪", intent="change", prior="知远")
         assert m.store.conn.execute("SELECT count(*) FROM event_reports_v1").fetchone()[0] == count
         assert values(m, 6) == ["洛冰"]
+
+
+@pytest.mark.parametrize("minutes", [0, 30, None])
+def test_append_keeps_original_reports_through_capture_and_replay(minutes):
+    import sqlite3
+
+    with memory(minutes=minutes) as m:
+        first = Turn("user", "书展负责人是知远，地点在北楼。")
+        write(m, "s1", 1, first.content, "书展 | 负责人=知远 | 地点=北楼")
+        reports = m.store.conn.execute("SELECT * FROM event_reports_v1 ORDER BY rowid").fetchall()
+        appended = Session("s1", day(1), [first, Turn("assistant", "Thank you.")], conversation_id="book")
+        m.capture_source_session(appended)
+
+        def no_archive(op, table, column, db, trigger):
+            if op == sqlite3.SQLITE_READ and (db == "archive" or table in {"source_messages", "pending_inputs"}):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        m.store.conn.set_authorizer(no_archive)
+        try:
+            assert sorted(values(m, 1, 1)) == sorted(["知远", "北楼"])
+        finally:
+            m.store.conn.set_authorizer(None)
+        assert "知远" in str(m.search("书展"))
+        for _ in range(2):
+            assert m.ingest_session(appended)["atoms_deduped"] == 1
+            assert sorted(values(m, 9)) == sorted(["知远", "北楼"])
+            assert "北楼" in str(m.search("书展", valid_at=day(1), known_at=day(1)))
+            assert m.store.conn.execute("SELECT * FROM event_reports_v1 ORDER BY rowid").fetchall() == reports
+
+
+@pytest.mark.parametrize("corrected_on", [5, 8])
+def test_append_to_earlier_session_does_not_reorder_a_later_correction(corrected_on):
+    with memory() as m:
+        chain(m, corrected_on=corrected_on)
+        second = Turn("user", "书展负责人从知远换成了夏雪。")
+        m.capture_source_session(Session("s2", day(5), [second, Turn("user", "Thanks!")], conversation_id="book"))
+        assert sorted(values(m, 6, 6)) == sorted(["北楼", "夏雪" if corrected_on > 6 else "夏雨"])
+        assert sorted(values(m, 6, 9)) == sorted(["北楼", "夏雨"])
+        rows = str(m.search("书展负责人", valid_at=day(6), known_at=day(9)))
+        assert "夏雨" in rows and "夏雪" not in rows and "知远" not in rows
+
+
+@pytest.mark.parametrize("change", ["edit", "speaker", "date", "thread", "withdraw", "forget", "evidence", "span"])
+def test_append_does_not_revalidate_changed_or_unavailable_evidence(change):
+    with memory() as m:
+        first = Turn("user", "书展负责人是知远。")
+        write(m, "s1", 1, first.content, "书展 | 负责人=知远")
+        turns = [first, Turn("assistant", "Noted.")]
+        if change == "edit":
+            turns[0] = Turn("user", "书展负责人是明辉。")
+        elif change == "speaker":
+            turns[0] = Turn("assistant", first.content)
+        elif change == "withdraw":
+            turns = [turns[1]]
+        elif change == "forget":
+            m.store.apply_forget("hide", [m.store.all_cards()[0].id], [], day(2))
+        elif change == "evidence":
+            with m.store.write_connection():
+                m.store.conn.execute("DELETE FROM memory_evidence")
+        elif change == "span":
+            with m.store.write_connection():
+                m.store.conn.execute("DELETE FROM source_spans")
+        revised = Session("s1", day(2 if change == "date" else 1), turns,
+                          conversation_id="other" if change == "thread" else "book")
+        m.capture_source_session(revised)
+        assert not values(m, 3) and not values(m, 3, where="other")
+        assert not m.search("书展")
+
+
+def test_append_cannot_mask_a_changed_earlier_turn_in_the_same_revision():
+    with memory() as m:
+        statement = Turn("user", "书展负责人是知远。")
+        m.backend.atoms = [dict(kind="event", predicate="coordinator", object="书展 | 负责人=知远",
+                                scope="project:书展", date="", quote=statement.content, importance=0.6,
+                                source_ids=["T1"])]
+        original = [Turn("assistant", "Please confirm."), statement]
+        m.ingest_session(Session("s1", day(1), original, conversation_id="book"))
+        assert values(m, 2) == ["知远"]
+        edited = [Turn("assistant", "Give a fictional example."), statement, Turn("assistant", "OK.")]
+        m.capture_source_session(Session("s1", day(1), edited, conversation_id="book"))
+        assert not values(m, 2)
+        assert not m.search("书展")
 
 
 @pytest.mark.parametrize("mode", ["forget", "replace", "purge"])
