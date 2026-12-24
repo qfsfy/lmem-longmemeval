@@ -111,23 +111,20 @@ def _unique(text, sub):
     return pos >= 0 and text.find(sub, pos + 1) == -1
 
 
+# Match on original offsets. Both widths participate in the same word, but
+# neither a width change nor a different hyphen can supply literal evidence.
+_PART = r"[A-Za-zＡ-Ｚａ-ｚ\d]+"
+_TOKEN = re.compile(rf"{_PART}(?:(?:[-－‐‑_＿.．]|(?<=\d)[,，](?=\d)){_PART})*")
+
+
 def _term(text, value):
-    """Reject partial alphanumerics and decimals, including at quote boundaries."""
+    """Check both ends against whole identifiers and numbers in the source turn."""
     if not value.strip() or not _unique(text, value):
         return False
     p = text.index(value)
     q = p + len(value)
-    for k in (p, q):
-        left, right = text[:k], text[k:]
-        if not left or not right:
-            continue
-        if re.search(r"[a-zA-Z0-9]$", left) and re.match(r"[a-zA-Z0-9]", right):
-            return False
-        if re.search(r"\d[.．,，]$", left) and right[0].isdigit():
-            return False
-        if re.match(r"[.．,，]\d", right) and left[-1].isdigit():
-            return False
-    return True
+    return not any(m.start() < p < m.end() or m.start() < q < m.end()
+                   for m in _TOKEN.finditer(text))
 
 
 def _entry(topic, row, session, guard):
@@ -142,14 +139,20 @@ def _entry(topic, row, session, guard):
         return "label"
     if not row.value.strip() and row.move not in {"未定", "撤销"}:
         return "empty"
+
+    def supported(term):
+        return any(term in e.quote and _term(session.turns[e.t - 1].content, term) for e in all_evidence)
+
     for v in [*row.qualifiers, *([row.value] if row.value else [])]:
-        if not any(v in e.quote and _term(session.turns[e.t - 1].content, v) for e in all_evidence):
+        if not supported(v):
             return "literal"
     parts = (topic, row.actor, row.attribute, row.value, *row.qualifiers)
     if any(len(v) > 24 or re.search(r"[\r\n\t\[\]#]", v) for v in parts):
         return "shape"
+    # Chinese labels may summarize a role. Embedded identifiers must have
+    # their own intact witness, not just digits found elsewhere in the quote.
     for s in parts[:3]:
-        if any(not any(m in e.quote for e in all_evidence) for m in re.findall(r"\d+", s)):
+        if any(not supported(term) for term in _TOKEN.findall(s)):
             return "number"
     if any(guard.matches({"object": x}) for x in (*parts, " ".join(parts))):
         return "copy"

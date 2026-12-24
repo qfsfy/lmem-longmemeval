@@ -72,6 +72,47 @@ def test_literal_match_checks_the_actual_turn_not_just_the_model_quote(value):
     assert bool(rows) == (value in ("风谷", "110.5"))
 
 
+@pytest.mark.parametrize("token,fragment", [
+    ("１５０", "５"), ("AＢＣ", "A"), ("AＢＣ", "ＢＣ"), ("AB-134", "134"),
+    ("AB-134", "AB"), ("AB－1３４", "AB－1"), ("ＡB‑134", "134"),
+    ("１，２５０．８", "２５０．８"), ("３.５", "３"), ("３.５", "５"),
+])
+def test_quote_edges_do_not_make_a_fragment_into_a_word(token, fragment):
+    text = f"西仓代号为{token}，详情请查登记簿。"
+    session = Session("s", "2026-06-22", [Turn("assistant", text)])
+    for value in (fragment, token):
+        row = dict(t=1, quote=value, actor="仓库", move="报告", attribute="代号", value=value)
+        packet = probe.Packet(topics=[dict(topic="物流", rows=[row])])
+        entries, _ = probe.compile_groups(packet, session)
+        assert [e.value for e in entries] == ([token] if value == token else [])
+
+
+@pytest.mark.parametrize("field", ["topic", "actor", "attribute", "value", "qualifiers"])
+@pytest.mark.parametrize("term", ["AB-134", "AB-34", "134", "AB", "ＡＢ-134", "34"])
+def test_identifiers_require_one_literal_witness_in_all_fields(field, term):
+    session = Session("s", "2026-06-22", [
+        Turn("assistant", "Flight AB-134 lands in New York before dawn."),
+        Turn("user", "我选择第34排，已经确认。"),
+    ])
+    row = dict(t=2, quote="已经确认", context=[dict(t=1, quote="AB-134 lands in New York")],
+               move="确认", actor="用户", attribute="目的地", value="New York")
+    if field != "topic":
+        row[field] = [term] if field == "qualifiers" else term
+    packet = probe.Packet(topics=[dict(topic=term if field == "topic" else "行程", rows=[row])])
+    entries, _ = probe.compile_groups(packet, session)
+    assert bool(entries) == (term == "AB-134")
+
+
+def test_identifier_cannot_be_assembled_from_separate_quoted_tokens():
+    session = Session("s", "2026-06-22", [
+        Turn("assistant", "Flight AB-134 lands in New York at gate 34, terminal AB."),
+    ])
+    row = dict(t=1, quote="AB-134 lands in New York at gate 34, terminal AB",
+               move="报告", actor="航班AB-34", attribute="目的地", value="New York")
+    packet = probe.Packet(topics=[dict(topic="行程", rows=[row])])
+    assert not probe.compile_groups(packet, session)[0]
+
+
 def test_whole_turn_screen_drops_the_line_once_even_for_repeated_matches():
     session = Session("screen", "2026-06-22", [
         Turn("user", "这是会包含半角标点的句子。"),
