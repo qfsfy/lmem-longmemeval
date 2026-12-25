@@ -1397,7 +1397,9 @@ class InteractiveMemory:
         if (self.structured_retrieval and not for_host and not reference and not excerpts_enabled
                 and not self.typed_memory and not self.adaptive_retrieval and self.harness_config is None
                 and not numbered_reference(question, host=True)):
-            options.update(structured_retrieval=True, conversation_id=conversation_id)
+            from systems.fact_links import chinese_request
+            if chinese_request(question):
+                options.update(structured_retrieval=True, conversation_id=conversation_id)
         ev = hybrid_retrieve(self.store, self._ready_index(), question, as_of,
                              valid_at=valid_at, known_at=known_at,
                              include_visible_ids=excerpts_enabled or bool(reference), **options)
@@ -1436,7 +1438,7 @@ class InteractiveMemory:
                 return ev, None, meta
             cards = []
 
-        if ev.fact_route:
+        if ev.fact_route in ("episode", "relation"):
             # A linked packet contains structured facts only. Never silently
             # omit an anchor, a condition, or one half of a comparison.
             selected, costs = budget_evidence(cards, question, max_tokens=self.evidence_tokens)
@@ -1450,6 +1452,12 @@ class InteractiveMemory:
 
         cards = dedupe_atoms(cards, info["qtype"] in ("temporal_reasoning",
                                                        "knowledge_update"))
+        if ev.fact_route == "focus":
+            # Legacy deduplication also partitions notes from atoms. Respect
+            # its exclusions without silently losing the field ranking.
+            remaining = {c.id for c in cards}
+            cards = [c for c in ev.cards if c.id in remaining]
+            meta["fact_route"] = ev.fact_route
         if excerpts:
             cards = interleave_excerpts(cards, excerpts)
             if (not self.typed_memory and self.excerpt_ranking.startswith("dialogue") and excerpts

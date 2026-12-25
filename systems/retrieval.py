@@ -125,6 +125,8 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
     dense_hits: list[tuple[str, float]] = []
     if index is not None:
         dense_hits = index.search(question, allowed, k)
+        if structured_retrieval:
+            dense_hits = [(cid, score) for cid, score in dense_hits if cid in allowed]
         cos_top = dense_hits[0][1] if dense_hits else 0.0
     else:
         cos_top = 0.0
@@ -182,16 +184,26 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
     route = ""
     if structured_retrieval and ordered and not supplemental and (bm25_top >= 0.3 or cos_top >= 0.35):
         from systems.fact_links import select_linked
+        from systems.fact_ranking import focus_facts
         from systems.fact_sources import current_fact_ids
 
         # No profile padding as a seed. Expand only inside the projected,
         # time-filtered pool, never via a store fetch or the dense index.
-        linked = select_linked(question, [by_id[cid] for cid in ordered], pool, limit=k)
+        seeds = [by_id[cid] for cid in ordered]
+        linked = select_linked(question, seeds, pool, limit=k)
         if linked:
             originals = [by_id[c.id] for c in linked.cards]
             verified = current_fact_ids(store, originals, conversation_id, single_message=True)
             route = linked.kind
             cards = linked.cards if len(verified) == len(originals) else []
+        elif focused := focus_facts(question, seeds, pool, k=k):
+            added = [c for c in focused if c.id not in existing]
+            current = current_fact_ids(store, added, conversation_id, single_message=True) if added else set()
+            route = "focus"
+            # Limit the reader to the original number of RRF slots. Apply
+            # the bound after validation so rejected additions cost no slot.
+            ordered_facts = [c for c in focused if c.id in existing or c.id in current]
+            cards = ordered_facts[:len(seeds)] + cards[len(seeds):]
 
     return Evidence(cards=cards, bm25_top=bm25_top, cos_top=cos_top, info=info, fact_route=route,
                     visibility=visibility, as_of=as_of or view_as_of, lexical_hits=len(bm25_hits),

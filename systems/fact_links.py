@@ -40,6 +40,8 @@ def _selection(kind, ordered, limit):
 
 _HAN = re.compile(r"[\u3400-\u9fff]")
 _WORD = re.compile(r"[a-z0-9]+(?:[-._][a-z0-9]+)*|[\u3400-\u9fff]+")
+_QUESTION_EN = re.compile(r"^(?:what|who|how|where|when|which|why|has|have|is|are|was|were|did|do|does|"
+                          r"can|could|would|should|please|tell|show|give|list|recall)\b", re.ASCII)
 # The edge must end at a word boundary in the question, not inside another
 # object ("河湾" in "河湾东站") or an identifier ("AB" in "AB-12").
 _LEFT = re.compile(r"(?:^|[^\w]|关于|有关|说到|说起|提及|谈及|聊起|聊到|谈到|提到|提起|"
@@ -65,6 +67,15 @@ _NON_NAME = re.compile(
 
 def _norm(text):
     return unicodedata.normalize("NFKC", text).casefold().strip()
+
+
+def chinese_request(question):
+    """Do not switch an English question merely because it names a Chinese entity."""
+    if not question.strip() or len(question) > 512:
+        return False
+    clause = _norm(question.strip().splitlines()[-1]).lstrip("\"'“‘")
+    return (not _QUESTION_EN.match(clause) and len(_HAN.findall(clause)) >= 3
+            and len(_HAN.findall(clause)) > len(re.findall("[a-z]+", clause)))
 
 
 def _name(text):
@@ -276,7 +287,7 @@ def _relation(text, ranked, pool, limit):
 
 def select_linked(question, ranked, pool, *, limit):
     """Return a bounded plan or leave ordinary retrieval completely untouched."""
-    if limit < 2 or not ranked or not _HAN.search(question) or len(question) > 512:
+    if limit < 2 or not ranked or not chinese_request(question):
         return None
     text = _norm(question)
     if _UNSAFE.search(text):

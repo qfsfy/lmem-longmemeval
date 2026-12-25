@@ -119,6 +119,104 @@ def test_identifier_fragments_are_not_object_links(other):
     assert select_linked(RELATION, [a, b], [a, b], limit=24) is None
 
 
+def crowded():
+    claim = event("orchard", 3, "育苗记录", "花盆半径=8厘米", "浇水间隔=三天")
+    repeated = [event(f"box{i}", 0, "复查提醒", f"温室编号={i}", "备注=育苗月报需要复核")
+                for i in range(68)]
+    return claim, repeated
+
+
+TOPIC = "以下是温室月报复核记录的讨论背景。\n育苗用的花盆半径是多少？"
+
+
+def test_crowded_window_uses_question_fields_and_preserves_all_existing_matches():
+    from systems.fact_ranking import focus_facts
+
+    claim, repeated = crowded()
+    seeds = repeated[:24]
+    pool = [*repeated, claim]
+    batch = focus_facts(TOPIC, seeds, pool, k=24)
+    assert batch[0].id == claim.id
+    assert {c.id for c in seeds}.issubset(c.id for c in batch)
+    assert len(seeds) < len(batch) <= 30
+    full = focus_facts(TOPIC, repeated[:48], pool, k=24)
+    assert {c.id for c in full} == {c.id for c in repeated[:48]}
+    assert focus_facts(TOPIC, seeds, repeated[:40], k=24) is None
+
+
+@pytest.mark.parametrize("query", [
+    "Has 北京大学第三医院 moved?", "Would you tell me about the visit to 温室育苗站?",
+    "我有一盆花。\nWhat did I do at 城北育苗站?", "请问？", " ", "你好" * 300,
+])
+def test_no_reordering_for_foreign_unknown_or_unbounded_requests(query):
+    from systems.fact_ranking import focus_facts
+
+    claim, repeated = crowded()
+    assert focus_facts(query, repeated[:24], [claim, *repeated], k=24) is None
+
+
+def test_ranking_cannot_expand_from_an_adjacent_turn_or_an_inactive_card_alone():
+    from systems.fact_ranking import focus_facts
+
+    claim, repeated = crowded()
+    root = event("orchard", 4, "育苗", "花盆规格询问")
+    unrelated = event("orchard", 5, "送货", "代收点=门房", reply=True)
+    unverified = replace(claim, session_id="stale", corrected_by="next")
+    hidden = replace(claim, session_id="deleted", id="hidden", forget_request_id="removed")
+    partial = replace(claim, id="blank", content="masked")
+    ignored = [unrelated, unverified, hidden, partial]
+    batch = focus_facts(TOPIC, [root, *repeated[:23]], [root, *repeated, *ignored], k=24)
+    assert not {c.id for c in batch}.intersection(c.id for c in ignored)
+
+
+def test_production_focus_preserves_ranking_after_dedup_and_excludes_purged_expansion(monkeypatch):
+    from systems import fact_ranking
+
+    with memory() as m:
+        claim, repeated = crowded()
+        note = event("memo", 1, "育苗复核", "月报提醒 — 等待提交", reply=True)
+        seed(m, [*repeated, note, claim])
+        initial = [note, *repeated[:23]]
+
+        def synthetic_rank(query, k, by_id):
+            return [(by_id[c.id], 1.0) for c in initial]
+
+        monkeypatch.setattr(m.store, "rank_lexical", synthetic_rank)
+        ev, cards, meta = read(m, TOPIC)
+        assert ev.fact_route == meta["fact_route"] == "focus"
+        assert cards[0].id == claim.id and note.id in {c.id for c in cards}
+        assert len(cards) == len(initial)
+        original = fact_ranking.focus_facts
+
+        def forget_in_flight(*args, **kwargs):
+            result = original(*args, **kwargs)
+            m.store.apply_forget("hide", [claim.id], [], "2026-07-09")
+            return result
+
+        monkeypatch.setattr(fact_ranking, "focus_facts", forget_in_flight)
+        _, cards, _ = read(m, TOPIC)
+        assert claim.id not in {c.id for c in cards}
+        assert len(cards) == len(initial)
+
+
+def test_opt_in_rejects_dense_ids_not_in_the_visibility_projection():
+    from systems.retrieval import hybrid_retrieve
+
+    with memory() as m:
+        a, b = relation()
+        seed(m, [a, b])
+        m.store.apply_forget("hide", [b.id], [], "2026-07-05")
+
+        class Stale:
+            def search(self, query, allowed, k):
+                assert b.id not in allowed
+                return [(b.id, 0.96)]
+
+        ev = hybrid_retrieve(m.store, Stale(), RELATION, None, structured_retrieval=True)
+        assert b.id not in {c.id for c in ev.cards}
+        assert ev.cos_top == 0
+
+
 def test_prefer_a_populated_field_to_an_unanswered_question_without_changing_roles():
     root = event("north", 1, "工厂", "翠峰 — 有三条生产线", reply=True)
     item = event("north", 3, "原料采购", "硅片 — 天南科技", reply=True)
