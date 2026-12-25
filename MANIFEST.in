@@ -31,6 +31,7 @@ include docs/evidence/memory-types-20261212/summary.json
 include docs/evidence/memory-quality-20261212/summary.json
 include docs/evidence/event-frames-20261220/summary.json
 include docs/evidence/zh-recovery-20261223/summary.json
+include docs/evidence/fact-retrieval-20261225/summary.json
 include docs/evidence/memory-types-20261125/oracle500-summary.json docs/evidence/memory-types-20261125/oracle500-reproducibility.json
 include docs/evidence/memory-types-20261125/oracle60-summary.json docs/evidence/memory-types-20261125/oracle60-paired-audit.json
 include docs/evidence/oracle500-20261127/benchmark.json
@@ -51,6 +52,7 @@ include scripts/benchmark_fact_transfer.py scripts/benchmark_event_dates.py scri
 include scripts/benchmark_private_dialogues.py scripts/benchmark_numbered_followups.py
 include scripts/benchmark_zh_recovery.py
 include scripts/benchmark_fact_retrieval.py
+include scripts/benchmark_structured_paths.py
 include scripts/benchmark_choice_publication.py scripts/benchmark_numbered_evidence.py
 include scripts/compare_event_snapshots.py scripts/fact_overlap.py scripts/quantity_coverage.py
 include scripts/bench/build_competition_evidence.py scripts/bench/audit_typed_memory.py
@@ -71,6 +73,7 @@ include tests/test_zh_recovery.py
 include tests/test_zh_event_history.py
 include tests/test_zh_recovery_report.py
 include tests/test_fact_retrieval_benchmark.py
+include tests/test_fact_retrieval_report.py
 include tests/test_fact_links.py
 include tests/test_fact_quality.py tests/test_memory_quality.py tests/test_snapshot_replay.py tests/test_state_evolution.py
 include tests/test_extraction_cooldown.py tests/test_fused_excerpts.py tests/test_host_lookup.py

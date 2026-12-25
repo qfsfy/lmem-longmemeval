@@ -47,6 +47,7 @@ BENCH_SCRIPTS = frozenset({
     "benchmark_fact_transfer.py", "benchmark_event_dates.py", "benchmark_event_holdout.py",
     "benchmark_private_dialogues.py", "benchmark_numbered_followups.py",
     "benchmark_zh_recovery.py", "benchmark_fact_retrieval.py",
+    "benchmark_structured_paths.py",
     "benchmark_choice_publication.py", "benchmark_numbered_evidence.py",
     "compare_event_snapshots.py", "fact_overlap.py", "quantity_coverage.py",
 })
@@ -60,6 +61,7 @@ BENCH_SOURCES = frozenset({"build_competition_evidence.py", "audit_typed_memory.
 ORACLE500_EVIDENCE_DIR = "docs/evidence/oracle500-20261127"
 PUBLIC_EVIDENCE = frozenset({"docs/evidence/event-frames-20261220/summary.json",
                              "docs/evidence/zh-recovery-20261223/summary.json",
+                             "docs/evidence/fact-retrieval-20261225/summary.json",
                              "docs/evidence/memory-types-20261212/summary.json",
                              "docs/evidence/memory-quality-20261212/summary.json"}) | frozenset(
     f"docs/evidence/memory-types-20261125/{name}" for name in (
