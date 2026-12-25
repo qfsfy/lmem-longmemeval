@@ -42,8 +42,10 @@ def _selection(kind, ordered, limit):
 
 _HAN = re.compile(r"[\u3400-\u9fff]")
 _WORD = re.compile(r"[a-z0-9]+(?:[-._][a-z0-9]+)*|[\u3400-\u9fff]+")
-_QUESTION_EN = re.compile(r"^(?:what|who|how|where|when|which|why|has|have|is|are|was|were|did|do|does|"
+_QUESTION_EN = re.compile(r"(?:what|who|how|where|when|which|why|has|have|is|are|was|were|did|do|does|"
                           r"can|could|would|should|please|tell|show|give|list|recall)\b", re.ASCII)
+_ENGLISH_TAIL = re.compile(
+    r"(?:^|[\s,;:!?。“”‘’()—–])" + _QUESTION_EN.pattern + r"(?:['’](?:s|d|re|ll|ve))?\s+[a-z]", re.ASCII)
 # The edge must end at a word boundary in the question, not inside another
 # object ("河湾" in "河湾东站") or an identifier ("AB" in "AB-12").
 _LEFT = re.compile(r"(?:^|[^\w]|关于|有关|说到|说起|提及|谈及|聊起|聊到|谈到|提到|提起|"
@@ -78,8 +80,14 @@ def chinese_request(question):
     if not question.strip() or len(question) > 512:
         return False
     clause = _norm(question.strip().splitlines()[-1]).lstrip("\"'“‘")
-    return (not _QUESTION_EN.match(clause) and len(_HAN.findall(clause)) >= 3
-            and len(_HAN.findall(clause)) > len(re.findall("[a-z]+", clause)))
+    if _QUESTION_EN.match(clause):
+        return False
+    characters = list(_HAN.finditer(clause))
+    # A long proper noun can outweigh all the words in an English question.
+    # Look after the final Han character so an English title inside a Chinese
+    # request cannot mask a later Chinese question.
+    return (len(characters) >= 3 and len(characters) > len(re.findall("[a-z]+", clause))
+            and not _ENGLISH_TAIL.search(clause[characters[-1].end():]))
 
 
 def _name(text):

@@ -754,3 +754,42 @@ def test_neighbor_frequency_uses_all_admitted_cards_but_only_terms_shared_with_a
     # only outside the roots. A single shared pair contributes 0.12.
     assert dict(boosts) == {cards[1].id: 0.12, cards[5].id: 0.12}
     assert not _neighbors(cards[:1], cards, texts, {"松涧"}, lambda c: 1.0)
+
+
+@pytest.mark.parametrize("question", [
+    "In 北京大学第一附属医院, where was my appointment?",
+    "After visiting 北京大学第一附属医院 what did I buy?",
+    "北京大学第一附属医院 — has it moved?",
+    "I visited 北京大学第一附属医院. How did I get there?",
+    "About 北京大学第一附属医院，what’s the charge?",
+    "我之前提过医院。\nFor 北京大学第一附属医院, when did I visit?",
+])
+def test_english_question_after_a_long_chinese_name_keeps_ordinary_retrieval(question):
+    from systems.fact_links import chinese_request
+
+    with memory(source_retention_minutes=0, source_recall=False) as m:
+        deck = [event(str(i), 0, "北京大学第一附属医院" if i % 2 else "工作日记", f"地址=办公区{i}")
+                for i in range(60)]
+        seed(m, deck)
+        # A pure fact export has no conversation labels. The optional scoped
+        # route would drop the whole ordinary English result here.
+        active, cards, meta = read(m, question, conversation_id="today")
+        m.structured_retrieval = False
+        base, ordinary, details = read(m, question, conversation_id="today")
+        assert len(base.cards) == 24
+        assert ordinary and cards == ordinary and active.cards == base.cards
+        assert meta == details and not active.fact_route and not chinese_request(question)
+
+
+@pytest.mark.parametrize("question", [
+    "在青年艺术发展基金会，WHO-927 表格交给谁？",
+    "在海洋科学中心，IS-041 型号多少钱？",
+    "青年艺术发展基金会，Where Is My Mind 这本书是哪年出的？",
+    "海洋科学中心，DO NOT DISTURB 指示牌要几个？",
+    "What did we talk about?\n青年艺术发展基金会，展厅里有几盏灯？",
+    "比较中央剧院的设备 QZ.WHO 和 QZ_WHAT",
+])
+def test_english_words_in_titles_or_identifiers_do_not_override_chinese_question(question):
+    from systems.fact_links import chinese_request
+
+    assert chinese_request(question)
