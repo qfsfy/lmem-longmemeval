@@ -8,15 +8,18 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
+import unicodedata
 
 from lmem.memory.events import Argument, EventFrame
 from lmem.memory.schema import MemoryCard
 from systems.interactive import InteractiveMemory, LLMChoice
 
 TEST_SHA256 = "f7392edb37f1001d78642d0e9d4d4c0371dd9e207738f30cfdb21337a1a8cb3f"
+TRAIN_SHA256 = "0a6133728a1b1af8309d5ed3e42024d049119fbf7b609d486070200e8fc84253"
 
 
 def _key(value):
@@ -34,6 +37,26 @@ def read_test(path):
 def _edge(triple):
     head, role, tail = triple
     return head.partition("|||")[0].strip(), role.strip(), tail.partition("|||")[0].strip()
+
+
+def disjoint_rows(test, train):
+    """Exclude test questions, shared triples and repeated training questions."""
+    def fold(s):
+        return "".join(c for c in unicodedata.normalize("NFKC", s).casefold() if c.isalnum())
+
+    def identity(triple):
+        return tuple(map(fold, _edge(triple)))
+
+    seen = {fold(r["q"]) for r in test}
+    held = {identity(t) for r in test for t in r["path"]}
+    result = []
+    for row in train:
+        key = fold(row["q"])
+        if key in seen or any(identity(t) in held for t in row["path"]):
+            continue
+        seen.add(key)
+        result.append(row)
+    return result
 
 
 def _card(edge):
@@ -77,12 +100,16 @@ def retrieve(cards, questions, active):
             yield [card.id for card in evidence or ()], meta.get("fact_route", "ordinary")
 
 
-def measure(rows, *, reader=retrieve):
+def measure(rows, *, reader=retrieve, compact=False):
     order = sorted(range(len(rows)), key=lambda i: _key(["graph-probe-20261225", i]))
     counts = defaultdict(Counter)
     sizes = []
     for start in range(0, len(order), 100):
         cards, tasks = make_pool([rows[i] for i in order[start:start + 100]])
+        if compact:
+            # Keep values, predicates, IDs and ordering identical. Only the
+            # separate EventFrame differs from the structured control.
+            cards = [replace(c, atom_kind="other", event=None) for c in cards]
         visible = {c.id for c in cards}
         sizes.append(len(visible))
         queries = [q for q, _, _ in tasks]
@@ -102,9 +129,22 @@ def measure(rows, *, reader=retrieve):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("test_file", type=Path)
+    parser.add_argument("--disjoint-training", type=Path,
+                        help="Evaluate the remaining training rows. Use the test file only for exclusions.")
+    parser.add_argument("--compact", action="store_true", help="Omit separate event fields on the same facts.")
     args = parser.parse_args()
-    report = measure(read_test(args.test_file))
-    print(json.dumps(dict(report, sha=TEST_SHA256), indent=2, sort_keys=True))
+    rows = read_test(args.test_file)
+    info = {"sha": TEST_SHA256}
+    if args.disjoint_training:
+        data = args.disjoint_training.read_bytes()
+        if hashlib.sha256(data).hexdigest() != TRAIN_SHA256:
+            parser.error("Expected the pinned NLPCC-MH training split in the original byte encoding")
+        rows = disjoint_rows(rows, json.loads(data))
+        info.update(training=TRAIN_SHA256, selected=_key(rows))
+    if args.compact:
+        info["compact"] = True
+    report = measure(rows, compact=args.compact)
+    print(json.dumps(dict(report, **info), indent=2, sort_keys=True))
 
 
 if __name__ == "__main__":

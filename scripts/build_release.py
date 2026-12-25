@@ -62,6 +62,7 @@ ORACLE500_EVIDENCE_DIR = "docs/evidence/oracle500-20261127"
 PUBLIC_EVIDENCE = frozenset({"docs/evidence/event-frames-20261220/summary.json",
                              "docs/evidence/zh-recovery-20261223/summary.json",
                              "docs/evidence/fact-retrieval-20261225/summary.json",
+                             "docs/evidence/fact-retrieval-20261225/followup.json",
                              "docs/evidence/memory-types-20261212/summary.json",
                              "docs/evidence/memory-quality-20261212/summary.json"}) | frozenset(
     f"docs/evidence/memory-types-20261125/{name}" for name in (

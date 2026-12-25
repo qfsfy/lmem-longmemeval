@@ -1,4 +1,5 @@
 """Check aggregate evidence without downloading corpora or running a model."""
+import hashlib
 import json
 import math
 from pathlib import Path, PurePosixPath
@@ -7,12 +8,15 @@ import re
 import pytest
 
 from scripts.benchmark_fact_retrieval import ARCHIVES, paired_summary
-from scripts.benchmark_structured_paths import TEST_SHA256, make_pool, measure, read_test
+from scripts.benchmark_structured_paths import (
+    TEST_SHA256, TRAIN_SHA256, disjoint_rows, make_pool, measure, read_test,
+)
 from scripts.build_release import allowed_source, source_files
 
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC = "docs/evidence/fact-retrieval-20261225/summary.json"
+FOLLOWUP = "docs/evidence/fact-retrieval-20261225/followup.json"
 
 
 def unique(items):
@@ -25,7 +29,12 @@ def report():
     return json.loads((ROOT / PUBLIC).read_bytes(), object_pairs_hook=unique)
 
 
-def test_only_aggregate_counts_and_fingerprints(report):
+@pytest.fixture(scope="module")
+def followup():
+    return json.loads((ROOT / FOLLOWUP).read_bytes(), object_pairs_hook=unique)
+
+
+def test_only_aggregate_counts_and_fingerprints(report, followup):
     def check(value):
         if isinstance(value, dict):
             for k, v in value.items():
@@ -45,6 +54,7 @@ def test_only_aggregate_counts_and_fingerprints(report):
             assert isinstance(value, (int, float)) and math.isfinite(value)
 
     check(report)
+    check(followup)
 
 
 def test_frozen_comparison_is_separate_from_development(report):
@@ -178,7 +188,7 @@ def test_no_text_or_discarded_questions_in_the_budget_accounting(report):
 def test_source_archives_allow_only_the_aggregate_and_its_reproduction_code():
     files = {p.as_posix() for p in source_files(ROOT)}
     manifest = (ROOT / "MANIFEST.in").read_text(encoding="utf-8").splitlines()
-    for path in (PUBLIC, "tests/test_fact_links.py", "tests/test_fact_retrieval_report.py",
+    for path in (PUBLIC, FOLLOWUP, "tests/test_fact_links.py", "tests/test_fact_retrieval_report.py",
                  "tests/test_fact_retrieval_benchmark.py", "scripts/benchmark_fact_retrieval.py",
                  "scripts/benchmark_structured_paths.py"):
         assert path in files and "include " + path in manifest
@@ -240,3 +250,86 @@ def test_path_coverage_counts_all_hops_and_reports_losses(report):
             assert row[arm + "first3"] <= row[arm + "first6"] <= row[arm + "first12"] <= row[arm + "all"]
     assert probe["limits"]["missed"] == groups["route_relation"]["lost_all"] == 1
     assert probe["limits"]["missed_hops"] == 3
+
+
+def test_training_probe_rejects_shared_questions_and_edges_before_pooling():
+    test = dict(q="谁在 A 园工作？", path=[("A园 ||| 7", "联络员", "柳禾 ||| 8"), ("柳禾", "单位", "北馆")])
+    left = dict(q="谁在B园工作？", path=[("B园", "联络员", "袁朋"), ("袁朋", "单位", "北馆")])
+    right = dict(q="柳禾的家乡在哪里", path=[("柳禾", "家乡", "北镇"), ("北镇", "所在省", "甲省")])
+    rows = [dict(left, q="谁在ａ园 工作!"), dict(left, q="另一个问句",
+            path=[left["path"][0], ("ａ 园|||new", "联络 员", "柳禾|||other")]),
+            left, dict(left, q="谁在 b 园工作"), right]
+    assert disjoint_rows([test], rows) == [left, right]
+
+
+def test_compact_probe_removes_only_the_typed_frame():
+    row = dict(q="松雅社的负责人在哪个城区办公？",
+               path=[("松雅社", "负责人", "周鸣"), ("周鸣", "办公城区", "南区")])
+    original, _ = make_pool([row])
+
+    def probe(facts, questions, active):
+        assert questions == [row["q"]]
+        for card, src in zip(facts, original, strict=True):
+            assert card.atom_kind == "other" and card.event is None and src.event is not None
+            assert (card.id, card.content, card.value) == (src.id, src.content, src.value)
+        yield [c.id for c in facts], "ordinary"
+
+    metrics = measure([row], reader=probe, compact=True)["groups"]["total"]
+    assert metrics["base_all"] == metrics["new_all"] == 1
+
+
+@pytest.mark.parametrize("mode,start,end", [("fields", "frozen", "terminal"), ("compact", "terminal", "compact")])
+def test_followup_records_incremental_changes_separately_from_switch_comparison(followup, mode, start, end):
+    path = followup["paths"][mode]
+    assert (path["start"], path["end"]) == (followup[start], followup[end])
+    before, after, cli = (path[k] for k in ("previous", "updated", "off_vs_on"))
+    assert before["data"] == after["data"] == cli["selected"] == followup["paths"]["fields"]["updated"]["data"]
+    assert (cli["sha"], cli["training"]) == (TEST_SHA256, TRAIN_SHA256)
+    assert bool(cli.get("compact")) == (mode == "compact")
+    assert len(cli["pools"]) == 20
+    for group, n in (("all", 1984), ("hop2", 1734), ("hop3", 250)):
+        prev, new = (entry["groups"][group] for entry in (before, after))
+        row = cli["groups"]["total" if group == "all" else group]
+        assert prev["n"] == new["n"] == row["n"] == row["available"] == n
+        for key in ("first3", "first6", "first12", "all"):
+            stage = "full" if key == "all" else key
+            assert new[stage] == row["new_" + key]
+            assert new[stage] - prev[stage] == new["gained_" + stage] - new["lost_" + stage]
+            assert row["new_" + key] - row["base_" + key] == row["gain_" + key] - row["lost_" + key]
+    selected = cli["groups"]["route_relation"]
+    assert selected["n"] == selected["new_all"] == after["groups"]["all"]["active"] == 244
+    assert sum(path["stress"].values()) == 11232
+
+
+def test_followup_replays_preserve_original_scores_and_charge_only_new_writes(report, followup):
+    assert followup["base"] == report["base"] and followup["frozen"] == report["pins"]["linked"]["commit"]
+    assert hashlib.sha256((ROOT / PUBLIC).read_bytes().replace(b"\r\n", b"\n")).hexdigest() == followup["frozen_summary"]
+    for stage in ("terminal", "compact"):
+        for arm in ("anchor", "linked"):
+            groups = followup["traces"][stage][arm]
+            assert sum(g["n"] for g in groups.values()) == 1030
+            for name, g in groups.items():
+                assert g["n"] == report["inventories"][name]["projection"]["questions"]
+                assert g["same_request"] == g["same_facts"] == g["same_candidates"] == g["same_final"] == g["n"]
+    trials = followup["trials"]
+    assert trials["compact"]["streams"] == trials["detail"]["streams"] != trials["terminal"]["streams"]
+    for name, trial in trials.items():
+        data, check = trial["inventory"], trial["diagnostic"]
+        assert data["proof"] == check["proof"] and trial["residual_text"] == 0
+        assert data["writer"]["write_ok"] == data["writer"]["sessions"]
+        assert trial["flags"]["anchor"] == ({"detailed_events": True} if name == "detail" else {})
+        for row in check["groups"].values():
+            assert row["n"] == data["projection"]["questions"] == 48
+            assert row["changed_base"] == row["changed_linked"] == row["routed"] == 0
+        coverage = trial["coverage"]
+        if name == "terminal":
+            assert coverage["all"]["field_mention_complete"] == 18
+            assert coverage["all"]["exact_complete"] == 0
+        else:
+            for key, total in coverage["all"].items():
+                assert key in {"n", "mentioned", "candidate_first3", "candidate_final", "candidate_active"}
+                assert sum(group[key] for kind, group in coverage.items() if kind != "all") == total
+    cost = followup["cost"]
+    assert cost["new_writes"] == sum(t["inventory"]["writer"]["calls"] for t in trials.values())
+    assert cost["write"] == sum(t["inventory"]["writer"]["new_tokens"] for t in trials.values())
+    assert report["cost"]["total"] + cost["write"] == cost["total"] <= report["cost"]["limit"]
