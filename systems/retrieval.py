@@ -102,8 +102,13 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
         pool = [c for c in pool if c.assertion_type != "fact"
                 or (parse_day(c.valid_from) or cutoff) <= cutoff]
     if event_history is not None:
+        original = {c.id: c for c in pool} if structured_retrieval else None
         pool = event_history.project(pool, history=visibility == "HISTORY", valid_at=view_as_of,
                                      known_at=known_at or (as_of if as_of_filter else None))
+        # A partial state or a backdated correction is a derived view, not a
+        # stored row. Never substitute its unprojected fields during validation.
+        if original is not None and any(original.get(c.id) != c for c in pool):
+            structured_retrieval = False
     details = [c for c in pool if c.is_reply_detail]
     if details:
         pool = [c for c in pool if not c.is_reply_detail]
@@ -197,13 +202,13 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
             route = linked.kind
             cards = linked.cards if len(verified) == len(originals) else []
         elif focused := focus_facts(question, seeds, pool, k=k):
-            added = [c for c in focused if c.id not in existing]
-            current = current_fact_ids(store, added, conversation_id, single_message=True) if added else set()
+            padding = cards[len(seeds):]
+            current = current_fact_ids(store, [*focused, *padding], conversation_id, single_message=True)
             route = "focus"
             # Limit the reader to the original number of RRF slots. Apply
             # the bound after validation so rejected additions cost no slot.
-            ordered_facts = [c for c in focused if c.id in existing or c.id in current]
-            cards = ordered_facts[:len(seeds)] + cards[len(seeds):]
+            ordered_facts = [c for c in focused if c.id in current]
+            cards = ordered_facts[:len(seeds)] + [c for c in padding if c.id in current]
 
     return Evidence(cards=cards, bm25_top=bm25_top, cos_top=cos_top, info=info, fact_route=route,
                     visibility=visibility, as_of=as_of or view_as_of, lexical_hits=len(bm25_hits),

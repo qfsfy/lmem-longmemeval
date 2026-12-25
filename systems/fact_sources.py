@@ -3,6 +3,8 @@
 
 def _current_fact(conn, card, conversation):
     """Check surviving message identifiers only. Never load an archived message."""
+    if not isinstance(card.turn_start, int) or card.turn_start < 0:
+        return False
     row = conn.execute(
         "SELECT r.conversation_id, EXISTS ("
         " SELECT 1 FROM memory_evidence e JOIN source_spans s USING(source_id)"
@@ -10,13 +12,7 @@ def _current_fact(conn, card, conversation):
         " AND NOT EXISTS (SELECT 1 FROM source_forget_barriers b WHERE b.message_id=s.message_id))"
         " FROM source_heads h JOIN source_revisions r USING(session_id,revision_id)"
         " WHERE h.session_id=?", (card.id, card.turn_start, card.session_id)).fetchone()
-    if not row:
-        # A fact-only export contains no source repository or conversation labels.
-        return not conversation and not conn.execute(
-            "SELECT 1 FROM source_revisions UNION ALL SELECT 1 FROM source_heads UNION ALL SELECT 1 FROM source_spans"
-            " UNION ALL SELECT 1 FROM memory_evidence UNION ALL SELECT 1 FROM source_forget_barriers LIMIT 1"
-        ).fetchone()
-    return bool(row[1] and (not conversation or row[0] == conversation))
+    return bool(row and row[1] and (not conversation or row[0] == conversation))
 
 
 def _one_message(conn, card):
@@ -39,6 +35,12 @@ def _verified_ids(conn, cards, conversation, single_message):
         " ('source_revisions','source_heads','source_spans','memory_evidence','source_forget_barriers')"
     ).fetchone()[0]
     if found == 5:
+        # A fact-only export has neither message identifiers nor conversation labels.
+        if not conn.execute(
+                "SELECT 1 FROM source_revisions UNION ALL SELECT 1 FROM source_heads UNION ALL SELECT 1 FROM source_spans"
+                " UNION ALL SELECT 1 FROM memory_evidence UNION ALL SELECT 1 FROM source_forget_barriers LIMIT 1"
+        ).fetchone():
+            return set() if conversation else {c.id for c in cards}
         return {c.id for c in cards if _current_fact(conn, c, conversation)
                 and (not single_message or _one_message(conn, c))}
     if found or conversation or conn.execute(
@@ -51,5 +53,5 @@ def _verified_ids(conn, cards, conversation, single_message):
 def current_fact_ids(store, cards, conversation="", *, single_message=False):
     """Check the row and its source in one snapshot, including after reset or replacement."""
     with store.read_snapshot():
-        same = [c for c in cards if store.get(c.id) == c]
+        same = [c for c in cards if not c.forgotten and not c.forgotten_at and store.get(c.id) == c]
         return _verified_ids(store.conn, same, conversation, single_message)

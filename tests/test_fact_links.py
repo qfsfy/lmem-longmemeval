@@ -119,6 +119,130 @@ def test_identifier_fragments_are_not_object_links(other):
     assert select_linked(RELATION, [a, b], [a, b], limit=24) is None
 
 
+def test_decimal_fields_and_mixed_identifiers_retain_units_and_order():
+    a = event("east", 0, "东区车队", "终端型号=QX-01")
+    b = event("west", 0, "西区车队", "终端型号=QX-10")
+    c = event("spec", 0, "ＱＸ－０１", "电池容量=7200mAh")
+    d = event("spec", 1, "QX-10", "电池容量=8.5Ah")
+    q = "西区车队和东区车队的终端型号的电池容量分别是多少？"
+    path = select_linked(q, [a, b], [a, b, c, d], limit=4)
+    assert [x.value for x in path.cards] == [b.value, d.value, a.value, c.value]
+
+
+@pytest.mark.parametrize("query", [
+    "前面是我和助手的对话。\n田洋什么时候去看日出的？",
+    "对话双方是田洋和乔飞。\n田洋是什么时候和朋友一起去看日出的？",
+    "聊过田洋什么时候去看日出吗？",
+    "你说田洋和乔飞一起去看日出了吗？",
+    "他提到田洋何时去看的日出？",
+])
+def test_an_event_date_or_togetherness_is_not_a_conversation_anchor(query):
+    cards = [event(sid, i, title, *details) for sid, i, title, details in [
+        ("one", 0, "田洋", ("爱好=跑步",)),
+        ("one", 2, "日出", ("拍摄者=乔飞",)),
+        ("two", 4, "日出", ("记录日期=2026-01-08",)),
+    ]]
+    assert select_linked(query, cards, cards, limit=24) is None
+
+
+@pytest.mark.parametrize("reason", [dict(atom_kind="opinion"), dict(atom_kind="preference"),
+                                     dict(predicate="asks_location")])
+def test_a_question_or_preference_cannot_establish_a_join(reason):
+    a, b = relation()
+    cards = [a, replace(b, **reason)]
+    assert select_linked(RELATION, cards, cards, limit=24) is None
+
+
+def test_projected_field_never_restored_by_revalidating_against_storage():
+    class Projected:
+        @staticmethod
+        def project(cards, **kw):
+            return [replace(c, value="隐藏", content="隐藏", event=None)
+                    if c.session_id == "people" else c for c in cards]
+
+    with memory() as m:
+        seed(m, relation())
+        m.event_history = Projected()
+        ev, cards, _ = read(m, RELATION)
+        assert not ev.fact_route
+        assert "西溪区" not in build_prompt(cards or [], RELATION, None)
+
+
+def test_forgetting_an_original_seed_also_invalidates_its_reranked_copy(monkeypatch):
+    from systems import fact_ranking
+
+    with memory() as m:
+        claim, others = crowded()
+        seed(m, [claim, *others])
+        original = fact_ranking.focus_facts
+
+        def retire(*args, **kw):
+            batch = original(*args, **kw)
+            assert claim.id in {c.id for c in args[1]}
+            m.store.apply_forget("forget", [claim.id], [], "2026-03-09")
+            return batch
+
+        monkeypatch.setattr(fact_ranking, "focus_facts", retire)
+        _, cards, _ = read(m, TOPIC)
+        assert cards and claim.id not in {c.id for c in cards}
+
+
+@pytest.mark.parametrize("alternative", ["办公学校", "意向城区", "原办公城区", "备选城区", "城区面积", "离职城区"])
+def test_a_shared_word_is_not_the_requested_field(alternative):
+    a, _ = relation()
+    b = event("people", 2, "陈沙", f"{alternative}=南清")
+    assert select_linked(RELATION, [a], [a, b], limit=24) is None
+
+
+@pytest.mark.parametrize("value", ["未确认", "不详", "约12万", "2027年5月", "每月3次", "阿瑶或阿娴", "她", "暂未公布"])
+def test_non_entity_values_are_not_bridge_keys(value):
+    a = event("one", 0, "观鸟节", f"协调人={value}")
+    b = event("two", 1, value, "办公城区=西湖")
+    assert select_linked(RELATION, [a], [a, b], limit=24) is None
+
+
+@pytest.mark.parametrize("extra", ["状态=待核实", "条件=签收之后", "时间=去年", "办公城区=江陵", "不在原来的地方"])
+def test_competing_and_qualified_records_do_not_form_a_unique_edge(extra):
+    a, _ = relation()
+    b = event("people", 2, "陈沙", "办公城区=南清", extra)
+    assert select_linked(RELATION, [a], [a, b], limit=24) is None
+
+
+@pytest.mark.parametrize("text", ["上次讨论隐竹，干燥温度是多少？", "谈起隐竹的那回，他报的干燥温度是多少？",
+                                  "提到了隐竹的时候，你给的干燥温度是多少？"])
+def test_alternative_placement_of_context(text):
+    cards = records()
+    path = select_linked(text, cards, cards, limit=8)
+    assert [x.id for x in path.cards] == [x.id for x in cards[:2]]
+
+
+def pair():
+    return relation() + [event("exhibit", 1, "麦田展", "协调人=海音"),
+                         event("people", 5, "海音", "办公城区=镜湖区")]
+
+
+@pytest.mark.parametrize("q", [
+    "观鸟节和麦田展的协调人在哪个城区办公？",
+    "观鸟节与麦田展的协调人分别在哪个城区办公？",
+    "观鸟节的协调人和麦田展的协调人分别在哪个城区办公？",
+])
+def test_bind_two_complete_paths_or_neither(q):
+    a, b, c, d = cards = pair()
+    path = select_linked(q, [c, a], cards, limit=4)
+    assert [x.id for x in path.cards] == [a.id, b.id, c.id, d.id]
+    for missing in cards:
+        assert select_linked(q, [a, c], [x for x in cards if x != missing], limit=4) is None
+    assert select_linked(q, [c], cards, limit=4) is None
+    assert select_linked(q, [a, c], cards, limit=3) is None
+
+
+@pytest.mark.parametrize("q", ["小溪音乐会和麦田展的协调人在哪个城区办公？", "观鸟节和另一个展的协调人在哪个城区办公？",
+                                "观鸟节、河灯会和麦田展的协调人在哪个城区办公？"])
+def test_cannot_select_just_the_last_mentioned_entity(q):
+    cards = pair()
+    assert select_linked(q, cards, cards, limit=8) is None
+
+
 def crowded():
     claim = event("orchard", 3, "育苗记录", "花盆半径=8厘米", "浇水间隔=三天")
     repeated = [event(f"box{i}", 0, "复查提醒", f"温室编号={i}", "备注=育苗月报需要复核")

@@ -45,14 +45,16 @@ _QUESTION_EN = re.compile(r"^(?:what|who|how|where|when|which|why|has|have|is|ar
 # The edge must end at a word boundary in the question, not inside another
 # object ("河湾" in "河湾东站") or an identifier ("AB" in "AB-12").
 _LEFT = re.compile(r"(?:^|[^\w]|关于|有关|说到|说起|提及|谈及|聊起|聊到|谈到|提到|提起|"
-                   r"说过|谈过|提过|聊过|讲过|讲到|介绍|讨论|咨询|推荐|分享|"
+                   r"说过|谈过|提过|聊过|讲过|讲到|谈起|谈论|介绍|讨论|咨询|推荐|分享|"
                    r"和|跟|与|以及|在|把|的|问|对|查|想起)$")
 _RIGHT = re.compile(r"^(?:$|[^\w]|的|时|那|这|和|同|与|以及|一起|当时|之前|之后|期间|还有)")
 _SPEECH = re.compile(r"聊|谈|讨论|咨询|说|提到|提过|提起|提及|讲|介绍|交流|对话|分享|问过|推荐")
 _CONTEXT = re.compile(
-    r"(?:那|这|同)[几一两二三\d]?(?:次|回|场|段|天)|一起|一并|当时|顺便|同时|"
-    r"时(?=[，,。 ]|还|又|我|你)|期间"
+    r"(?:那|这|同)[几一两二三\d]?(?:次|回|场|段|天)|"
+    r"一起(?=聊|谈|说|讲|讨论|提|介绍)|一并|当时|顺便|同时|"
+    r"(?<!么)(?<!啥)时候|(?<!何)(?<!几)时(?=[，,。 ]|还|又|我|你|的)|期间"
 )
+_EARLIER = re.compile(r"(?:上|那|这|同)一?(?:次|回|段|场)")
 _PLURAL = re.compile(r"[两二三几2-9](?:次|场|段|回)|各次|分别|不同(?:的)?对话")
 _DISCOURSE = frozenset("对话 交流 当时 那时 那天 提到 提过 讲过 说过 建议 告诉 "
                        "这次 一起 那次 是什 什么 分别 我的 你的 之前".split())
@@ -94,7 +96,7 @@ def _position(word, text, cuts):
     while start >= 0:
         end = start + len(word)
         if (start not in cuts and end not in cuts
-                and _LEFT.search(text[:start]) and _RIGHT.match(text[end:])):
+                and _LEFT.search(text[:start].removesuffix("了")) and _RIGHT.match(text[end:])):
             return start
         start = text.find(word, start + 1)
     return None
@@ -155,6 +157,11 @@ def _speaker(text):
     return None
 
 
+def _incomplete_left(before):
+    """A leading conjunction with another referent must not be dropped."""
+    return bool(re.search(r"[\w）】”」](?:以及|和|与|跟|及|、|或)\s*$", before))
+
+
 def _anchors(prefix, ranked, pool, speaker):
     """Seed from retrieved titles. Check uniqueness outside the RRF window too."""
     cuts = identifier_cuts(prefix)
@@ -170,7 +177,11 @@ def _anchors(prefix, ranked, pool, speaker):
     matches = sorted(found.items())
     if len(matches) == 2 and matches[0][0][0] + len(matches[0][0][1]) > matches[1][0][0]:
         return []
-    if len(matches) == 1 and _PLURAL.search(prefix[matches[0][0][0]:]):
+    first, word = matches[0][0]
+    if _incomplete_left(prefix[:first]):
+        return []
+    if len(matches) == 1 and (_PLURAL.search(prefix[first:]) or
+                              re.match(r"(?:以及|和|与|跟|及|、|或)", prefix[first + len(word):])):
         return []
     if len(matches) != len({card.session_id for _, card in matches}):
         return []
@@ -220,9 +231,15 @@ def _companions(root, pool, target, ranks, speaker):
 def _episode(text, ranked, pool, limit):
     if not _SPEECH.search(text):
         return None
-    for cue in _CONTEXT.finditer(text):
-        prefix = text[:cue.end()]
-        after = text[cue.end():]
+    boundaries = {cue.end() for cue in _CONTEXT.finditer(text)}
+    # A leading time reference may place the topic at the end of the clause.
+    clause = re.split("[,，;；]", text, maxsplit=1)
+    if len(clause) == 2 and _EARLIER.search(clause[0]) and _SPEECH.search(clause[0]):
+        boundaries.add(len(clause[0]))
+    if len(boundaries) > 4:
+        return None
+    for cut in sorted(boundaries):
+        prefix, after = text[:cut], text[cut:]
         anchor_role = _speaker(prefix)
         roots = _anchors(prefix, ranked, pool, anchor_role)
         if not roots:
@@ -245,51 +262,108 @@ def _episode(text, ranked, pool, limit):
     return None
 
 
+_UNCERTAIN = re.compile(r"大概|好像|可能|待定|待核|尚未|暂未|暂定|未定|未确认|不清楚|不详|未知|疑似|"
+                        r"不在|已离|候选|或者|也许|尚不|待确认|[?？]")
+_QUALIFIED = re.compile(r"时间|日期|条件|前提|例外|状态|备注|有效期|限制|when|condition|status|limit|note", re.I)
+_UNBOUND = re.compile(r"^(?:我|你|他|她|它|某|这个|那个|那位|这位|好几|约|每)|[或与和]|等$|"
+                     r"^[\u3400-\u9fff]{2,}人$")
+_ASK = re.compile(r"^(?:现在|目前)?(?:的|在|是|有|为|叫|哪一?个|什么|多少)+"
+                  r"|(?:在哪[里儿]|是什么|叫什么|是哪个|(?:是|为)?多少|几|呢|吗|啊|呀|[?？。 ])+$")
+
+
+def _identity(value):
+    """An exact, single entity. Measurements, pronouns and alternatives make poor joins."""
+    key = _name(value)
+    if key in {"he", "she", "it", "they", "we", "someone", "unknown", "none", "tbd"}:
+        return ""
+    if _HAN.search(key):
+        return key if re.fullmatch(r"[\u3400-\u9fff·]+", key) and not _UNBOUND.search(key) else ""
+    return key if re.fullmatch(r"[a-z][a-z0-9]*(?:[ ._-][a-z0-9]+)*", key) else ""
+
+
+def _attribute(role, request):
+    """Match the whole attribute, allowing compound inversion (办公城区 / 城区办公)."""
+    role = _norm(role)
+    if len(role) < 2 or len(request) != len(role):
+        return False
+    if request == role:
+        return True
+    return bool(re.fullmatch(r"[\u3400-\u9fff]{4}", role) and role[2:] + role[:2] == request)
+
+
 def _report(card):
     return (card.event and card.event.arguments and not card.is_assistant_statement
             and card.assertion_type == "fact" and card.subject != "assistant"
-            and not card.condition and not _UNSAFE.search(card.value))
+            and card.atom_kind not in {"opinion", "preference"} and not _QUESTION.search(card.predicate)
+            and not _QUESTION.search(card.value)
+            and not card.condition and not _UNSAFE.search(card.value) and not _UNCERTAIN.search(card.value)
+            and all(a.role and not _QUALIFIED.search(a.role) for a in card.event.arguments))
 
 
 def _relation(text, ranked, pool, limit):
     """A --requested role--> B --requested attribute--> ?. Never infer identity
     from co-occurrence, substrings of argument values, or embedding similarity.
     """
-    reports = [card for card in pool if _report(card)]
+    reports = [card for card in pool if card.event and card.event.arguments]
     seeds = {card.id for card in ranked}
     cuts = identifier_cuts(text)
-    edges = []
-    for root in reports:
-        name = _name(root.event.focus)
+    objects = {}
+    for card in reports:
+        name = _name(card.event.focus)
         pos = _position(name, text, cuts)
-        if pos is None:
-            continue
-        after = text[pos + len(name):].lstrip("的 ")
-        for arg in root.event.arguments:
-            role = _norm(arg.role)
-            if len(role) > 1 and after.startswith(role):
-                edges.append((root, _name(arg.value), after[len(role):]))
-    if len(edges) != 1:
+        if pos is not None:
+            objects.setdefault((pos, name), []).append(card)
+    if not 1 <= len(objects) <= 2:
         return None
-    root, key, remainder = edges[0]
-    if root.id not in seeds or not key or key == _norm(root.event.focus):
+    ordered = sorted(objects)
+    if _incomplete_left(text[:ordered[0][0]]):
         return None
-    target = _terms(remainder)
-    matches = [card for card in reports if _norm(card.event.focus) == key
-               and any(target & _terms(arg.role) for arg in card.event.arguments)]
-    if len(matches) != 1:
+    # Identify the common relation from the last named object. An earlier
+    # object must use the same relation, whether stated twice or elided.
+    pos, last = ordered[-1]
+    after = text[pos + len(last):].lstrip("的 ")
+    roles = {_norm(arg.role) for c in objects[ordered[-1]] for arg in c.event.arguments
+             if len(arg.role) > 1 and after.startswith(_norm(arg.role))}
+    if len(roles) != 1:
         return None
-    other = matches[0]
-    if other.scope != root.scope or other.subject != root.subject:
+    role = roles.pop()
+    tail = after[len(role):].strip()
+    if len(ordered) == 2:
+        start, first = ordered[0]
+        between = text[start + len(first):pos].strip()
+        if not re.fullmatch(rf"(?:的?{re.escape(role)})?(?:以及|和|与|跟|、)", between):
+            return None
+        tail = re.sub(r"分别|^(?:各自|都)", "", tail, count=1)
+    target = _ASK.sub("", tail)
+    result = []
+    for origin in ordered:
+        edges = [(card, _identity(arg.value)) for card in objects[origin]
+                 for arg in card.event.arguments if _norm(arg.role) == role]
+        if len(edges) != 1:
+            return None
+        root, key = edges[0]
+        if not _report(root) or root.id not in seeds or not key or key == origin[1]:
+            return None
+        matches = [card for card in reports if _norm(card.event.focus) == key
+                   for arg in card.event.arguments if _attribute(arg.role, target)]
+        if len(matches) != 1:
+            return None
+        other = matches[0]
+        if not _report(other) or other.scope != root.scope or other.subject != root.subject:
+            return None
+        result.extend([root, other])
+    if len({c.id for c in result}) != len(result):
         return None
-    return _selection("relation", [root, other], limit)
+    return _selection("relation", result, limit)
 
 
 def select_linked(question, ranked, pool, *, limit):
     """Return a bounded plan or leave ordinary retrieval completely untouched."""
     if limit < 2 or not ranked or not chinese_request(question):
         return None
-    text = _norm(question)
+    # Do not combine a context line that mentions an exchange with a
+    # separate question about when an event happened.
+    text = _norm(question.strip().splitlines()[-1])
     if _UNSAFE.search(text):
         return None
     visible = {c.id: c for c in pool if _visible(c)}
