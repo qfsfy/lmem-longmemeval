@@ -6,11 +6,13 @@ in the question and an unambiguous edge to another event's focus.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 import re
 import unicodedata
 
-from lmem.memory.schema import MemoryCard
+from lmem.memory.events import EventFrame
+from lmem.memory.facts import fact_text
+from lmem.memory.schema import MemoryCard, UPDATE_PREDICATES, canonical_predicate
 from lmem.memory.zh_spans import identifier_cuts
 
 
@@ -308,6 +310,42 @@ def _same_report(root, card):
     return _report(card) and (card.scope, card.subject) == (root.scope, root.subject)
 
 
+_PROVISIONAL = re.compile(
+    r"不确定|临时|并未|否认|待定|尚未|据说|听说|拟定|预计|传言|撤回|取消|过期|有待|"
+    r"\b(?:proposed|unconfirmed|former|pending|maybe|if|not|never|unknown)\b", re.I)
+
+
+def _compact_report(card):
+    """Read explicitly labeled fields from a current, grounded 'other' atom.
+
+    This view is only for matching. Never reinterpret legacy notes, upgrade a
+    stored row, or give a compact record event semantics in a citation.
+    """
+    if (card.kind != "atom" or card.atom_kind != "other" or card.subject != "user"
+            or card.assertion_type != "fact" or " | " not in card.value
+            or not (card.scope == "personal" or card.scope.startswith("project:"))):
+        return None
+    pred = canonical_predicate(card.predicate)
+    if (not pred or pred in UPDATE_PREDICATES or pred in {"name", "birthday", "assistant_reply"}
+            or _PROVISIONAL.search(card.value)):
+        return None
+    data = dict(predicate=card.predicate, object=card.value, scope=card.scope, condition=card.condition,
+                date=card.event_time)
+    if card.content not in (fact_text(data), fact_text(dict(data, time_precision=card.time_precision))):
+        return None
+    frame = EventFrame.from_compact(card.value)
+    if not frame or not frame.arguments or frame.render() != card.value or not _name(frame.focus):
+        return None
+    roles = set()
+    for arg in frame.arguments:
+        name = _norm(arg.role)
+        if (not name or name in roles or name in {"说明", "例外", "限制", "有效期"}
+                or re.search(r"[|=\r\n]", arg.value)):
+            return None
+        roles.add(name)
+    return replace(card, event=frame)
+
+
 def _place_role(role):
     # An explicit property like 卸货地址 stands on its own. It cannot be
     # substituted for a general location when the speaker didn't name it.
@@ -362,7 +400,12 @@ def _relation(text, ranked, pool, limit):
     """Bind at most three edges per path. Never infer identity from co-occurrence,
     substrings of argument values, or embedding similarity.
     """
-    reports = [card for card in pool if card.event and card.event.arguments]
+    originals = {c.id: c for c in pool}
+    reports = []
+    for original in pool:
+        card = original if original.event else _compact_report(original)
+        if card and card.event.arguments:
+            reports.append(card)
     seeds = {card.id for card in ranked}
     cuts = identifier_cuts(text)
     objects = {}
@@ -414,7 +457,7 @@ def _relation(text, ranked, pool, limit):
         result.extend([root, *rest])
     if len({c.id for c in result}) != len(result):
         return None
-    return _selection("relation", result, limit)
+    return _selection("relation", [originals[c.id] for c in result], limit)
 
 
 def select_linked(question, ranked, pool, *, limit):

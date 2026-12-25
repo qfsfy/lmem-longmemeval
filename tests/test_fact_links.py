@@ -467,6 +467,7 @@ def test_forget_between_selection_and_publication_withholds_whole_pair(monkeypat
 
 @pytest.mark.parametrize("minutes", [0, 30, None])
 @pytest.mark.parametrize("states", [True, False])
+@pytest.mark.parametrize("kind", ["event", "other"])
 @pytest.mark.parametrize("question,details", [
     (RELATION, [("陈沙的办公城区是西溪区。", "陈沙 | 办公城区=西溪区")]),
     ("观鸟节的协调人的工作单位在哪里？", [
@@ -474,7 +475,7 @@ def test_forget_between_selection_and_publication_withholds_whole_pair(monkeypat
         ("远舟所的地址是西溪区。", "远舟所 | 地址=西溪区"),
     ]),
 ])
-def test_live_revisions_conversation_and_no_message_body_reads(minutes, states, question, details):
+def test_live_revisions_conversation_and_no_message_body_reads(minutes, states, kind, question, details):
     import sqlite3
 
     from lmem.llm.client import Completion, MockBackend
@@ -490,7 +491,7 @@ def test_live_revisions_conversation_and_no_message_body_reads(minutes, states, 
         for i, (text, value) in enumerate([
                 ("观鸟节的协调人是陈沙，方案是若兰。", "观鸟节 | 协调人=陈沙 | 方案=若兰"),
                 *details], 1):
-            m.backend.atom = dict(kind="event", predicate=f"slot{i}", subject="user", object=value,
+            m.backend.atom = dict(kind=kind, predicate=f"slot{i}", subject="user", object=value,
                                   date="", quote=text, intent_quote=text, importance=0.65,
                                   scope="project:观鸟节", update_intent="statement")
             session = Session(f"entry{i}", f"2026-08-0{i}", [Turn("user", text)], conversation_id="notes")
@@ -507,6 +508,7 @@ def test_live_revisions_conversation_and_no_message_body_reads(minutes, states, 
             assert read(m, question, conversation_id="other")[1] is None
             _, cards, meta = read(m, question, conversation_id="notes")
             assert meta["fact_route"] == "relation" and len(cards) == len(details) + 1
+            assert all((c.event is None) == (kind == "other") for c in cards)
             assert "西溪区" in cards[-1].value
         finally:
             m.store.conn.set_authorizer(None)
@@ -621,3 +623,62 @@ def test_forgetting_any_selected_edge_withholds_the_entire_chain(position, monke
 
         monkeypatch.setattr(fact_links, "select_linked", forget_edge)
         assert read(m, IMPLICIT)[1] is None
+
+
+def compact(card, **changes):
+    return replace(card, event=None, atom_kind="other", predicate="record", **changes)
+
+
+@pytest.mark.parametrize("mask", range(1, 8))
+def test_compact_named_fields_join_typed_events_without_changing_the_cited_card(mask):
+    cards = [compact(x) if mask & (1 << i) else x for i, x in enumerate(chain())]
+    with memory() as m:
+        seed(m, cards)
+        before = [asdict(c) for c in m.store.all_cards()]
+        _, selected, meta = read(m, EXPLICIT)
+        assert meta["fact_route"] == "relation"
+        assert [c.id for c in selected] == [c.id for c in cards]
+        assert [c.event for c in selected] == [c.event for c in cards]
+        assert [c.brief() for c in selected] == [c.brief() for c in cards]
+        assert [asdict(c) for c in m.store.all_cards()] == before
+
+
+@pytest.mark.parametrize("changes", [
+    dict(atom_kind=""), dict(atom_kind="opinion"), dict(atom_kind="preference"), dict(kind="profile"),
+    dict(kind="note"), dict(condition="待审批"), dict(subject="assistant"), dict(scope="family"),
+    dict(predicate="salary"), dict(predicate="assistant_reply"), dict(assertion_type="plan"),
+    dict(assertion_type="assistant_statement"), dict(atom_kind="event"),
+])
+def test_compact_query_never_reinterprets_a_different_record_type(changes):
+    root, b = relation()
+    first = replace(compact(root), **changes)
+    first.content = f"{first.predicate}: {first.value}"
+    assert not select_linked(RELATION, [first], [first, b], limit=3)
+
+
+@pytest.mark.parametrize("value", [
+    "观鸟节的协调人是陈沙", "观鸟节 | 协调人=陈沙 | 未最终核实", "观鸟节 | 协调人=陈沙 | 条件=临时",
+    "观鸟节 | 协调人=陈沙 | 时间=2025年", "观鸟节 | 协调人=陈沙 | 状态=待核实",
+    "观鸟节 | 协调人=陈沙 | 协调人=贾新", "观鸟节 | 协调人 = 陈沙",
+    "观鸟节 | 协调人=陈沙 | 说明=并未确定", "观鸟节 | 协调人=陈沙 | 方案=不确定",
+])
+def test_compact_report_requires_clean_fields_and_preserved_qualifiers(value):
+    root, b = relation()
+    a = compact(root, value=value, content="record: " + value)
+    assert not select_linked(RELATION, [a], [a, b], limit=4)
+
+
+def test_conflict_between_compact_and_explicit_reports_is_not_a_unique_edge():
+    a, b = relation()
+    other = compact(event("other", 2, "观鸟节", "协调人=小虹"))
+    assert not select_linked(RELATION, [a], [a, b, other], limit=3)
+    assert not select_linked(RELATION, [a], [a, b, compact(b, id="another")], limit=3)
+
+
+def test_compact_selection_requires_consistency_with_the_structured_payload():
+    a, b = relation()
+    for suffix in ("。", " [scope=other]", " [status=plan]", " | 没确认", " [condition=仅昨天]"):
+        broken = compact(a, content=a.content + suffix)
+        assert not select_linked(RELATION, [broken], [broken, b], limit=4)
+    actual = compact(a, content=a.content + " [time=unknown]")
+    assert select_linked(RELATION, [actual], [actual, b], limit=4)
