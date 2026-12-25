@@ -22,6 +22,7 @@ from lmem.memory.input_pipeline import Episode
 from lmem.memory.source_copy import SourceCopyGuard
 from lmem.memory.sources import SourceRevisionChanged
 from lmem.memory.zh_spans import _CURRENCY, _LATIN, _MEASURE, _QUALIFIER, identifier_cuts, unsafe_boundaries
+from systems.fact_sources import current_fact_ids
 from systems.reply_repair import _BANNED, _NUMBERED_PREFIX
 
 _MAX_TURNS = 3
@@ -268,39 +269,6 @@ def _fold(value):
     return "".join(c for c in unicodedata.normalize("NFKC", value).casefold() if c.isalnum())
 
 
-def _current_fact(conn, card, conversation):
-    """Check surviving message identifiers only. Never load an archived message."""
-    row = conn.execute(
-        "SELECT r.conversation_id, EXISTS ("
-        " SELECT 1 FROM memory_evidence e JOIN source_spans s USING(source_id)"
-        " WHERE e.card_id=? AND s.message_id=json_extract(r.message_ids,'$['||?||']')"
-        " AND NOT EXISTS (SELECT 1 FROM source_forget_barriers b WHERE b.message_id=s.message_id))"
-        " FROM source_heads h JOIN source_revisions r USING(session_id,revision_id)"
-        " WHERE h.session_id=?", (card.id, card.turn_start, card.session_id)).fetchone()
-    if not row:
-        # A fact-only export contains no source repository or conversation labels.
-        return not conversation and not conn.execute(
-            "SELECT 1 FROM source_revisions UNION ALL SELECT 1 FROM source_heads UNION ALL SELECT 1 FROM source_spans"
-            " UNION ALL SELECT 1 FROM memory_evidence UNION ALL SELECT 1 FROM source_forget_barriers LIMIT 1"
-        ).fetchone()
-    return bool(row[1] and (not conversation or row[0] == conversation))
-
-
-def _verified_matches(conn, matches, conversation):
-    """A standalone MemoryStore has no source tables. A partial repository is not an export."""
-    found = conn.execute(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN"
-        " ('source_revisions','source_heads','source_spans','memory_evidence','source_forget_barriers')"
-    ).fetchone()[0]
-    if found == 5:
-        return [(c, fields) for c, fields in matches if _current_fact(conn, c, conversation)]
-    if found or conversation or conn.execute(
-            "SELECT 1 FROM source_storage_mode UNION ALL SELECT 1 FROM source_archive_binding LIMIT 1"
-    ).fetchone():
-        return []
-    return matches
-
-
 def _name_spans(question, original, cuts):
     name = unicodedata.normalize("NFKC", original).casefold().strip()
     if (len(name) < 2 or name in {"这里", "那里", "这个", "那个", "用户", "我们", "你们", "目前", "建议"}
@@ -356,11 +324,8 @@ def matched_details(store, question, cards, conversation=""):
             matches.append((card, keep))
     if not matches:
         return []
-    with store.read_snapshot():
-        # A reset, replacement or erasure can race the initial candidate list.
-        # An empty evidence repository alone is not proof of a fact-only export.
-        matches = [(c, fields) for c, fields in matches if store.get(c.id) == c]
-        matches = _verified_matches(store.conn, matches, conversation)
+    current = current_fact_ids(store, [c for c, _ in matches], conversation)
+    matches = [(c, fields) for c, fields in matches if c.id in current]
     if len(matches) != 1:
         return []
     card, fields = matches[0]
