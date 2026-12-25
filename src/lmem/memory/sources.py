@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS source_heads(
  session_id TEXT PRIMARY KEY, revision_id TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_source_revision_conversation ON source_revisions(conversation_id,date);
+CREATE INDEX IF NOT EXISTS idx_source_revision_session ON source_revisions(session_id);
 CREATE TABLE IF NOT EXISTS source_spans(
  source_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, start INTEGER, end INTEGER
 );

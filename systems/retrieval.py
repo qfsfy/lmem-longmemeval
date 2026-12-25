@@ -101,6 +101,7 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
         cutoff = parse_day(as_of or today_iso())
         pool = [c for c in pool if c.assertion_type != "fact"
                 or (parse_day(c.valid_from) or cutoff) <= cutoff]
+    check_ownership = structured_retrieval
     if event_history is not None:
         original = {c.id: c for c in pool} if structured_retrieval else None
         pool = event_history.project(pool, history=visibility == "HISTORY", valid_at=view_as_of,
@@ -209,6 +210,13 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
             # the bound after validation so rejected additions cost no slot.
             ordered_facts = [c for c in focused if c.id in current]
             cards = ordered_facts[:len(seeds)] + [c for c in padding if c.id in current]
+
+    if check_ownership and cards and not route:
+        # A history projection can remove one endpoint before matching. An
+        # ordinary result still must not expose a relabelled surviving turn.
+        from systems.fact_sources import relabelled_fact_ids
+        moved = relabelled_fact_ids(store, cards)
+        cards = [c for c in cards if c.id not in moved]
 
     return Evidence(cards=cards, bm25_top=bm25_top, cos_top=cos_top, info=info, fact_route=route,
                     visibility=visibility, as_of=as_of or view_as_of, lexical_hits=len(bm25_hits),

@@ -488,6 +488,7 @@ def test_live_revisions_conversation_and_no_message_body_reads(minutes, states, 
             return Completion(text=result.model_dump_json(), data=result)
 
     with memory(source_retention_minutes=minutes, backend=Extract(), link_zh_states=states) as m:
+        sessions = []
         for i, (text, value) in enumerate([
                 ("观鸟节的协调人是陈沙，方案是若兰。", "观鸟节 | 协调人=陈沙 | 方案=若兰"),
                 *details], 1):
@@ -496,10 +497,11 @@ def test_live_revisions_conversation_and_no_message_body_reads(minutes, states, 
                                   scope="project:观鸟节", update_intent="statement")
             session = Session(f"entry{i}", f"2026-08-0{i}", [Turn("user", text)], conversation_id="notes")
             assert m.ingest_session(session)["cards_added"] == 1
+            sessions.append(session)
 
-        def no_payload(action, table, column, *rest):
-            if action == sqlite3.SQLITE_READ and (table, column) in {
-                    ("source_messages", "content"), ("pending_inputs", "quote")}:
+        def no_payload(action, table, column, database, trigger):
+            if action == sqlite3.SQLITE_READ and (database == "archive" or table in {
+                    "source_messages", "pending_inputs"}):
                 return sqlite3.SQLITE_DENY
             return sqlite3.SQLITE_OK
 
@@ -512,12 +514,57 @@ def test_live_revisions_conversation_and_no_message_body_reads(minutes, states, 
             assert "西溪区" in cards[-1].value
         finally:
             m.store.conn.set_authorizer(None)
+        # The message identifier itself does not include the conversation.
+        # Recapturing the very same turns must not move their relationships.
+        for source in sessions:
+            m.capture_source_session(replace(source, conversation_id="other"))
+        m.store.conn.set_authorizer(no_payload)
+        try:
+            for scope in ("other", "notes", ""):
+                assert not read(m, question, conversation_id=scope)[1]
+        finally:
+            m.store.conn.set_authorizer(None)
+        # Altering another field of the captured turn still cannot transfer
+        # an old card. The incoming message is no longer its cited source.
+        for source in sessions:
+            m.capture_source_session(replace(source, conversation_id="other",
+                                             turns=[Turn("user", "这里是另一件无关的事。")]))
+        assert not read(m, question, conversation_id="other")[1]
+        for source in sessions:
+            m.capture_source_session(source)
         session.turns.append(Turn("assistant", "好的。"))
         m.capture_source_session(session)
         assert read(m, question, conversation_id="notes")[2]["fact_route"] == "relation"
         session.turns[0] = Turn("user", "说错了，这个人不在这边办公。")
         m.capture_source_session(session)
         assert "西溪区" not in str([c.value for c in read(m, question, conversation_id="notes")[1] or []])
+
+
+@pytest.mark.parametrize("derived", [True, False])
+def test_new_message_has_its_own_owner_when_a_session_identifier_is_reused(derived):
+    from lmem.memory.grounding import contextual_episodes
+    from lmem.memory.schema import Session, Turn
+    from systems.fact_sources import current_fact_ids, relabelled_fact_ids
+
+    with memory(source_retention_minutes=0, derived_only=derived) as m:
+        cards = []
+        for owner, area in [("alpha", "北港"), ("beta", "南岭")]:
+            body = f"茶展的场地在{area}。"
+            session = Session("reused", "2026-06-13", [Turn("user", body)], owner)
+            episodes = contextual_episodes(session)
+            m.sources.capture(session, episodes)
+            card = event("reused", 0, "茶展", "地点=" + area)
+            seed(m, [card])
+            start = body.index(area)
+            m.sources.record_evidence(card.id, [dict(source_id=episodes[0].spans[0].source_id,
+                                                    session_id="reused", start=start, end=start+len(area), quote=area)])
+            m.sources.finalize_retention(session)
+            cards.append(m.store.get(card.id))
+            assert current_fact_ids(m.store, cards, owner, single_message=True) == {card.id}
+        assert not current_fact_ids(m.store, cards, "alpha")
+        assert current_fact_ids(m.store, cards) == {cards[1].id}
+        assert relabelled_fact_ids(m.store, cards) == {cards[0].id}
+        assert not m.store.conn.execute("SELECT 1 FROM source_messages WHERE content<>''").fetchone()
 
 
 def chain(name="合唱节", person="顾云", team="鲸湾台", location="新港路71号"):
