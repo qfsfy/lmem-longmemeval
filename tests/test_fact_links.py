@@ -448,6 +448,70 @@ def test_time_visibility_is_applied_before_expansion(bound):
         assert read(m, RELATION, **{bound: "2026-02-10"})[0].fact_route == "relation"
 
 
+def test_historical_query_keeps_the_previous_and_current_office_evidence():
+    early, late = "2025-02-01", "2026-02-01"
+    latest = event("stage", 1, "舞蹈节", "协调人=Terry", valid_from=late, observed_at=late)
+    previous = event("dance", 1, "舞蹈节", "协调人=Yvonne", observed_at=early, valid_from=early,
+                     valid_to=late, superseded_by=latest.id)
+    west = event("now", 1, "Terry", "办公城区=西区", valid_from=late, observed_at=late)
+    east = event("then", 1, "Yvonne", "办公城区=东区", valid_from=early, observed_at=early)
+    q = "以前在2025年提到的舞蹈节的协调人在哪个城区办公？"
+    with memory(active=False) as m:
+        seed(m, [previous, latest, east, west])
+        _, original, _ = read(m, q)
+        assert {c.id for c in original} == {previous.id, latest.id, east.id, west.id}
+        m.structured_retrieval = True
+        ev, chosen, _ = read(m, q)
+        assert ev.visibility == "HISTORY" and not ev.fact_route and chosen == original
+
+
+@pytest.mark.parametrize("ended", ["valid_to", "superseded_by"])
+@pytest.mark.parametrize("as_compact", [False, True])
+def test_an_office_still_visible_on_the_requested_day_blocks_an_ambiguous_join(ended, as_compact):
+    root, office = relation()
+    other = event("former", 0, "陈沙", "办公城区=东港区")
+    if as_compact:
+        other = compact(other)
+    other.valid_to = "2026-02-01"
+    if ended == "superseded_by":
+        other.superseded_by = "future"
+    with memory(active=False) as m:
+        seed(m, [replace(c, observed_at="2025-01-01", valid_from="2025-01-01") for c in [root, office, other]])
+        _, baseline, _ = read(m, RELATION, valid_at="2025-08-01")
+        assert {c.id for c in baseline} == {c.id for c in [root, office, other]}
+        m.structured_retrieval = True
+        ev, chosen, _ = read(m, RELATION, valid_at="2025-08-01")
+        assert ev.visibility == "AS_OF" and not ev.fact_route and chosen == baseline
+        # The same report cannot block a link once it leaves the date projection.
+        ev, chosen, _ = read(m, RELATION, valid_at="2026-02-01")
+        assert ev.fact_route == "relation" and [c.id for c in chosen] == [root.id, office.id]
+
+
+@pytest.mark.parametrize("attribute", ["when", "date", "event_date", "DATE", "时间", "日期", "发生时间"])
+@pytest.mark.parametrize("side", [0, 1])
+def test_time_fields_are_not_unqualified_relations_even_with_conflicting_anchors(attribute, side):
+    for more in [(), ("event_date=2024-01-01",)]:
+        cards = relation()
+        frame = cards[side].event
+        dated = event("dated", 0, frame.focus, frame.arguments[0].render(), attribute + "=2025-06-01", *more)
+        for version in (dated, compact(dated)):
+            cards[side] = version
+            assert select_linked(RELATION, cards, cards, limit=4) is None
+
+
+@pytest.mark.parametrize("prefix", ["以前提到的", "去年提到的", "2025 年的", "在二〇二三年谈到的", "2025-08-04说的"])
+def test_time_bound_question_cannot_establish_a_historical_link_from_only_current_facts(prefix):
+    cards = relation()
+    assert not select_linked(prefix + RELATION, cards, cards, limit=4)
+
+
+def test_card_level_event_time_is_a_qualifier_without_a_rendered_when_field():
+    a, b = relation()
+    b = replace(b, event_time="2026-02", time_precision="month", content=b.content + " [time=2026-02]")
+    for c in (b, compact(b)):
+        assert not select_linked(RELATION, [a], [a, c], limit=4)
+
+
 def test_forget_between_selection_and_publication_withholds_whole_pair(monkeypatch):
     from systems import fact_links
 

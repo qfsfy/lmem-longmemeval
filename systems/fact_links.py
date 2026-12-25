@@ -118,12 +118,12 @@ def _position(word, text, cuts):
     return None
 
 
-def _visible(card):
+def _visible(card, *, include_ended=False):
     # Only already-rendered structured facts. No ambient text, archived
     # sentences, supplementary detail cards or stale pre-projection fields.
     if (not card.session_id or card.kind not in {"note", "fact", "atom"}
-            or card.forgotten or card.forgotten_at or card.valid_to
-            or card.superseded_by or card.corrected_by
+            or card.forgotten or card.forgotten_at or card.corrected_by
+            or (not include_ended and (card.valid_to or card.superseded_by))
             or card.is_reply_detail or not card.value or card.value not in card.content
             or card.assertion_type not in {"fact", "assistant_statement"}):
         return False
@@ -286,6 +286,8 @@ _UNBOUND = re.compile(r"^(?:我|你|他|她|它|某|这个|那个|那位|这位|
 _ASK = re.compile(r"^(?:现在|目前)?(?:的|在|是|有|为|叫|哪一?个|什么|多少)+"
                   r"|(?:在哪[里儿]|是什么|叫什么|是哪个|(?:是|为)?多少|几|呢|吗|啊|呀|[?？。 ])+$")
 _WHERE = re.compile(r"(?:在|位于)哪(?:里|儿|个地方)?[呢啊呀?？。 ]*$")
+_TIME_BOUND = re.compile(r"以前|原来|当年|曾经|过去|之前|[去明前后那]年|"
+                         r"[\d零〇一二三四五六七八九]{4}\s*年|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}")
 # Only general geographic fields can answer an implicit location question.
 # A mailing address or a qualified address may refer to a different place.
 _PLACE = re.compile(r"(?:详细|具体)?(?:位置|地址|地点)|地理位置|所在(?:地|地区|位置|城市|区域)")
@@ -320,7 +322,8 @@ _PROVISIONAL = re.compile(
 
 def _report(card):
     """Judge qualifications after counting matches, regardless of storage format."""
-    if (not card.event or not card.event.arguments or card.is_assistant_statement
+    if (not card.event or not card.event.arguments or card.event.has_time_field or card.event_time
+            or card.is_assistant_statement
             or card.assertion_type != "fact" or _norm(card.subject or "") in {"", "assistant"}
             or card.atom_kind in {"opinion", "preference"} or card.condition
             or _QUESTION.search(card.predicate) or _QUESTION.search(card.value)
@@ -438,7 +441,8 @@ def _relation(text, ranked, pool, limit):
     if not 1 <= len(objects) <= 2:
         return None
     ordered = sorted(objects)
-    if _incomplete_left(text[:ordered[0][0]]):
+    prefix = text[:ordered[0][0]]
+    if _incomplete_left(prefix) or _TIME_BOUND.search(prefix):
         return None
     # Identify the common relation from the last named object. An earlier
     # object must use the same relation, whether stated twice or elided.
@@ -490,9 +494,15 @@ def select_linked(question, ranked, pool, *, limit):
     text = _norm(question.strip().splitlines()[-1])
     if _UNSAFE.search(text):
         return None
-    visible = {c.id: c for c in pool if _visible(c)}
-    seeds = [visible[c.id] for c in ranked if c.id in visible]
+    # A later replacement does not negate a report at an earlier cutoff.
+    # Include ended reports from this projection when checking uniqueness,
+    # without making them eligible for a new unqualified association.
+    visible = {c.id: c for c in pool if _visible(c, include_ended=True)}
+    seeds = [visible[c.id] for c in ranked if c.id in visible and _visible(visible[c.id])]
     if not seeds:
         return None
     cards = list(visible.values())
-    return _episode(text, seeds, cards, limit) or _relation(text, seeds, cards, limit)
+    chosen = _episode(text, seeds, cards, limit) or _relation(text, seeds, cards, limit)
+    if chosen and all(_visible(c) for c in chosen.cards):
+        return chosen
+    return None
