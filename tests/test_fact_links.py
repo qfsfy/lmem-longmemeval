@@ -793,3 +793,43 @@ def test_english_words_in_titles_or_identifiers_do_not_override_chinese_question
     from systems.fact_links import chinese_request
 
     assert chinese_request(question)
+
+
+@pytest.mark.parametrize("retention", [0, 30, None])
+@pytest.mark.parametrize("allow_recall", [True, False, None])
+@pytest.mark.parametrize("route", ["relation", "episode", "focus"])
+def test_abstention_on_structured_evidence_does_not_fetch_text_or_resubmit_a_partial_packet(
+        monkeypatch, retention, allow_recall, route):
+    from lmem.llm.client import Completion, MockBackend
+    from systems.interactive import InteractiveMemory, LLMChoice
+    from systems.runner import ABSTAIN
+
+    calls = []
+
+    class Decline(MockBackend):
+        def complete(self, *, schema, extra, **options):
+            calls.append(extra["reader_stage"])
+            answer = schema(answer=ABSTAIN, abstained=True)
+            return Completion(text=answer.model_dump_json(), data=answer, usage={"completion_tokens": 20})
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Structured selection must not escalate to the source archive")
+
+    if route == "focus":
+        claim, rest = crowded()
+        question, deck = TOPIC, [claim, *rest]
+    else:
+        question, deck = (EXPLICIT, chain()) if route == "relation" else (PAIR, records())
+    # The mock protocol itself suppresses source recall. Exercise the real
+    # decision with a local backend and enough budget for a second request.
+    choice = LLMChoice(protocol="openai", model="test", api_key="placeholder")
+    with InteractiveMemory(choice, backend=Decline(), structured_retrieval=True, verify=False,
+                           source_recall=True, source_retention_minutes=retention, source_excerpts=False,
+                           touch_on_answer=False, store_path=":memory:") as m:
+        seed(m, deck)
+        monkeypatch.setattr(m, "_recall_detail", unexpected)
+        monkeypatch.setattr(m.sources, "recallable_content", unexpected)
+        result = m.answer(question, use_source_recall=allow_recall)
+        assert result["meta"]["fact_route"] == route
+        assert result["answer"] == ABSTAIN and len(calls) == 1
+        assert not result["meta"].get("retried") and not result["meta"].get("source_recall_attempted")
