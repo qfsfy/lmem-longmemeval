@@ -54,7 +54,7 @@ _ENGLISH_TAIL = re.compile(
 _LEFT = re.compile(r"(?:^|[^\w]|关于|有关|说到|说起|提及|谈及|聊起|聊到|谈到|提到|提起|"
                    r"说过|谈过|提过|聊过|讲过|讲到|谈起|谈论|介绍|讨论|咨询|推荐|分享|"
                    r"和|跟|与|以及|在|把|的|问|对|查|想起)$")
-_RIGHT = re.compile(r"^(?:$|[^\w]|的|时|那|这|和|同|与|以及|一起|当时|之前|之后|期间|还有)")
+_RIGHT = re.compile(r"^(?:$|[^\w]|的|时|那|这|和|同|与|跟|以及|一起|当时|之前|之后|期间|还有)")
 _SPEECH = re.compile(r"聊|谈|讨论|咨询|说|提到|提过|提起|提及|讲|介绍|交流|对话|分享|问过|推荐")
 _CONTEXT = re.compile(
     r"(?:那|这|同)[几一两二三\d]?(?:次|回|场|段|天)|"
@@ -173,9 +173,14 @@ def _speaker(text):
     return None
 
 
+_CONJUNCTION = re.compile(r"以及|或者|和|与|跟|及|、|或|[&/+]|(?<![a-z0-9_])(?:and|or)(?![a-z0-9_])")
+_LEFT_PAIR = re.compile(rf"""[\w)\]】」』》'"”’]\s*(?:{_CONJUNCTION.pattern})[\s(\[【「『《'"“‘]*$""")
+_RIGHT_PAIR = re.compile(rf"""^[\s)\]】」』》'"”’]*(?:{_CONJUNCTION.pattern})""")
+
+
 def _incomplete_left(before):
     """A leading conjunction with another referent must not be dropped."""
-    return bool(re.search(r"[\w）】”」](?:以及|和|与|跟|及|、|或)\s*$", before))
+    return bool(_LEFT_PAIR.search(before))
 
 
 def _anchors(prefix, ranked, pool, speaker):
@@ -194,10 +199,12 @@ def _anchors(prefix, ranked, pool, speaker):
     if len(matches) == 2 and matches[0][0][0] + len(matches[0][0][1]) > matches[1][0][0]:
         return []
     first, word = matches[0][0]
-    if _incomplete_left(prefix[:first]):
+    last, tail = matches[-1][0]
+    if _incomplete_left(prefix[:first]) or _RIGHT_PAIR.match(prefix[last + len(tail):]):
         return []
-    if len(matches) == 1 and (_PLURAL.search(prefix[first:]) or
-                              re.match(r"(?:以及|和|与|跟|及|、|或)", prefix[first + len(word):])):
+    if len(matches) == 1 and _PLURAL.search(prefix[first:]):
+        return []
+    if len(matches) == 2 and len(_CONJUNCTION.findall(prefix[first + len(word):last])) > 1:
         return []
     if len(matches) != len({card.session_id for _, card in matches}):
         return []

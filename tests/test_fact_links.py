@@ -243,6 +243,42 @@ def test_cannot_select_just_the_last_mentioned_entity(q):
     assert select_linked(q, cards, cards, limit=8) is None
 
 
+@pytest.mark.parametrize("missing", ["云海节", "Atlas", "Batch-23"])
+@pytest.mark.parametrize("separator", [" 和 ", "　与　", "\t以及\t", "、 ", " 跟 ", "  和", "与  "])
+def test_spaces_cannot_hide_an_unresolved_object_from_either_type_of_question(missing, separator):
+    cards = relation()
+    for question in (missing + separator + RELATION,
+                     "观鸟节" + separator + missing + "的协调人在哪个城区办公？"):
+        assert not select_linked(question, cards, cards, limit=6)
+    cards = records()
+    for names in ([missing, "隐竹"], ["隐竹", missing], ["隐竹", missing, "芦舟"],
+                  [missing, "隐竹", "芦舟"], ["隐竹", "芦舟", missing]):
+        q = "谈到" + separator.join(names) + "时，干燥温度是多少？"
+        assert not select_linked(q, cards, cards, limit=8)
+
+
+@pytest.mark.parametrize("separator", [" 和 ", "　与　", "\t以及\t", " 、 ", " 跟 ", "跟", "和 ", "与"])
+def test_complete_pairs_with_spaces_still_follow_request_order(separator):
+    a, b, c, d = cards = pair()
+    q = "麦田展" + separator + RELATION
+    result = select_linked(q, cards, cards, limit=4)
+    assert result and [x.id for x in result.cards] == [c.id, d.id, a.id, b.id]
+    a, b, c, d = cards = records()
+    result = select_linked(PAIR.replace("和", separator), cards, cards, limit=4)
+    assert result and [x.id for x in result.cards] == [c.id, d.id, a.id, b.id]
+
+
+@pytest.mark.parametrize("unknown", ['"Atlas" 和 ', "[Atlas] 跟 ", "【云海】 和 ", "云海 / ", "云海 & ", "Atlas and "])
+def test_missing_quoted_or_mixed_first_subject_cannot_be_dropped(unknown):
+    cards = relation()
+    assert not select_linked(unknown + RELATION, cards, cards, limit=4)
+    cards = records()
+    q = "上次聊到" + unknown + "“隐竹”时，你推荐的干燥温度是多少？"
+    assert not select_linked(q, cards, cards, limit=4)
+    q = "上次聊到“隐竹”与另一个未提过的项目时，你推荐的干燥温度是多少？"
+    assert not select_linked(q, cards, cards, limit=4)
+
+
 def crowded():
     claim = event("orchard", 3, "育苗记录", "花盆半径=8厘米", "浇水间隔=三天")
     repeated = [event(f"box{i}", 0, "复查提醒", f"温室编号={i}", "备注=育苗月报需要复核")
