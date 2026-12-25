@@ -1,0 +1,529 @@
+{
+  "audit_code": "b5bc06a87db00eb0dd1b00c7ef1fd7c40a5fbf75329fb619f4ca18cd264dc13f",
+  "candidate": "dd89db0487fc65af28e6e42eba6bc05d609213b3",
+  "code": "d6ef9cfba1bd951a8834ffe7a219739c8efefdc5b561fe779c611b05830c3b89",
+  "frozen": "9d23ea05086fcc8324727b969a3e851cfb540b8e",
+  "original": "7469888815e89ad0f46185b4b48dd4a1176daa367f5f7094b5eb3b1047d01772",
+  "overlap": {
+    "complete": {
+      "dev": 500,
+      "dev_train": 0,
+      "test": 500,
+      "test_dev": 0,
+      "test_train": 0,
+      "train": 5012
+    },
+    "dev_full_test": 0,
+    "selected": {
+      "dev": 12,
+      "dev_train": 0,
+      "test": 48,
+      "test_dev": 0,
+      "test_train": 0,
+      "train": 5012
+    },
+    "shared_questions": 0,
+    "test_full_dev": 0
+  },
+  "posthoc": true,
+  "protocol_sha": "0ba4ed9868c7749ce83ac2cb8f0fe4f88f543ed63f60aef1863376b93e339e27",
+  "test": {
+    "booleans": 192,
+    "changed": 0,
+    "checks": {
+      "absent_hits": 0,
+      "associations": 48,
+      "composition_echo": 0,
+      "counts": {
+        "collision": 0,
+        "echo": 0,
+        "exchange": 8,
+        "subject_in_reply": 1,
+        "target_in_subject_turn": 0,
+        "turn": 6
+      },
+      "distinct_absent": 2,
+      "max_absent_frequency": 14
+    },
+    "dialogs": 48,
+    "distinct_by_task": {
+      "absent": 14,
+      "association": 48,
+      "composition": 16,
+      "direct": 15
+    },
+    "eligible": 63,
+    "hashes": {
+      "inputs": "0c2640c268d2e8fc5dcb34baadb68516b5410127436cf70d83280960c3eb586d",
+      "labels": "0739d3778d5c2011008b382d10f41dd8c91d401806fbc76c5b7d30c90873ccd3",
+      "questions": "f8d11075f94ea01d8e073a57087ebb61358106c020a20d3ddda4da49c8ccbd1f"
+    },
+    "packs": 16,
+    "questions": 96,
+    "receipts": 192,
+    "sensitivity": {
+      "all": {
+        "association": {
+          "base_ok": 29,
+          "delta_pp": 8.333,
+          "draws": 20000,
+          "gained": 6,
+          "interval_pp": [
+            -4.167,
+            20.833
+          ],
+          "lost": 2,
+          "n": 48,
+          "new_ok": 33,
+          "packs": 16
+        },
+        "composition": {
+          "base_ok": 4,
+          "delta_pp": 31.25,
+          "draws": 20000,
+          "gained": 5,
+          "interval_pp": [
+            12.5,
+            56.25
+          ],
+          "lost": 0,
+          "n": 16,
+          "new_ok": 9,
+          "packs": 16
+        },
+        "primary": {
+          "base_ok": 33,
+          "delta_pp": 14.062,
+          "draws": 20000,
+          "gained": 11,
+          "interval_pp": [
+            3.125,
+            25.0
+          ],
+          "lost": 2,
+          "n": 64,
+          "new_ok": 42,
+          "packs": 16
+        }
+      },
+      "no_exchange": {
+        "association": {
+          "base_ok": 25,
+          "delta_pp": 10.0,
+          "draws": 20000,
+          "gained": 6,
+          "interval_pp": [
+            -4.878,
+            25.0
+          ],
+          "lost": 2,
+          "n": 40,
+          "new_ok": 29,
+          "packs": 16
+        },
+        "composition": {
+          "base_ok": 3,
+          "delta_pp": 20.0,
+          "draws": 20000,
+          "gained": 2,
+          "interval_pp": [
+            0.0,
+            50.0
+          ],
+          "lost": 0,
+          "n": 10,
+          "new_ok": 5,
+          "packs": 10
+        },
+        "primary": {
+          "base_ok": 28,
+          "delta_pp": 12.0,
+          "draws": 20000,
+          "gained": 8,
+          "interval_pp": [
+            0.0,
+            25.455
+          ],
+          "lost": 2,
+          "n": 50,
+          "new_ok": 34,
+          "packs": 16
+        }
+      },
+      "no_turn": {
+        "association": {
+          "base_ok": 26,
+          "delta_pp": 9.524,
+          "draws": 20000,
+          "gained": 6,
+          "interval_pp": [
+            -4.651,
+            23.256
+          ],
+          "lost": 2,
+          "n": 42,
+          "new_ok": 30,
+          "packs": 16
+        },
+        "composition": {
+          "base_ok": 3,
+          "delta_pp": 33.333,
+          "draws": 20000,
+          "gained": 4,
+          "interval_pp": [
+            8.333,
+            61.538
+          ],
+          "lost": 0,
+          "n": 12,
+          "new_ok": 7,
+          "packs": 12
+        },
+        "primary": {
+          "base_ok": 29,
+          "delta_pp": 14.815,
+          "draws": 20000,
+          "gained": 10,
+          "interval_pp": [
+            1.818,
+            27.586
+          ],
+          "lost": 2,
+          "n": 54,
+          "new_ok": 37,
+          "packs": 16
+        }
+      },
+      "omitted_exchange": {
+        "association": {
+          "base_ok": 4,
+          "delta_pp": 0.0,
+          "draws": 19999,
+          "gained": 0,
+          "interval_pp": [
+            0.0,
+            0.0
+          ],
+          "lost": 0,
+          "n": 8,
+          "new_ok": 4,
+          "packs": 8
+        },
+        "composition": {
+          "base_ok": 1,
+          "delta_pp": 50.0,
+          "draws": 19988,
+          "gained": 3,
+          "interval_pp": [
+            0.0,
+            100.0
+          ],
+          "lost": 0,
+          "n": 6,
+          "new_ok": 4,
+          "packs": 6
+        },
+        "primary": {
+          "base_ok": 5,
+          "delta_pp": 21.429,
+          "draws": 19999,
+          "gained": 3,
+          "interval_pp": [
+            0.0,
+            40.0
+          ],
+          "lost": 0,
+          "n": 14,
+          "new_ok": 8,
+          "packs": 8
+        }
+      },
+      "omitted_turn": {
+        "association": {
+          "base_ok": 3,
+          "delta_pp": 0.0,
+          "draws": 19991,
+          "gained": 0,
+          "interval_pp": [
+            0.0,
+            0.0
+          ],
+          "lost": 0,
+          "n": 6,
+          "new_ok": 3,
+          "packs": 6
+        },
+        "composition": {
+          "base_ok": 1,
+          "delta_pp": 25.0,
+          "draws": 19838,
+          "gained": 1,
+          "interval_pp": [
+            0.0,
+            100.0
+          ],
+          "lost": 0,
+          "n": 4,
+          "new_ok": 2,
+          "packs": 4
+        },
+        "primary": {
+          "base_ok": 4,
+          "delta_pp": 10.0,
+          "draws": 19991,
+          "gained": 1,
+          "interval_pp": [
+            0.0,
+            30.769
+          ],
+          "lost": 0,
+          "n": 10,
+          "new_ok": 5,
+          "packs": 6
+        }
+      }
+    },
+    "unique_questions": 93
+  },
+  "train_sha": "b81f6a0845011bb4593d21dd58e2d76af4dd5d52e300ecc68cb8dee17ccc3cf8",
+  "val": {
+    "booleans": 48,
+    "changed": 0,
+    "checks": {
+      "absent_hits": 0,
+      "associations": 12,
+      "composition_echo": 0,
+      "counts": {
+        "collision": 0,
+        "echo": 0,
+        "exchange": 1,
+        "subject_in_reply": 0,
+        "target_in_subject_turn": 0,
+        "turn": 0
+      },
+      "distinct_absent": 1,
+      "max_absent_frequency": 4
+    },
+    "dialogs": 12,
+    "distinct_by_task": {
+      "absent": 4,
+      "association": 12,
+      "composition": 4,
+      "direct": 4
+    },
+    "eligible": 63,
+    "hashes": {
+      "inputs": "9a36f72293c9d19bd32f8893dc42e6ee13b0161e31437727682b10b49670468b",
+      "labels": "a8e9d425632183caa46fa057618ddaccdcb995eb74fb5ef66094b127f98d27b2",
+      "questions": "454a764ddeff1109d9d7147f23b3ebee860e36e64e8e3036613cfcaba769ddd0"
+    },
+    "packs": 4,
+    "questions": 24,
+    "receipts": 48,
+    "sensitivity": {
+      "all": {
+        "association": {
+          "base_ok": 7,
+          "delta_pp": 16.667,
+          "draws": 20000,
+          "gained": 3,
+          "interval_pp": [
+            0.0,
+            50.0
+          ],
+          "lost": 1,
+          "n": 12,
+          "new_ok": 9,
+          "packs": 4
+        },
+        "composition": {
+          "base_ok": 2,
+          "delta_pp": 25.0,
+          "draws": 20000,
+          "gained": 1,
+          "interval_pp": [
+            0.0,
+            75.0
+          ],
+          "lost": 0,
+          "n": 4,
+          "new_ok": 3,
+          "packs": 4
+        },
+        "primary": {
+          "base_ok": 9,
+          "delta_pp": 18.75,
+          "draws": 20000,
+          "gained": 4,
+          "interval_pp": [
+            0.0,
+            56.25
+          ],
+          "lost": 1,
+          "n": 16,
+          "new_ok": 12,
+          "packs": 4
+        }
+      },
+      "no_exchange": {
+        "association": {
+          "base_ok": 7,
+          "delta_pp": 18.182,
+          "draws": 20000,
+          "gained": 3,
+          "interval_pp": [
+            0.0,
+            50.0
+          ],
+          "lost": 1,
+          "n": 11,
+          "new_ok": 9,
+          "packs": 4
+        },
+        "composition": {
+          "base_ok": 2,
+          "delta_pp": 33.333,
+          "draws": 19940,
+          "gained": 1,
+          "interval_pp": [
+            0.0,
+            100.0
+          ],
+          "lost": 0,
+          "n": 3,
+          "new_ok": 3,
+          "packs": 3
+        },
+        "primary": {
+          "base_ok": 9,
+          "delta_pp": 21.429,
+          "draws": 20000,
+          "gained": 4,
+          "interval_pp": [
+            0.0,
+            56.25
+          ],
+          "lost": 1,
+          "n": 14,
+          "new_ok": 12,
+          "packs": 4
+        }
+      },
+      "no_turn": {
+        "association": {
+          "base_ok": 7,
+          "delta_pp": 16.667,
+          "draws": 20000,
+          "gained": 3,
+          "interval_pp": [
+            0.0,
+            50.0
+          ],
+          "lost": 1,
+          "n": 12,
+          "new_ok": 9,
+          "packs": 4
+        },
+        "composition": {
+          "base_ok": 2,
+          "delta_pp": 25.0,
+          "draws": 20000,
+          "gained": 1,
+          "interval_pp": [
+            0.0,
+            75.0
+          ],
+          "lost": 0,
+          "n": 4,
+          "new_ok": 3,
+          "packs": 4
+        },
+        "primary": {
+          "base_ok": 9,
+          "delta_pp": 18.75,
+          "draws": 20000,
+          "gained": 4,
+          "interval_pp": [
+            0.0,
+            56.25
+          ],
+          "lost": 1,
+          "n": 16,
+          "new_ok": 12,
+          "packs": 4
+        }
+      },
+      "omitted_exchange": {
+        "association": {
+          "base_ok": 0,
+          "delta_pp": 0.0,
+          "draws": 13669,
+          "gained": 0,
+          "interval_pp": [
+            0.0,
+            0.0
+          ],
+          "lost": 0,
+          "n": 1,
+          "new_ok": 0,
+          "packs": 1
+        },
+        "composition": {
+          "base_ok": 0,
+          "delta_pp": 0.0,
+          "draws": 13669,
+          "gained": 0,
+          "interval_pp": [
+            0.0,
+            0.0
+          ],
+          "lost": 0,
+          "n": 1,
+          "new_ok": 0,
+          "packs": 1
+        },
+        "primary": {
+          "base_ok": 0,
+          "delta_pp": 0.0,
+          "draws": 13669,
+          "gained": 0,
+          "interval_pp": [
+            0.0,
+            0.0
+          ],
+          "lost": 0,
+          "n": 2,
+          "new_ok": 0,
+          "packs": 1
+        }
+      },
+      "omitted_turn": {
+        "association": {
+          "base_ok": 0,
+          "gained": 0,
+          "lost": 0,
+          "n": 0,
+          "new_ok": 0,
+          "packs": 0
+        },
+        "composition": {
+          "base_ok": 0,
+          "gained": 0,
+          "lost": 0,
+          "n": 0,
+          "new_ok": 0,
+          "packs": 0
+        },
+        "primary": {
+          "base_ok": 0,
+          "gained": 0,
+          "lost": 0,
+          "n": 0,
+          "new_ok": 0,
+          "packs": 0
+        }
+      }
+    },
+    "unique_questions": 24
+  }
+}

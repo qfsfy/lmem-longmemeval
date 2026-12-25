@@ -17,6 +17,7 @@ from scripts.build_release import allowed_source, source_files
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC = "docs/evidence/fact-retrieval-20261225/summary.json"
 FOLLOWUP = "docs/evidence/fact-retrieval-20261225/followup.json"
+AUDIT = "docs/evidence/fact-retrieval-20261225/audit.json"
 
 
 def unique(items):
@@ -34,7 +35,12 @@ def followup():
     return json.loads((ROOT / FOLLOWUP).read_bytes(), object_pairs_hook=unique)
 
 
-def test_only_aggregate_counts_and_fingerprints(report, followup):
+@pytest.fixture(scope="module")
+def screening():
+    return json.loads((ROOT / AUDIT).read_bytes(), object_pairs_hook=unique)
+
+
+def test_only_aggregate_counts_and_fingerprints(report, followup, screening):
     def check(value):
         if isinstance(value, dict):
             for k, v in value.items():
@@ -55,6 +61,7 @@ def test_only_aggregate_counts_and_fingerprints(report, followup):
 
     check(report)
     check(followup)
+    check(screening)
 
 
 def test_frozen_comparison_is_separate_from_development(report):
@@ -80,6 +87,57 @@ def check_pair(row):
     assert row["gained"] - row["lost"] == row["new_ok"] - row["base_ok"]
     assert 0 <= row["gained"] <= min(row["new_ok"], row["n"] - row["base_ok"])
     assert 0 <= row["lost"] <= min(row["base_ok"], row["n"] - row["new_ok"])
+
+
+def test_posthoc_screening_matches_frozen_archives_and_scores(report, screening):
+    assert screening["posthoc"] is True
+    assert screening["original"] == hashlib.sha256((ROOT / PUBLIC).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    assert screening["frozen"] == report["protocol"]
+    assert screening["candidate"] == report["pins"]["linked"]["commit"]
+    assert screening["overlap"]["selected"] == report["dev_overlap"]
+    assert screening["overlap"]["complete"] == dict(train=5012, dev=500, test=500,
+                                                    test_dev=0, test_train=0, dev_train=0)
+    assert not any(screening["overlap"][k] for k in ("test_full_dev", "dev_full_test", "shared_questions"))
+    for split, reference in (("val", report["development"]["candidate"]), ("test", report["test"])):
+        record = screening[split]
+        assert record["receipts"] == record["booleans"] == 2 * record["questions"]
+        assert record["changed"] == 0
+        assert record["eligible"] >= record["dialogs"] == 3 * record["packs"] == record["checks"]["associations"]
+        assert record["questions"] == record["packs"] * 6
+        assert sum(record["distinct_by_task"].values()) == record["unique_questions"]
+        for group in ("association", "composition"):
+            assert reference["groups"][group]["n"] == record["distinct_by_task"][group]
+        checks = record["checks"]
+        assert checks["absent_hits"] == checks["composition_echo"] == 0
+        assert checks["counts"]["collision"] == checks["counts"]["echo"] == 0
+        assert 0 < checks["distinct_absent"] <= record["packs"]
+        assert 0 < checks["max_absent_frequency"] <= record["packs"]
+        assert checks["counts"]["subject_in_reply"] <= checks["counts"]["turn"] <= checks["counts"]["exchange"]
+        family = record["sensitivity"]
+        for name, row in family["all"].items():
+            for k in ("n", "base_ok", "new_ok", "gained", "lost"):
+                assert row[k] == reference["groups"][name][k]
+                for screen in ("turn", "exchange"):
+                    assert row[k] == family["no_" + screen][name][k] + family["omitted_" + screen][name][k]
+        for k in ("interval_pp", "delta_pp"):
+            assert family["all"]["primary"][k] == reference["summary"][k]
+        for screen in ("turn", "exchange"):
+            assert family["omitted_" + screen]["association"]["n"] == checks["counts"][screen]
+        for part in family.values():
+            for row in part.values():
+                check_pair(row)
+                if row["n"]:
+                    assert row["delta_pp"] == round((row["new_ok"] - row["base_ok"]) * 100 / row["n"], 3)
+                    assert 0 < row["draws"] <= 20_000
+                else:
+                    assert "interval_pp" not in row
+            for k in ("n", "base_ok", "new_ok", "gained", "lost"):
+                assert part["primary"][k] == part["association"][k] + part["composition"][k]
+    assert screening["test"]["checks"]["distinct_absent"] == 2
+    assert screening["test"]["checks"]["max_absent_frequency"] == 14
+    conservative = screening["test"]["sensitivity"]["no_exchange"]["primary"]
+    assert (conservative["n"], conservative["base_ok"], conservative["new_ok"]) == (50, 28, 34)
+    assert conservative["interval_pp"][0] == 0
 
 
 def test_primary_and_transfer_gates_use_the_full_denominator(report):
@@ -188,7 +246,7 @@ def test_no_text_or_discarded_questions_in_the_budget_accounting(report):
 def test_source_archives_allow_only_the_aggregate_and_its_reproduction_code():
     files = {p.as_posix() for p in source_files(ROOT)}
     manifest = (ROOT / "MANIFEST.in").read_text(encoding="utf-8").splitlines()
-    for path in (PUBLIC, FOLLOWUP, "tests/test_fact_links.py", "tests/test_fact_retrieval_report.py",
+    for path in (PUBLIC, FOLLOWUP, AUDIT, "tests/test_fact_links.py", "tests/test_fact_retrieval_report.py",
                  "tests/test_fact_retrieval_benchmark.py", "scripts/benchmark_fact_retrieval.py",
                  "scripts/benchmark_structured_paths.py"):
         assert path in files and "include " + path in manifest

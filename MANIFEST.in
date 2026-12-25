@@ -33,6 +33,7 @@ include docs/evidence/event-frames-20261220/summary.json
 include docs/evidence/zh-recovery-20261223/summary.json
 include docs/evidence/fact-retrieval-20261225/summary.json
 include docs/evidence/fact-retrieval-20261225/followup.json
+include docs/evidence/fact-retrieval-20261225/audit.json
 include docs/evidence/memory-types-20261125/oracle500-summary.json docs/evidence/memory-types-20261125/oracle500-reproducibility.json
 include docs/evidence/memory-types-20261125/oracle60-summary.json docs/evidence/memory-types-20261125/oracle60-paired-audit.json
 include docs/evidence/oracle500-20261127/benchmark.json
