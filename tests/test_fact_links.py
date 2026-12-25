@@ -467,7 +467,14 @@ def test_forget_between_selection_and_publication_withholds_whole_pair(monkeypat
 
 @pytest.mark.parametrize("minutes", [0, 30, None])
 @pytest.mark.parametrize("states", [True, False])
-def test_live_revisions_conversation_and_no_message_body_reads(minutes, states):
+@pytest.mark.parametrize("question,details", [
+    (RELATION, [("陈沙的办公城区是西溪区。", "陈沙 | 办公城区=西溪区")]),
+    ("观鸟节的协调人的工作单位在哪里？", [
+        ("陈沙的工作单位是远舟所。", "陈沙 | 工作单位=远舟所"),
+        ("远舟所的地址是西溪区。", "远舟所 | 地址=西溪区"),
+    ]),
+])
+def test_live_revisions_conversation_and_no_message_body_reads(minutes, states, question, details):
     import sqlite3
 
     from lmem.llm.client import Completion, MockBackend
@@ -482,7 +489,7 @@ def test_live_revisions_conversation_and_no_message_body_reads(minutes, states):
     with memory(source_retention_minutes=minutes, backend=Extract(), link_zh_states=states) as m:
         for i, (text, value) in enumerate([
                 ("观鸟节的协调人是陈沙，方案是若兰。", "观鸟节 | 协调人=陈沙 | 方案=若兰"),
-                ("陈沙的办公城区是西溪区。", "陈沙 | 办公城区=西溪区")], 1):
+                *details], 1):
             m.backend.atom = dict(kind="event", predicate=f"slot{i}", subject="user", object=value,
                                   date="", quote=text, intent_quote=text, importance=0.65,
                                   scope="project:观鸟节", update_intent="statement")
@@ -497,13 +504,120 @@ def test_live_revisions_conversation_and_no_message_body_reads(minutes, states):
 
         m.store.conn.set_authorizer(no_payload)
         try:
-            assert read(m, RELATION, conversation_id="other")[1] is None
-            assert read(m, RELATION, conversation_id="notes")[2]["fact_route"] == "relation"
+            assert read(m, question, conversation_id="other")[1] is None
+            _, cards, meta = read(m, question, conversation_id="notes")
+            assert meta["fact_route"] == "relation" and len(cards) == len(details) + 1
+            assert "西溪区" in cards[-1].value
         finally:
             m.store.conn.set_authorizer(None)
         session.turns.append(Turn("assistant", "好的。"))
         m.capture_source_session(session)
-        assert read(m, RELATION, conversation_id="notes")[2]["fact_route"] == "relation"
+        assert read(m, question, conversation_id="notes")[2]["fact_route"] == "relation"
         session.turns[0] = Turn("user", "说错了，这个人不在这边办公。")
         m.capture_source_session(session)
-        assert "西溪区" not in str([c.value for c in read(m, RELATION, conversation_id="notes")[1] or []])
+        assert "西溪区" not in str([c.value for c in read(m, question, conversation_id="notes")[1] or []])
+
+
+def chain(name="合唱节", person="顾云", team="鲸湾台", location="新港路71号"):
+    return [event("activity", 2, name, "召集人=" + person),
+            event("people", 4, person, "合作单位=" + team),
+            event("venue", 6, team, "地址=" + location, "开放时长=6小时")]
+
+
+EXPLICIT = "合唱节的召集人的合作单位的开放时长是多少？"
+IMPLICIT = "合唱节的召集人的合作单位在哪里？"
+
+
+@pytest.mark.parametrize("query", [EXPLICIT, IMPLICIT, IMPLICIT.replace("哪里", "哪儿"), IMPLICIT.replace("哪里", "哪")])
+def test_three_hop_evidence_preserves_the_terminal_property(query):
+    a, b, c = chain()
+    noise = event("noise", 5, "鲸湾", "地址=柳西")
+    for cards in [[a, b, c, noise], [noise, c, b, a]]:
+        selected = select_linked(query, [noise, a], cards, limit=3)
+        assert selected and selected.kind == "relation"
+        assert [v.id for v in selected.cards] == [a.id, b.id, c.id]
+        assert [v.value for v in selected.cards] == [a.value, b.value, c.value]
+        assert not select_linked(query, [a], cards, limit=2)
+        for missing in (a, b, c):
+            assert not select_linked(query, [a], [v for v in cards if v != missing], limit=3)
+
+
+def test_identity_and_direct_place_requests_do_not_walk_past_the_answer():
+    a, b, c = chain()
+    paths = select_linked("合唱节的召集人的合作单位叫什么？", [a], [a, b, c], limit=4)
+    assert [v.id for v in paths.cards] == [a.id, b.id]
+    direct = event("people", 1, "顾云", "地点=鲸湾台")
+    place = select_linked("合唱节的召集人的地点在哪里？", [a], [a, direct, c], limit=4)
+    assert [v.id for v in place.cards] == [a.id, direct.id]
+    first, district = relation()
+    linked = select_linked("观鸟节的协调人的办公城区在哪里？", [first], [district, first], limit=2)
+    assert [v.id for v in linked.cards] == [first.id, district.id]
+
+
+def test_explicit_terminal_property_is_not_replaced_by_a_nearby_location():
+    a, b, c = chain()
+    field = event("other", 1, "鲸湾台", "卸货地址=石钟路3号")
+    result = select_linked("合唱节的召集人的合作单位的卸货地址在哪里？", [a], [a, b, c, field], limit=3)
+    assert [v.id for v in result.cards] == [a.id, b.id, field.id]
+
+
+@pytest.mark.parametrize("label", ["邮箱地址", "收货地址", "注册地址", "家庭住址", "原地址", "邮寄地址", "地址备注"])
+def test_generic_location_does_not_expand_an_unrequested_specialized_field(label):
+    a, b, _ = chain()
+    specialized = event("venue", 1, "鲸湾台", label + "=竹西")
+    assert not select_linked(IMPLICIT, [a], [a, b, specialized], limit=4)
+
+
+@pytest.mark.parametrize("query", [IMPLICIT, EXPLICIT])
+def test_no_exclusive_path_for_unsafe_or_incomplete_terminal_records(query):
+    a, b, c = chain()
+    for bad in (replace(c, subject="assistant"), replace(c, scope="other"),
+                replace(c, condition="仅雨天"), replace(c, forgotten_at="2026-10-10"),
+                replace(c, corrected_by="replacement"), replace(c, valid_to="2027-01-01"),
+                replace(c, assertion_type="assistant_statement")):
+        assert not select_linked(query, [a], [a, b, bad], limit=6)
+    for extra in (event("elsewhere", 1, "鲸湾台", "地址=竹西", "开放时长=11小时"),
+                  event("same", 2, "顾云", "合作单位=石滩"),
+                  event("same", 3, "顾云", "合作单位=鲸湾台", "条件=仅雨天")):
+        assert not select_linked(query, [a], [a, b, c, extra], limit=6)
+    loop = event("people", 1, "顾云", "合作单位=合唱节")
+    last = event("where", 4, "合唱节", "地址=石滩", "开放时长=10小时")
+    assert not select_linked(query, [a], [a, loop, last], limit=6)
+
+
+def test_ambiguous_field_segmentation_and_multiple_locations_do_not_force_a_link():
+    a, b, c = chain()
+    merged = event("other", 2, "顾云", "合作单位的开放时长=2小时")
+    assert not select_linked(EXPLICIT, [a], [a, b, c, merged], limit=6)
+    second = event("other", 2, "鲸湾台", "地点=中山坊")
+    assert not select_linked(IMPLICIT, [a], [a, b, c, second], limit=6)
+
+
+def test_two_three_hop_requests_require_complete_symmetric_chains():
+    first = chain()
+    second = chain("春天市集", "丰好", "金山园", "荷泽路17号")
+    query = "春天市集和合唱节的召集人的合作单位分别在哪里？"
+    pool = first + second
+    selected = select_linked(query, [first[0], second[0]], pool, limit=6)
+    assert [c.id for c in selected.cards] == [c.id for c in second + first]
+    for drop in pool:
+        assert not select_linked(query, [first[0], second[0]], [x for x in pool if x != drop], limit=6)
+    assert not select_linked(query, [first[0], second[0]], pool, limit=5)
+
+
+@pytest.mark.parametrize("position", range(3))
+def test_forgetting_any_selected_edge_withholds_the_entire_chain(position, monkeypatch):
+    from systems import fact_links
+
+    with memory() as m:
+        cards = chain()
+        seed(m, cards)
+
+        def forget_edge(*args, **kwargs):
+            path = select_linked(*args, **kwargs)
+            assert len(path.cards) == 3
+            m.store.apply_forget("remove", [cards[position].id], [], "2026-07-05")
+            return path
+
+        monkeypatch.setattr(fact_links, "select_linked", forget_edge)
+        assert read(m, IMPLICIT)[1] is None

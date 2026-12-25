@@ -269,6 +269,10 @@ _UNBOUND = re.compile(r"^(?:我|你|他|她|它|某|这个|那个|那位|这位|
                      r"^[\u3400-\u9fff]{2,}人$")
 _ASK = re.compile(r"^(?:现在|目前)?(?:的|在|是|有|为|叫|哪一?个|什么|多少)+"
                   r"|(?:在哪[里儿]|是什么|叫什么|是哪个|(?:是|为)?多少|几|呢|吗|啊|呀|[?？。 ])+$")
+_WHERE = re.compile(r"(?:在|位于)哪(?:里|儿|个地方)?[呢啊呀?？。 ]*$")
+# Only general geographic fields can answer an implicit location question.
+# A mailing address or a qualified address may refer to a different place.
+_PLACE = re.compile(r"(?:详细|具体)?(?:位置|地址|地点)|地理位置|所在(?:地|地区|位置|城市|区域)")
 
 
 def _identity(value):
@@ -300,9 +304,63 @@ def _report(card):
             and all(a.role and not _QUALIFIED.search(a.role) for a in card.event.arguments))
 
 
+def _same_report(root, card):
+    return _report(card) and (card.scope, card.subject) == (root.scope, root.subject)
+
+
+def _place_role(role):
+    # An explicit property like 卸货地址 stands on its own. It cannot be
+    # substituted for a general location when the speaker didn't name it.
+    return role.endswith(("地点", "位置", "地址", "所在地", "城区", "城市", "地区", "区域", "坐标"))
+
+
+def _continuation(reports, root, key, request, where):
+    """Require the final property, even if an intermediate name is an exact match."""
+    # None ends the path. An empty request continues to an implicit geographic
+    # property. A named request is the question's explicit third field.
+    choices = []
+    for card in reports:
+        if _norm(card.event.focus) != key:
+            continue
+        for arg in card.event.arguments:
+            role = _norm(arg.role)
+            if _attribute(role, request):
+                if not where or _place_role(role):
+                    choices.append((card, arg, None))
+                else:
+                    choices.append((card, arg, ""))
+            elif len(role) > 1 and request.startswith(role + "的"):
+                tail = request[len(role) + 1:]
+                if tail and (not where or _place_role(tail)):
+                    choices.append((card, arg, tail))
+    if len(choices) != 1:
+        return None
+    middle, bridge, target = choices[0]
+    if not _same_report(root, middle):
+        return None
+    if target is None:
+        return [middle], (_norm(bridge.role),)
+    name = _identity(bridge.value)
+    if not name or name in {key, _norm(root.event.focus)}:
+        return None
+    # Bound the path at one more explicit property or one neutral location.
+    # Count competing reports before applying safety filters.
+    matches = []
+    for card in reports:
+        if _norm(card.event.focus) == name:
+            for arg in card.event.arguments:
+                role = _norm(arg.role)
+                if (target and role == target) or (not target and _PLACE.fullmatch(role)):
+                    matches.append((card, role))
+    if len(matches) != 1 or not _same_report(root, matches[0][0]):
+        return None
+    end, final_role = matches[0]
+    return [middle, end], (_norm(bridge.role), final_role)
+
+
 def _relation(text, ranked, pool, limit):
-    """A --requested role--> B --requested attribute--> ?. Never infer identity
-    from co-occurrence, substrings of argument values, or embedding similarity.
+    """Bind at most three edges per path. Never infer identity from co-occurrence,
+    substrings of argument values, or embedding similarity.
     """
     reports = [card for card in pool if card.event and card.event.arguments]
     seeds = {card.id for card in ranked}
@@ -334,8 +392,10 @@ def _relation(text, ranked, pool, limit):
         if not re.fullmatch(rf"(?:的?{re.escape(role)})?(?:以及|和|与|跟|、)", between):
             return None
         tail = re.sub(r"分别|^(?:各自|都)", "", tail, count=1)
-    target = _ASK.sub("", tail)
+    where = _WHERE.search(tail)
+    target = _ASK.sub("", tail[:where.start()] if where else tail)
     result = []
+    path_roles = None
     for origin in ordered:
         edges = [(card, _identity(arg.value)) for card in objects[origin]
                  for arg in card.event.arguments if _norm(arg.role) == role]
@@ -344,14 +404,14 @@ def _relation(text, ranked, pool, limit):
         root, key = edges[0]
         if not _report(root) or root.id not in seeds or not key or key == origin[1]:
             return None
-        matches = [card for card in reports if _norm(card.event.focus) == key
-                   for arg in card.event.arguments if _attribute(arg.role, target)]
-        if len(matches) != 1:
+        continuation = _continuation(reports, root, key, target, bool(where))
+        if continuation is None:
             return None
-        other = matches[0]
-        if not _report(other) or other.scope != root.scope or other.subject != root.subject:
+        rest, fields = continuation
+        if path_roles is not None and fields != path_roles:
             return None
-        result.extend([root, other])
+        path_roles = fields
+        result.extend([root, *rest])
     if len({c.id for c in result}) != len(result):
         return None
     return _selection("relation", result, limit)
