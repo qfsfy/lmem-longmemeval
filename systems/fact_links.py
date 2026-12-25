@@ -297,22 +297,37 @@ def _attribute(role, request):
     return bool(re.fullmatch(r"[\u3400-\u9fff]{4}", role) and role[2:] + role[:2] == request)
 
 
+_PROVISIONAL = re.compile(
+    r"不确定|临时|并未|否认|待定|尚未|据说|听说|拟定|预计|传言|撤回|撤销|取消|过期|有待|"
+    r"(?:未|待)(?:最终|正式|进一步)?(?:确认|核实|核准|查证|审批)|"
+    r"\b(?:proposed|unconfirmed|former|pending|maybe|if|not|never|unknown|unverified|withdrawn|"
+    r"retracted|cancelled|canceled)\b", re.I)
+
+
 def _report(card):
-    return (card.event and card.event.arguments and not card.is_assistant_statement
-            and card.assertion_type == "fact" and card.subject != "assistant"
-            and card.atom_kind not in {"opinion", "preference"} and not _QUESTION.search(card.predicate)
-            and not _QUESTION.search(card.value)
-            and not card.condition and not _UNSAFE.search(card.value) and not _UNCERTAIN.search(card.value)
-            and all(a.role and not _QUALIFIED.search(a.role) for a in card.event.arguments))
+    """Judge qualifications after counting matches, regardless of storage format."""
+    if (not card.event or not card.event.arguments or card.is_assistant_statement
+            or card.assertion_type != "fact" or _norm(card.subject or "") in {"", "assistant"}
+            or card.atom_kind in {"opinion", "preference"} or card.condition
+            or _QUESTION.search(card.predicate) or _QUESTION.search(card.value)
+            or _UNSAFE.search(card.value) or _UNCERTAIN.search(card.value)
+            or _PROVISIONAL.search(card.value)):
+        return False
+    scope = card.scope or ""
+    if scope != "personal" and not (scope.startswith("project:") and scope.removeprefix("project:").strip()):
+        return False
+    roles = set()
+    for arg in card.event.arguments:
+        name = _norm(arg.role)
+        if (not name or name in roles or name == "说明" or _QUALIFIED.search(name)
+                or re.search(r"[|=\r\n]", arg.value)):
+            return False
+        roles.add(name)
+    return True
 
 
 def _same_report(root, card):
     return _report(card) and (card.scope, card.subject) == (root.scope, root.subject)
-
-
-_PROVISIONAL = re.compile(
-    r"不确定|临时|并未|否认|待定|尚未|据说|听说|拟定|预计|传言|撤回|取消|过期|有待|"
-    r"\b(?:proposed|unconfirmed|former|pending|maybe|if|not|never|unknown)\b", re.I)
 
 
 def _compact_report(card):
@@ -323,11 +338,10 @@ def _compact_report(card):
     """
     if (card.kind != "atom" or card.atom_kind != "other" or card.subject != "user"
             or card.assertion_type != "fact" or " | " not in card.value
-            or not (card.scope == "personal" or card.scope.startswith("project:"))):
+            or not (card.scope == "personal" or (card.scope or "").startswith("project:"))):
         return None
     pred = canonical_predicate(card.predicate)
-    if (not pred or pred in UPDATE_PREDICATES or pred in {"name", "birthday", "assistant_reply"}
-            or _PROVISIONAL.search(card.value)):
+    if not pred or pred in UPDATE_PREDICATES or pred in {"name", "birthday", "assistant_reply"}:
         return None
     data = dict(predicate=card.predicate, object=card.value, scope=card.scope, condition=card.condition,
                 date=card.event_time)
@@ -336,13 +350,6 @@ def _compact_report(card):
     frame = EventFrame.from_compact(card.value)
     if not frame or not frame.arguments or frame.render() != card.value or not _name(frame.focus):
         return None
-    roles = set()
-    for arg in frame.arguments:
-        name = _norm(arg.role)
-        if (not name or name in roles or name in {"说明", "例外", "限制", "有效期"}
-                or re.search(r"[|=\r\n]", arg.value)):
-            return None
-        roles.add(name)
     return replace(card, event=frame)
 
 

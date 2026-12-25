@@ -682,3 +682,44 @@ def test_compact_selection_requires_consistency_with_the_structured_payload():
         assert not select_linked(RELATION, [broken], [broken, b], limit=4)
     actual = compact(a, content=a.content + " [time=unknown]")
     assert select_linked(RELATION, [actual], [actual, b], limit=4)
+
+
+@pytest.mark.parametrize("as_compact", [False, True])
+@pytest.mark.parametrize("slot", [0, 1, 2])
+@pytest.mark.parametrize("annotation", [
+    "人事=已撤回", "任命=未最终核实", "资格=已取消", "来源=传言", "说明=仅供参考",
+    "承诺=尚待确认", "approval=unverified", "assignment=withdrawn",
+])
+def test_provisional_relationship_is_not_promoted_or_hidden_during_conflict_checks(as_compact, slot, annotation):
+    originals = chain()
+    frame = originals[slot].event
+    fields = [arg.render() for arg in frame.arguments]
+    uncertain = event("other", 1, frame.focus, *fields, annotation)
+    if as_compact:
+        uncertain = compact(uncertain)
+    cards = list(originals)
+    cards[slot] = uncertain
+    assert select_linked(EXPLICIT, cards, cards, limit=6) is None
+    # A visible competing record with an explicit caveat also makes the
+    # attribute ambiguous. It must not disappear during compact decoding.
+    assert select_linked(EXPLICIT, originals, [*originals, uncertain], limit=6) is None
+
+
+@pytest.mark.parametrize("scope", ["hypothetical", "fiction", "", None, "project:", "project:   "])
+@pytest.mark.parametrize("as_compact", [False, True])
+def test_same_unrecognized_scope_on_every_edge_is_not_evidence_of_a_shared_project(scope, as_compact):
+    from lmem.memory.facts import fact_text
+
+    cards = []
+    for original in relation():
+        value = original.value
+        text = fact_text(dict(object=value, scope=scope, predicate="record"))
+        card = replace(original, scope=scope, predicate="record", content=text)
+        cards.append(compact(card) if as_compact else card)
+    assert select_linked(RELATION, cards, cards, limit=4) is None
+
+
+@pytest.mark.parametrize("subject", ["assistant", "Assistant", " ａｓｓｉｓｔａｎｔ ", " ", ""])
+def test_an_unidentified_or_assistant_subject_cannot_confirm_both_halves(subject):
+    cards = [replace(c, subject=subject) for c in relation()]
+    assert select_linked(RELATION, cards, cards, limit=4) is None
