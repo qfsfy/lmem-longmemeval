@@ -18,6 +18,7 @@ include docs/助手跨会话验收.md docs/记忆类型实验.md
 include docs/记忆质量与回退.md docs/结构化事实抽取与泛化.md docs/事实细节与跨轮指代.md
 include docs/结构化事件与助手答复.md docs/结构化事件评测.md
 include docs/中文事实补抽与事件历史.md
+include docs/结构化事实检索与组合推理.md
 include docs/release-audit-2026-11-29.md
 include docs/项目架构总览.svg docs/信息更新链路.svg
 include configs/default.yaml configs/lmem.example.json
@@ -49,6 +50,7 @@ include scripts/benchmark_archive_reader.py scripts/oracle_frozen_embeddings.py
 include scripts/benchmark_fact_transfer.py scripts/benchmark_event_dates.py scripts/benchmark_event_holdout.py
 include scripts/benchmark_private_dialogues.py scripts/benchmark_numbered_followups.py
 include scripts/benchmark_zh_recovery.py
+include scripts/benchmark_fact_retrieval.py
 include scripts/benchmark_choice_publication.py scripts/benchmark_numbered_evidence.py
 include scripts/compare_event_snapshots.py scripts/fact_overlap.py scripts/quantity_coverage.py
 include scripts/bench/build_competition_evidence.py scripts/bench/audit_typed_memory.py
@@ -68,6 +70,7 @@ include tests/test_fact_projection.py
 include tests/test_zh_recovery.py
 include tests/test_zh_event_history.py
 include tests/test_zh_recovery_report.py
+include tests/test_fact_retrieval_benchmark.py
 include tests/test_fact_quality.py tests/test_memory_quality.py tests/test_snapshot_replay.py tests/test_state_evolution.py
 include tests/test_extraction_cooldown.py tests/test_fused_excerpts.py tests/test_host_lookup.py
 include tests/test_host_memory_hooks.py tests/test_host_recall.py tests/test_memory_types.py

@@ -46,7 +46,7 @@ BENCH_SCRIPTS = frozenset({
     "benchmark_archive_reader.py", "oracle_frozen_embeddings.py",
     "benchmark_fact_transfer.py", "benchmark_event_dates.py", "benchmark_event_holdout.py",
     "benchmark_private_dialogues.py", "benchmark_numbered_followups.py",
-    "benchmark_zh_recovery.py",
+    "benchmark_zh_recovery.py", "benchmark_fact_retrieval.py",
     "benchmark_choice_publication.py", "benchmark_numbered_evidence.py",
     "compare_event_snapshots.py", "fact_overlap.py", "quantity_coverage.py",
 })
