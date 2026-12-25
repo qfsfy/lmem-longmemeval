@@ -196,6 +196,8 @@ def evidence_line(c: MemoryCard, cite: int, mark_superseded: bool = False, *, qu
         content = c.content
     if c.event and c.observed_at and not c.is_assistant_statement:
         origin += f"[reported={c.observed_at}] "
+    if getattr(c, "dialogue", 0):
+        origin += f"[对话{c.dialogue} · 发言{c.turn_start + 1}] "
     return f"[{cite}] ({span}) {origin}{content}"
 
 
@@ -244,6 +246,10 @@ def build_prompt(cards: list[MemoryCard], question: str, as_of: str | None,
                  qtype: str = "", *, typed_memory: bool = False) -> str:
     """组装一次生成调用的 user 提示（证据行 + 题型提示）。"""
     hint = (_typed_hint(cards, question, qtype) if typed_memory else "") or QTYPE_HINTS.get(qtype, "")
+    if cards and getattr(cards[0], "dialogue", 0):
+        hint = (hint + " 对话编号只表示出处，发言编号只表示先后。先按问题中的线索分别核对相关事实、"
+                "说话人和条件。同次对话不代表同一对象。需关联对象时核实明确的关系和名称，"
+                "再按题意比较或计算。缺少必要依据就说明无法确定。遵守提问者的输出格式。").strip()
     return (f"Question date: {as_of or 'unknown'}\n"
             f"Question: {question}\n"
             + (f"Hint: {hint}\n" if hint else "")

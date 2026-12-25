@@ -71,6 +71,7 @@ include tests/test_zh_recovery.py
 include tests/test_zh_event_history.py
 include tests/test_zh_recovery_report.py
 include tests/test_fact_retrieval_benchmark.py
+include tests/test_fact_links.py
 include tests/test_fact_quality.py tests/test_memory_quality.py tests/test_snapshot_replay.py tests/test_state_evolution.py
 include tests/test_extraction_cooldown.py tests/test_fused_excerpts.py tests/test_host_lookup.py
 include tests/test_host_memory_hooks.py tests/test_host_recall.py tests/test_memory_types.py

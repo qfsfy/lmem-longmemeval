@@ -41,6 +41,7 @@ class Evidence:
     lexical_hits: int = 0
     visible_ids: set[str] | None = None
     reply_details: list[MemoryCard] = field(default_factory=list)
+    fact_route: str = ""
 
 
 def hybrid_retrieve(store: MemoryStore, index, question: str,
@@ -51,7 +52,8 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
                     as_of_filter: bool = True, *, valid_at=None, known_at=None,
                     include_visible_ids: bool = False, include_profile_padding: bool = True,
                     exclude_forgotten: bool = False, event_history=None,
-                    read_reply_details: bool = False, conversation_id: str = "") -> Evidence:
+                    read_reply_details: bool = False, conversation_id: str = "",
+                    structured_retrieval: bool = False) -> Evidence:
     """混合检索入口。
 
     流程：查询分析 → as-of 过滤决策 → 召回预算 → BM25（必有）∥ 稠密（index 非空时）
@@ -177,7 +179,21 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
         profiles.sort(key=lambda c: c.observed_at, reverse=True)
         cards += [c for c in profiles[:profile_max] if c.id not in existing]
 
-    return Evidence(cards=cards, bm25_top=bm25_top, cos_top=cos_top, info=info,
+    route = ""
+    if structured_retrieval and ordered and not supplemental and (bm25_top >= 0.3 or cos_top >= 0.35):
+        from systems.fact_links import select_linked
+        from systems.fact_sources import current_fact_ids
+
+        # No profile padding as a seed. Expand only inside the projected,
+        # time-filtered pool, never via a store fetch or the dense index.
+        linked = select_linked(question, [by_id[cid] for cid in ordered], pool, limit=k)
+        if linked:
+            originals = [by_id[c.id] for c in linked.cards]
+            verified = current_fact_ids(store, originals, conversation_id, single_message=True)
+            route = linked.kind
+            cards = linked.cards if len(verified) == len(originals) else []
+
+    return Evidence(cards=cards, bm25_top=bm25_top, cos_top=cos_top, info=info, fact_route=route,
                     visibility=visibility, as_of=as_of or view_as_of, lexical_hits=len(bm25_hits),
                     visible_ids=allowed if include_visible_ids else None, reply_details=supplemental)
 

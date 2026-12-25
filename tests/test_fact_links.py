@@ -1,0 +1,271 @@
+"""Read-side composition on new domains. No source database is needed to link facts."""
+from dataclasses import asdict, replace
+
+import pytest
+
+from lmem.memory.events import EventFrame
+from lmem.memory.schema import MemoryCard
+from systems.fact_links import select_linked
+from systems.prompts import build_prompt
+
+
+def event(sid, turn, title, *fields, reply=False, **kwargs):
+    frame = (EventFrame(title, items=tuple(fields)) if reply
+             else EventFrame.from_fields(title, list(fields)))
+    value = frame.render()
+    return MemoryCard(kind="note" if reply else "atom",
+                      subject="assistant" if reply else "user",
+                      assertion_type="assistant_statement" if reply else "fact",
+                      value=value, content=f"record: {value}", event=frame,
+                      session_id=sid, turn_start=turn, turn_end=turn, **kwargs)
+
+
+def records():
+    return [event("north", 1, "项目", "隐竹 — 在山谷采样", reply=True),
+            event("north", 3, "标本", "干燥温度 — 42℃，有盖时除外", reply=True),
+            event("south", 9, "项目", "芦舟 — 潮滩调查", reply=True),
+            event("south", 7, "标本", "干燥温度 — 18℃，有盖时除外", reply=True)]
+
+
+ONE = "上回我们谈到隐竹时，你还建议用什么干燥温度？"
+PAIR = "提起芦舟和隐竹的那两次交流，干燥温度各是多少？"
+RELATION = "观鸟节的协调人在哪个城区办公？"
+
+
+def test_associates_fields_across_turns_but_not_across_similar_sessions():
+    a, b, c, d = records()
+    before = [asdict(x) for x in (a, b, c, d)]
+    noise = event("north", 11, "文创店", "杯子 — 大号", reply=True)
+    # The second hop was outside the RRF window.
+    path = select_linked(ONE, [d, a, c], [a, b, c, d, noise], limit=24)
+    assert path.kind == "episode"
+    assert [x.id for x in path.cards] == [a.id, b.id]
+    assert "有盖时除外" in build_prompt(path.cards, ONE, None)
+    assert [asdict(x) for x in (a, b, c, d)] == before
+
+
+def test_comparison_preserves_both_sides_and_order_without_leaking_ids():
+    a, b, c, d = cards = records()
+    path = select_linked(PAIR, cards, cards, limit=4)
+    assert [x.id for x in path.cards] == [c.id, d.id, a.id, b.id]
+    rendered = build_prompt(path.cards, PAIR, None)
+    assert "north" not in rendered and "south" not in rendered
+    assert rendered.count("对话1") == rendered.count("对话2") == 2
+    assert rendered.count("[assistant statement]") == 4
+    assert select_linked(PAIR, cards, cards, limit=3) is None
+    assert select_linked(PAIR, cards[:2], cards, limit=4) is None
+
+
+@pytest.mark.parametrize("question", [
+    "我什么时候参加过隐竹？", "上回我们谈到隐竹东站时，干燥温度是多少？",
+    "上回谈到西湖隐竹时，干燥温度是多少？", "在讨论翠柏的那次，干燥温度是多少？",
+    "Did the last session about 隐竹 mention temperature?", "隐竹的干燥温度是多少？",
+])
+def test_no_guess_from_partial_name_or_ordinary_question(question):
+    cards = records()
+    assert select_linked(question, cards, cards, limit=24) is None
+
+
+def test_same_anchor_in_another_visible_session_even_outside_returns_no_plan():
+    a, b, c, d = cards = records()
+    outside = event("other", 1, "回访", "所属项目=隐竹")
+    assert select_linked(ONE, cards, [*cards, outside], limit=24) is None
+    assert select_linked(ONE, [c, d], cards, limit=24) is None
+
+
+def relation():
+    return [event("activity", 0, "观鸟节", "协调人=陈沙", "方案=若兰"),
+            event("people", 4, "陈沙", "办公城区=西溪区")]
+
+
+def test_explicit_value_to_focus_join_reroutes_an_unseen_target():
+    a, b = relation()
+    wrong = event("unrelated", 0, "若兰", "办公城区=东河区")
+    noise = event("noise", 0, "观鸟节", "举办城区=杨树区")
+    path = select_linked(RELATION, [wrong, noise, a], [a, wrong, b, noise], limit=24)
+    assert path.kind == "relation"
+    assert [x.id for x in path.cards] == [a.id, b.id]
+    assert [x.brief() for x in path.cards] == [a.brief(), b.brief()]
+    assert select_linked(RELATION, [a], [a, b], limit=1) is None
+    assert select_linked(RELATION.replace("协调人", "发言人"), [a], [a, b], limit=24) is None
+
+
+@pytest.mark.parametrize("conflict", [
+    event("old", 1, "观鸟节", "协调人=小亮"),
+    event("elsewhere", 2, "陈沙", "办公城区=东部新区"),
+])
+def test_do_not_choose_between_multiple_still_visible_reports(conflict):
+    a, b = relation()
+    assert select_linked(RELATION, [a, b], [a, b, conflict], limit=24) is None
+
+
+@pytest.mark.parametrize("changes", [
+    {"forgotten_at": "2026-06-01"}, {"valid_to": "2026-06-01"},
+    {"corrected_by": "new"}, {"superseded_by": "new"}, {"assertion_type": "unresolved"},
+    {"assertion_type": "assistant_statement"}, {"subject": "assistant"}, {"condition": "若不下雨"},
+    {"session_id": ""}, {"scope": "hypothetical"}, {"content": "redacted"},
+])
+@pytest.mark.parametrize("side", [0, 1])
+def test_ineligible_facts_do_not_form_links(changes, side):
+    cards = relation()
+    cards[side] = replace(cards[side], **changes)
+    assert select_linked(RELATION, cards, cards, limit=24) is None
+
+
+@pytest.mark.parametrize("other", ["P-108", "Ｐ－１０８", "P.108", "P_108", "PX", "P8"])
+def test_identifier_fragments_are_not_object_links(other):
+    a = event("k", 1, "观鸟节", "协调人=P")
+    b = event("l", 1, other, "办公城区=滨湖")
+    assert select_linked(RELATION, [a, b], [a, b], limit=24) is None
+
+
+def memory(*, active=True, **options):
+    from systems.interactive import InteractiveMemory, LLMChoice
+
+    return InteractiveMemory(LLMChoice("mock"), store_path=":memory:",
+                             structured_retrieval=active, verify=False, touch_on_answer=False,
+                             **options)
+
+
+def read(m, question, **options):
+    return m._select_answer_evidence(question, None, options.pop("valid_at", None),
+                                     options.pop("known_at", None), False, **options)
+
+
+def seed(m, cards):
+    for card in cards:
+        m.store.add_card(card)
+
+
+def test_production_route_preserves_timeline_and_citation_data():
+    from lmem.memory.input_pipeline import estimate_tokens
+    from systems.prompts import evidence_lines
+
+    with memory() as m:
+        seed(m, records())
+        before = m.store.all_cards()
+        _, cards, meta = read(m, PAIR)
+        assert meta["fact_route"] == "episode"
+        assert meta["evidence_estimated_tokens"] == estimate_tokens("\n".join(evidence_lines(cards)))
+        assert [c.dialogue for c in cards] == [1, 1, 2, 2]
+        result = m.answer(PAIR)
+        # The reader decorates cited facts with provenance after generation.
+        assert len(result["evidence"]) == len(cards)
+        for i, (card, brief) in enumerate(zip(cards, result["evidence"], strict=True), 1):
+            assert not brief.get("source_refs")
+            assert {k: v for k, v in brief.items() if k != "source_refs"} == card.brief(i)
+        assert before == m.store.all_cards()
+        assert not any(hasattr(c, "dialogue") for c in before)
+
+
+def test_comparison_does_not_survive_partial_budget_or_card_clipping():
+    with memory(evidence_tokens=189) as m:
+        seed(m, records())
+        _, cards, meta = read(m, PAIR)
+        assert cards is None and meta["evidence_estimated_tokens"] == 0
+        assert meta["evidence_omitted_cards"] == 4
+    with memory() as m:
+        a, b, c, d = records()
+        long = event("south", 7, "标本", "干燥温度 — 18℃", "条件 — " + "不可拆分" * 400, reply=True)
+        seed(m, [a, b, c, long])
+        assert read(m, PAIR)[1] is None
+
+
+def test_regular_search_host_and_english_unchanged_by_the_switch():
+    with memory() as new, memory(active=False) as old:
+        inputs = records() + relation()
+        for m in (new, old):
+            seed(m, inputs)
+        for query in ("What did you recommend for 隐竹?", "What about the first option?",
+                      "观鸟节在哪里举办？", "我说过的干燥温度是多少？"):
+            _, a, first = read(new, query)
+            _, b, second = read(old, query)
+            assert a == b and first == second
+            assert build_prompt(a or [], query, None) == build_prompt(b or [], query, None)
+        assert new.recall_for_host(PAIR) == old.recall_for_host(PAIR)
+        assert new.search(RELATION) == old.search(RELATION)
+
+
+@pytest.mark.parametrize("options", [{"typed_memory": True}, {"adaptive_retrieval": True}])
+def test_no_double_routing(options):
+    with memory(**options) as m:
+        seed(m, records())
+        assert not read(m, PAIR)[0].fact_route
+
+
+def test_bad_flag():
+    with pytest.raises(ValueError, match="structured_retrieval"):
+        memory(active=1)
+
+
+@pytest.mark.parametrize("bound", ["valid_at", "known_at"])
+def test_time_visibility_is_applied_before_expansion(bound):
+    a, b = relation()
+    with memory() as m:
+        seed(m, [replace(x, observed_at=day, valid_from=day)
+                 for x, day in [(a, "2026-02-03"), (b, "2026-02-09")]])
+        ev, cards, _ = read(m, RELATION, **{bound: "2026-02-05"})
+        assert not ev.fact_route
+        assert b.id not in {x.id for x in (cards or [])}
+        assert read(m, RELATION, **{bound: "2026-02-10"})[0].fact_route == "relation"
+
+
+def test_forget_between_selection_and_publication_withholds_whole_pair(monkeypatch):
+    from systems import fact_links
+
+    with memory() as m:
+        a, b = relation()
+        seed(m, [a, b])
+
+        def racing_reader(*args, **kwargs):
+            result = select_linked(*args, **kwargs)
+            assert result
+            m.store.apply_forget("remove", [b.id], [], "2026-07-05")
+            return result
+
+        monkeypatch.setattr(fact_links, "select_linked", racing_reader)
+        assert read(m, RELATION)[1] is None
+
+
+@pytest.mark.parametrize("minutes", [0, 30, None])
+@pytest.mark.parametrize("states", [True, False])
+def test_live_revisions_conversation_and_no_message_body_reads(minutes, states):
+    import sqlite3
+
+    from lmem.llm.client import Completion, MockBackend
+    from lmem.memory.schema import Session, Turn
+
+    class Extract(MockBackend):
+        def complete(self, *, schema, task, **kw):
+            assert task == "extract"
+            result = schema(atoms=[self.atom])
+            return Completion(text=result.model_dump_json(), data=result)
+
+    with memory(source_retention_minutes=minutes, backend=Extract(), link_zh_states=states) as m:
+        for i, (text, value) in enumerate([
+                ("观鸟节的协调人是陈沙，方案是若兰。", "观鸟节 | 协调人=陈沙 | 方案=若兰"),
+                ("陈沙的办公城区是西溪区。", "陈沙 | 办公城区=西溪区")], 1):
+            m.backend.atom = dict(kind="event", predicate=f"slot{i}", subject="user", object=value,
+                                  date="", quote=text, intent_quote=text, importance=0.65,
+                                  scope="project:观鸟节", update_intent="statement")
+            session = Session(f"entry{i}", f"2026-08-0{i}", [Turn("user", text)], conversation_id="notes")
+            assert m.ingest_session(session)["cards_added"] == 1
+
+        def no_payload(action, table, column, *rest):
+            if action == sqlite3.SQLITE_READ and (table, column) in {
+                    ("source_messages", "content"), ("pending_inputs", "quote")}:
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        m.store.conn.set_authorizer(no_payload)
+        try:
+            assert read(m, RELATION, conversation_id="other")[1] is None
+            assert read(m, RELATION, conversation_id="notes")[2]["fact_route"] == "relation"
+        finally:
+            m.store.conn.set_authorizer(None)
+        session.turns.append(Turn("assistant", "好的。"))
+        m.capture_source_session(session)
+        assert read(m, RELATION, conversation_id="notes")[2]["fact_route"] == "relation"
+        session.turns[0] = Turn("user", "说错了，这个人不在这边办公。")
+        m.capture_source_session(session)
+        assert "西溪区" not in str([c.value for c in read(m, RELATION, conversation_id="notes")[1] or []])

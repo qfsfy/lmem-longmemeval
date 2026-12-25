@@ -19,14 +19,28 @@ def _current_fact(conn, card, conversation):
     return bool(row[1] and (not conversation or row[0] == conversation))
 
 
-def _verified_ids(conn, cards, conversation):
+def _one_message(conn, card):
+    """An extra citation in another turn needs its own dependency check.
+
+    The optional link reader only expands self-contained facts. A real
+    fact-only export has no message links to check.
+    """
+    count, resolved, messages = conn.execute(
+        "SELECT count(*),count(s.message_id),count(DISTINCT s.message_id)"
+        " FROM memory_evidence e LEFT JOIN source_spans s USING(source_id) WHERE e.card_id=?",
+        (card.id,)).fetchone()
+    return count == resolved and messages <= 1
+
+
+def _verified_ids(conn, cards, conversation, single_message):
     """A standalone MemoryStore has no source tables. A partial repository is not an export."""
     found = conn.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN"
         " ('source_revisions','source_heads','source_spans','memory_evidence','source_forget_barriers')"
     ).fetchone()[0]
     if found == 5:
-        return {c.id for c in cards if _current_fact(conn, c, conversation)}
+        return {c.id for c in cards if _current_fact(conn, c, conversation)
+                and (not single_message or _one_message(conn, c))}
     if found or conversation or conn.execute(
             "SELECT 1 FROM source_storage_mode UNION ALL SELECT 1 FROM source_archive_binding LIMIT 1"
     ).fetchone():
@@ -34,8 +48,8 @@ def _verified_ids(conn, cards, conversation):
     return {c.id for c in cards}
 
 
-def current_fact_ids(store, cards, conversation=""):
+def current_fact_ids(store, cards, conversation="", *, single_message=False):
     """Check the row and its source in one snapshot, including after reset or replacement."""
     with store.read_snapshot():
         same = [c for c in cards if store.get(c.id) == c]
-        return _verified_ids(store.conn, same, conversation)
+        return _verified_ids(store.conn, same, conversation, single_message)
