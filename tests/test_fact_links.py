@@ -723,3 +723,34 @@ def test_same_unrecognized_scope_on_every_edge_is_not_evidence_of_a_shared_proje
 def test_an_unidentified_or_assistant_subject_cannot_confirm_both_halves(subject):
     cards = [replace(c, subject=subject) for c in relation()]
     assert select_linked(RELATION, cards, cards, limit=4) is None
+
+
+@pytest.mark.parametrize("question", [
+    "北岸两家门店的退票条件有何不同？", "云门 AB-3 和 ＡＢ.３ 各有几台？",
+    "长青工作室的 QZ_58 型灯具每晚 15.75 元吗？", "多少千克和 kg？", "深圳 ㈱ ㌔ Ⅲ",
+    "".join(chr(0x4e00 + n) for n in range(450)),
+])
+def test_query_matching_agrees_with_expanding_all_card_terms(question):
+    from systems.fact_ranking import _features, _focus, _HAN, _matches
+
+    query = _focus(question)
+    han = {t for t in query if _HAN.match(t)}
+    for value in (
+        "北岸门店可退票，退票条件变更。", "北 岸 | 门 店 | 退，票条件", "", "一丁丂",
+        "云门 AB-30 台，设备为 AB.3", "长青 QZ_580 需 15.750 元", "ＡＢ－３ 与 AB.３",
+        "深圳株式会社 | 灯具=QZ_58 | 每晚=15.75元 | 单位=ＫＧ", question,
+    ):
+        assert _matches(value, han, query - han) == query & _features(value)
+
+
+def test_neighbor_frequency_uses_all_admitted_cards_but_only_terms_shared_with_a_root():
+    from systems.fact_ranking import _neighbors
+
+    cards = [event(str(i), 0, "会馆", "值=待补") for i in range(6)]
+    labels = ["松涧 长河", "松涧 雨林", "长河 雨林", "长河", "长河", "松涧"]
+    texts = {c.id: s for c, s in zip(cards, labels, strict=True)}
+    boosts = _neighbors(cards[:1], cards, texts, set(), lambda c: 1.0)
+    # 长河 occurs four times and is too common. 雨林 occurs twice but
+    # only outside the roots. A single shared pair contributes 0.12.
+    assert dict(boosts) == {cards[1].id: 0.12, cards[5].id: 0.12}
+    assert not _neighbors(cards[:1], cards, texts, {"松涧"}, lambda c: 1.0)

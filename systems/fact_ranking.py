@@ -32,14 +32,31 @@ def _focus(question):
             if term not in _DISCOURSE and not _PARTICLES.intersection(term)}
 
 
+def _matches(text, han, identifiers):
+    """Compute the query intersection without expanding every card into grams.
+
+    Query Han terms are already consecutive 1–3 character grams. Identifier
+    fragments, in contrast, need the same token boundaries as the query.
+    """
+    if len(han) > 3 * len(text):
+        # For a long question and short fact, scan the smaller vocabulary.
+        return {term for term in _features(text) if term in han or term in identifiers}
+    text = _norm(text)
+    result = {term for term in han if term in text}
+    if identifiers:
+        result.update(identifiers.intersection(_WORD.findall(text)))
+    return result
+
+
 def _relevance(query, pool):
     counts = Counter()
-    hits, topics = {}, {}
+    hits, texts = {}, {}
+    han = {t for t in query if _HAN.match(t)}
+    identifiers = query - han
     for card in pool:
-        words = _features(index_text(card.value, card.predicate))
-        hits[card.id] = query & words
+        texts[card.id] = index_text(card.value, card.predicate)
+        hits[card.id] = _matches(texts[card.id], han, identifiers)
         counts.update(hits[card.id])
-        topics[card.id] = {t for t in words - query if len(t) >= 2 and t not in _DISCOURSE}
     weights = {term: math.log((len(pool) + 1) / (n + 0.5)) * (0.5 if len(term) == 1 else 1)
                for term, n in counts.items()}
     scores = {}
@@ -48,21 +65,27 @@ def _relevance(query, pool):
         if not terms:
             continue
         event = card.event
-        fields = (_features(" ".join([event.focus, *(arg.role for arg in event.arguments)]))
+        fields = (_matches(" ".join([event.focus, *(arg.role for arg in event.arguments)]), han, identifiers)
                   if event else set())
         score = math.fsum(weights[t] * (1.4 if t in fields else 1) for t in terms)
         if _QUESTION.search(card.predicate) or _QUESTION.search(card.value):
             score *= 0.75
         scores[card.id] = score
-    return scores, hits, topics
+    return scores, hits, texts
 
 
-def _neighbors(roots, pool, topics, prior):
+def _neighbors(roots, pool, texts, query, prior):
     """One hop from the highest-scoring facts. Don't propagate a boost again."""
+    # A term can influence a neighbor only if a root contains it. Defer
+    # expansion until admission, and count every admitted occurrence.
+    topics = {c.id: {t for t in _features(texts[c.id]) - query if len(t) >= 2 and t not in _DISCOURSE}
+              for c in roots}
+    shared = set().union(*topics.values())
     turns, occurrences = defaultdict(list), defaultdict(list)
     for c in pool:
         turns[c.session_id, c.turn_start].append(c.id)
-        for term in topics[c.id]:
+        terms = topics[c.id] if c.id in topics else shared.intersection(_features(texts[c.id]))
+        for term in terms:
             occurrences[term].append(c.id)
     boosts = defaultdict(float)
     for i, c in enumerate(roots):
@@ -91,7 +114,7 @@ def focus_facts(question, ranked, pool, *, k):
     if not query:
         return None
     eligible = [c for c in pool if _visible(c)]
-    scores, hits, topics = _relevance(query, eligible)
+    scores, hits, texts = _relevance(query, eligible)
     peak = max(scores.values(), default=0)
     if not peak:
         return None
@@ -107,7 +130,7 @@ def focus_facts(question, ranked, pool, *, k):
                    key=prior, reverse=True)[:8]
     if not roots:
         return None
-    boosts = _neighbors(roots, eligible, topics, prior)
+    boosts = _neighbors(roots, eligible, texts, query, prior)
     missing = [c for c in eligible if c.id not in ranks]
 
     def score(c):
