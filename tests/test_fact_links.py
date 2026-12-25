@@ -842,22 +842,68 @@ def test_english_words_in_titles_or_identifiers_do_not_override_chinese_question
     assert chinese_request(question)
 
 
+def declining_memory(calls, **options):
+    from lmem.llm.client import Completion, MockBackend
+    from systems.interactive import InteractiveMemory, LLMChoice
+    from systems.runner import ABSTAIN
+
+    class Decline(MockBackend):
+        def complete(self, *, schema, extra, user, **kwargs):
+            calls.append((extra["reader_stage"], user))
+            answer = schema(answer=ABSTAIN, abstained=True)
+            return Completion(text=answer.model_dump_json(), data=answer, usage={"completion_tokens": 20})
+
+    # The mock protocol itself suppresses retries. Exercise the real policy
+    # with a local backend and enough budget for a second request.
+    choice = LLMChoice(protocol="openai", model="test", api_key="placeholder")
+    return InteractiveMemory(choice, backend=Decline(), verify=False, source_excerpts=False,
+                             touch_on_answer=False, store_path=":memory:", **options)
+
+
+@pytest.mark.parametrize("prefix", ["Will", "Might", "Shall", "Must", "Won’t"])
+def test_english_auxiliary_with_a_han_title_keeps_the_clipped_answer_and_retry(prefix):
+    q = f"{prefix} 北京大学第三医院 reopen by June?"
+    actual = event("notice", 0, "北京大学第三医院", "Operations resume — May 20", reply=True)
+    answer = replace(actual, predicate="reopen", content="reopen: " + actual.value)
+    others = [event(f"other-{i}", 0, "北京大学第三医院",
+                    ("June payment" if i < 4 else "Quarterly dues") + f" — ${i + 100}", reply=True)
+              for i in range(58)]
+    calls = []
+    with declining_memory(calls, source_recall=False, source_retention_minutes=0, evidence_tokens=160) as m:
+        seed(m, [answer, *others])
+        base, ordinary, baseline = read(m, q)
+        assert ordinary and "Operations resume — May 20" in build_prompt(ordinary, q, None)
+        assert m.answer(q)["meta"]["retried"] and len(calls) == 2
+        initial = list(calls)
+        calls.clear()
+        m.structured_retrieval = True
+        active, chosen, meta = read(m, q)
+        assert not active.fact_route and active.cards == base.cards
+        assert meta == baseline and chosen == ordinary
+        assert build_prompt(chosen, q, None) == build_prompt(ordinary, q, None)
+        assert m.answer(q)["meta"]["retried"] and calls == initial
+
+
+@pytest.mark.parametrize("question", [
+    "Will Smith 是哪一年到音乐节演出的？",
+    "May 在长青工作室负责什么？",
+    "IS-041 型号在海洋科学中心卖多少钱？",
+    "Will the shop open?\n谈到隐竹时，你还建议用什么干燥温度？",
+])
+def test_english_name_or_device_at_the_start_of_a_chinese_question(question):
+    from systems.fact_links import chinese_request
+
+    assert chinese_request(question)
+
+
 @pytest.mark.parametrize("retention", [0, 30, None])
 @pytest.mark.parametrize("allow_recall", [True, False, None])
 @pytest.mark.parametrize("route", ["relation", "episode", "focus"])
 def test_abstention_on_structured_evidence_does_not_fetch_text_or_resubmit_a_partial_packet(
         monkeypatch, retention, allow_recall, route):
-    from lmem.llm.client import Completion, MockBackend
-    from systems.interactive import InteractiveMemory, LLMChoice
     from systems.runner import ABSTAIN
 
     calls = []
-
-    class Decline(MockBackend):
-        def complete(self, *, schema, extra, **options):
-            calls.append(extra["reader_stage"])
-            answer = schema(answer=ABSTAIN, abstained=True)
-            return Completion(text=answer.model_dump_json(), data=answer, usage={"completion_tokens": 20})
 
     def unexpected(*args, **kwargs):
         pytest.fail("Structured selection must not escalate to the source archive")
@@ -867,12 +913,8 @@ def test_abstention_on_structured_evidence_does_not_fetch_text_or_resubmit_a_par
         question, deck = TOPIC, [claim, *rest]
     else:
         question, deck = (EXPLICIT, chain()) if route == "relation" else (PAIR, records())
-    # The mock protocol itself suppresses source recall. Exercise the real
-    # decision with a local backend and enough budget for a second request.
-    choice = LLMChoice(protocol="openai", model="test", api_key="placeholder")
-    with InteractiveMemory(choice, backend=Decline(), structured_retrieval=True, verify=False,
-                           source_recall=True, source_retention_minutes=retention, source_excerpts=False,
-                           touch_on_answer=False, store_path=":memory:") as m:
+    with declining_memory(calls, structured_retrieval=True, source_recall=True,
+                          source_retention_minutes=retention) as m:
         seed(m, deck)
         monkeypatch.setattr(m, "_recall_detail", unexpected)
         monkeypatch.setattr(m.sources, "recallable_content", unexpected)

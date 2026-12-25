@@ -42,8 +42,11 @@ def _selection(kind, ordered, limit):
 
 _HAN = re.compile(r"[\u3400-\u9fff]")
 _WORD = re.compile(r"[a-z0-9]+(?:[-._][a-z0-9]+)*|[\u3400-\u9fff]+")
-_QUESTION_EN = re.compile(r"(?:what|who|how|where|when|which|why|has|have|is|are|was|were|did|do|does|"
-                          r"can|could|would|should|please|tell|show|give|list|recall)\b", re.ASCII)
+_QUESTION_EN = re.compile(
+    r"(?:what|who|whom|whose|how|where|when|which|why|please|tell|show|give|list|recall|remind|"
+    r"(?:has|have|had|am|is|are|was|were|did|do|does|can|could|would|should|will|shall|may|might|must)"
+    r"(?:n['’]t)?|(?:won|can|shan)['’]t)\b", re.ASCII)
+_CHINESE_END = re.compile(r"(?:吗|呢|何时|什么|哪[个一年天里儿次位家]|几|谁|多少|怎么|如何|为何|是否)[^a-z]*$")
 _ENGLISH_TAIL = re.compile(
     r"(?:^|[\s,;:!?。“”‘’()—–])" + _QUESTION_EN.pattern + r"(?:['’](?:s|d|re|ll|ve))?\s+[a-z]", re.ASCII)
 # The edge must end at a word boundary in the question, not inside another
@@ -80,8 +83,11 @@ def chinese_request(question):
     if not question.strip() or len(question) > 512:
         return False
     clause = _norm(question.strip().splitlines()[-1]).lstrip("\"'“‘")
-    if _QUESTION_EN.match(clause):
-        return False
+    lead = _QUESTION_EN.match(clause)
+    # Some auxiliaries double as names or model prefixes (Will, May, IS-12).
+    if lead and lead.end() not in identifier_cuts(clause):
+        if lead.group() not in {"will", "may"} or not _CHINESE_END.search(clause):
+            return False
     characters = list(_HAN.finditer(clause))
     # A long proper noun can outweigh all the words in an English question.
     # Look after the final Han character so an English title inside a Chinese
