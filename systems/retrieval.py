@@ -41,6 +41,7 @@ class Evidence:
     lexical_hits: int = 0
     visible_ids: set[str] | None = None
     reply_details: list[MemoryCard] = field(default_factory=list)
+    fact_route: str = ""
 
 
 def hybrid_retrieve(store: MemoryStore, index, question: str,
@@ -51,7 +52,8 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
                     as_of_filter: bool = True, *, valid_at=None, known_at=None,
                     include_visible_ids: bool = False, include_profile_padding: bool = True,
                     exclude_forgotten: bool = False, event_history=None,
-                    read_reply_details: bool = False, conversation_id: str = "") -> Evidence:
+                    read_reply_details: bool = False, conversation_id: str = "",
+                    structured_retrieval: bool = False) -> Evidence:
     """混合检索入口。
 
     流程：查询分析 → as-of 过滤决策 → 召回预算 → BM25（必有）∥ 稠密（index 非空时）
@@ -99,9 +101,15 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
         cutoff = parse_day(as_of or today_iso())
         pool = [c for c in pool if c.assertion_type != "fact"
                 or (parse_day(c.valid_from) or cutoff) <= cutoff]
+    check_ownership = structured_retrieval
     if event_history is not None:
+        original = {c.id: c for c in pool} if structured_retrieval else None
         pool = event_history.project(pool, history=visibility == "HISTORY", valid_at=view_as_of,
                                      known_at=known_at or (as_of if as_of_filter else None))
+        # A partial state or a backdated correction is a derived view, not a
+        # stored row. Never substitute its unprojected fields during validation.
+        if original is not None and any(original.get(c.id) != c for c in pool):
+            structured_retrieval = False
     details = [c for c in pool if c.is_reply_detail]
     if details:
         pool = [c for c in pool if not c.is_reply_detail]
@@ -123,6 +131,8 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
     dense_hits: list[tuple[str, float]] = []
     if index is not None:
         dense_hits = index.search(question, allowed, k)
+        if structured_retrieval:
+            dense_hits = [(cid, score) for cid, score in dense_hits if cid in allowed]
         cos_top = dense_hits[0][1] if dense_hits else 0.0
     else:
         cos_top = 0.0
@@ -177,7 +187,38 @@ def hybrid_retrieve(store: MemoryStore, index, question: str,
         profiles.sort(key=lambda c: c.observed_at, reverse=True)
         cards += [c for c in profiles[:profile_max] if c.id not in existing]
 
-    return Evidence(cards=cards, bm25_top=bm25_top, cos_top=cos_top, info=info,
+    route = ""
+    if structured_retrieval and ordered and not supplemental and (bm25_top >= 0.3 or cos_top >= 0.35):
+        from systems.fact_links import select_linked
+        from systems.fact_ranking import focus_facts
+        from systems.fact_sources import current_fact_ids
+
+        # No profile padding as a seed. Expand only inside the projected,
+        # time-filtered pool, never via a store fetch or the dense index.
+        seeds = [by_id[cid] for cid in ordered]
+        linked = select_linked(question, seeds, pool, limit=k)
+        if linked:
+            originals = [by_id[c.id] for c in linked.cards]
+            verified = current_fact_ids(store, originals, conversation_id, single_message=True)
+            route = linked.kind
+            cards = linked.cards if len(verified) == len(originals) else []
+        elif focused := focus_facts(question, seeds, pool, k=k):
+            padding = cards[len(seeds):]
+            current = current_fact_ids(store, [*focused, *padding], conversation_id, single_message=True)
+            route = "focus"
+            # Limit the reader to the original number of RRF slots. Apply
+            # the bound after validation so rejected additions cost no slot.
+            ordered_facts = [c for c in focused if c.id in current]
+            cards = ordered_facts[:len(seeds)] + [c for c in padding if c.id in current]
+
+    if check_ownership and cards and not route:
+        # A history projection can remove one endpoint before matching. An
+        # ordinary result still must not expose a relabelled surviving turn.
+        from systems.fact_sources import relabelled_fact_ids
+        moved = relabelled_fact_ids(store, cards)
+        cards = [c for c in cards if c.id not in moved]
+
+    return Evidence(cards=cards, bm25_top=bm25_top, cos_top=cos_top, info=info, fact_route=route,
                     visibility=visibility, as_of=as_of or view_as_of, lexical_hits=len(bm25_hits),
                     visible_ids=allowed if include_visible_ids else None, reply_details=supplemental)
 

@@ -616,6 +616,22 @@ def test_rechecking_a_stale_candidate_requires_only_provenance_and_forget_metada
         assert not visible()
 
 
+@pytest.mark.parametrize("minutes", [0, 30, None])
+def test_reply_detail_cannot_change_conversation_by_relabeling_a_revision(minutes):
+    from systems.zh_recovery import matched_details
+
+    with memory(Assistant(), minutes=minutes) as m:
+        m.ingest_session(SOURCE)
+        card, = m.store.all_cards()
+        assert matched_details(m.store, "儿童票", [card], "here")
+        m.capture_source_session(replace(SOURCE, conversation_id="away"))
+        for scope in ("away", "here", ""):
+            assert not matched_details(m.store, "儿童票", [card], scope)
+        m.capture_source_session(replace(SOURCE, turns=[*SOURCE.turns, Turn("user", "谢谢。")]))
+        assert matched_details(m.store, "儿童票", [card], "here")
+        assert not matched_details(m.store, "儿童票", [card], "away")
+
+
 @pytest.mark.parametrize("options", [{}, {"link_zh_states": True}, {"recover_zh_replies": True}])
 def test_supplement_cannot_reopen_another_conversations_source(tmp_path, options):
     class Retrieve(Assistant):

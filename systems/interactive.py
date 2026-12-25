@@ -196,7 +196,8 @@ class InteractiveMemory:
                  typed_memory: bool = False, answer_max_tokens: int = 8192,
                  answer_timeout_s: float | None = None, adaptive_retrieval: bool = False,
                  detailed_events: bool = False, repair_replies: bool = False,
-                 recover_zh_replies: bool = False, link_zh_states: bool = False) -> None:
+                 recover_zh_replies: bool = False, link_zh_states: bool = False,
+                 structured_retrieval: bool = False) -> None:
         from lmem.spaces import validate_space
         if verification_strategy is None:
             verification_strategy = getattr(harness_config, "verification_strategy", DEFAULT_VERIFICATION_STRATEGY)
@@ -214,6 +215,9 @@ class InteractiveMemory:
             raise ValueError("recover_zh_replies must be a boolean")
         if type(link_zh_states) is not bool:
             raise ValueError("link_zh_states must be a boolean")
+        if type(structured_retrieval) is not bool:
+            raise ValueError("structured_retrieval must be a boolean")
+        self.structured_retrieval = structured_retrieval
         self.detailed_events = detailed_events
         self.repair_replies = repair_replies
         self.recover_zh_replies = recover_zh_replies
@@ -1390,6 +1394,12 @@ class InteractiveMemory:
                                        scoped_history=bool(conversation_id and (as_of or valid_at or known_at)))
         if self.recover_zh_replies and not reference:
             options.update(read_reply_details=True, conversation_id=conversation_id)
+        if (self.structured_retrieval and not for_host and not reference and not excerpts_enabled
+                and not self.typed_memory and not self.adaptive_retrieval and self.harness_config is None
+                and not numbered_reference(question, host=True)):
+            from systems.fact_links import chinese_request
+            if chinese_request(question):
+                options.update(structured_retrieval=True, conversation_id=conversation_id)
         ev = hybrid_retrieve(self.store, self._ready_index(), question, as_of,
                              valid_at=valid_at, known_at=known_at,
                              include_visible_ids=excerpts_enabled or bool(reference), **options)
@@ -1428,8 +1438,26 @@ class InteractiveMemory:
                 return ev, None, meta
             cards = []
 
+        if ev.fact_route in ("episode", "relation"):
+            # A linked packet contains structured facts only. Never silently
+            # omit an anchor, a condition, or one half of a comparison.
+            selected, costs = budget_evidence(cards, question, max_tokens=self.evidence_tokens)
+            if len(selected) != len(cards) or costs["evidence_clipped_cards"]:
+                selected = []
+                costs.update(evidence_omitted_cards=len(cards), evidence_estimated_tokens=0,
+                             evidence_clipped_cards=0)
+            meta.update(costs, fact_route=ev.fact_route, n_evidence=len(selected),
+                        evidence_chars=sum(len(c.content) for c in selected))
+            return ev, selected or None, meta
+
         cards = dedupe_atoms(cards, info["qtype"] in ("temporal_reasoning",
                                                        "knowledge_update"))
+        if ev.fact_route == "focus":
+            # Legacy deduplication also partitions notes from atoms. Respect
+            # its exclusions without silently losing the field ranking.
+            remaining = {c.id for c in cards}
+            cards = [c for c in ev.cards if c.id in remaining]
+            meta["fact_route"] = ev.fact_route
         if excerpts:
             cards = interleave_excerpts(cards, excerpts)
             if (not self.typed_memory and self.excerpt_ranking.startswith("dialogue") and excerpts
@@ -1536,7 +1564,7 @@ class InteractiveMemory:
         comp, answer_obj = self._generate_cited(question, user, briefs, budget=budget)
         ans = answer_obj.answer
 
-        allow_recall = self.source_recall and not excerpts_enabled and (
+        allow_recall = self.source_recall and not ev.fact_route and not excerpts_enabled and (
             use_source_recall if use_source_recall is not None else use_source_excerpts is not False)
         if (allow_recall and self.llm_choice.protocol != "mock" and self._route_trace.result == ("ok", None)
                 and answer_obj.abstained and getattr(comp, "data", None) is not None and budget.remaining >= 64):
@@ -1546,7 +1574,8 @@ class InteractiveMemory:
                 return recovered
 
         # 假拒答恢复（真实模型才值得重试）；final_evidence 切换为 focus
-        if (not meta.get("source_recall_attempted") and self.llm_choice.protocol != "mock" and budget.remaining >= 64
+        if (not ev.fact_route and not meta.get("source_recall_attempted")
+                and self.llm_choice.protocol != "mock" and budget.remaining >= 64
                 and ans.lower().strip(". !") == ABSTAIN_PHRASE and bm25_top >= 3):
             focus = final_cards[:8]
             lines2 = evidence_lines(focus, question=question)

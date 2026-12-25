@@ -200,6 +200,11 @@ class EventFrame:
         return next(iter(values)) if len(values) == 1 else ""
 
     @property
+    def has_time_field(self) -> bool:
+        """Include conflicting time anchors for which 'when' has no unique value."""
+        return any(a.role.casefold() in _WHEN for a in self.arguments)
+
+    @property
     def omission_marker(self) -> str:
         return "[未收录]" if re.search(r"[\u3400-\u9fff]", self.focus) else "[item omitted]"
 
