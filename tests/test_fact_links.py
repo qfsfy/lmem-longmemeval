@@ -119,6 +119,22 @@ def test_identifier_fragments_are_not_object_links(other):
     assert select_linked(RELATION, [a, b], [a, b], limit=24) is None
 
 
+def test_prefer_a_populated_field_to_an_unanswered_question_without_changing_roles():
+    root = event("north", 1, "工厂", "翠峰 — 有三条生产线", reply=True)
+    item = event("north", 3, "原料采购", "硅片 — 天南科技", reply=True)
+    asking = event("north", 4, "硅片", "含税单价询问")
+    value = "硅片 | 含税单价=24.80元 | 备注=按合同执行"
+    ack = MemoryCard(kind="atom", atom_kind="opinion", predicate="confirmed_cost", value=value,
+                     content="confirmed_cost: " + value, session_id="north", turn_start=6, turn_end=6)
+    q = "你说到翠峰的那段交流中，原料采购的含税单价是多少？"
+    path = select_linked(q, [root, item, asking], [root, item, asking, ack], limit=3)
+    assert [c.id for c in path.cards] == [root.id, item.id, ack.id]
+    assert not path.cards[2].is_assistant_statement
+    assert path.cards[2].event is None
+    # A legacy note with no field edges must not invent a relation.
+    assert select_linked("硅片的含税单价的备注是什么？", [ack], [ack, item], limit=8) is None
+
+
 def memory(*, active=True, **options):
     from systems.interactive import InteractiveMemory, LLMChoice
 

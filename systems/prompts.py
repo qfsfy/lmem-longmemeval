@@ -247,9 +247,10 @@ def build_prompt(cards: list[MemoryCard], question: str, as_of: str | None,
     """组装一次生成调用的 user 提示（证据行 + 题型提示）。"""
     hint = (_typed_hint(cards, question, qtype) if typed_memory else "") or QTYPE_HINTS.get(qtype, "")
     if cards and getattr(cards[0], "dialogue", 0):
-        hint = (hint + " 对话编号只表示出处，发言编号只表示先后。先按问题中的线索分别核对相关事实、"
-                "说话人和条件。同次对话不代表同一对象。需关联对象时核实明确的关系和名称，"
-                "再按题意比较或计算。缺少必要依据就说明无法确定。遵守提问者的输出格式。").strip()
+        hint = (hint + " 对话编号标明来源，发言编号标明先后。若问题用一个线索定位某次对话，"
+                "请在该对话的其他发言中查找所问事实。同场提及的事物可以不同，不能混用属性。"
+                "先核对每一方的名称、关系、说话人及条件，再比较或计算。证据不足时弃答。"
+                "有格式要求时，JSON 的 answer 字段只写所要求的结果，省去铺垫和解释，引用另列。").strip()
     return (f"Question date: {as_of or 'unknown'}\n"
             f"Question: {question}\n"
             + (f"Hint: {hint}\n" if hint else "")

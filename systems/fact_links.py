@@ -52,8 +52,9 @@ _CONTEXT = re.compile(
     r"时(?=[，,。 ]|还|又|我|你)|期间"
 )
 _PLURAL = re.compile(r"[两二三几2-9](?:次|场|段|回)|各次|分别|不同(?:的)?对话")
-_DISCOURSE = frozenset("对话 交流 当时 那时 那天 时间段 提到 提过 讲过 说过 建议 告诉 "
+_DISCOURSE = frozenset("对话 交流 当时 那时 那天 提到 提过 讲过 说过 建议 告诉 "
                        "这次 一起 那次 是什 什么 分别 我的 你的 之前".split())
+_QUESTION = re.compile(r"询问|追问|打听|问及|是否|[?？]|^(?:asks?|requests?|inquires?|seeks?)_", re.I)
 _UNSAFE = re.compile(r"假如|假设|如果|要是|并非|不是|不再|未曾|没有|从未|更正|原先|此前|曾任")
 # Neither a numeric value nor a relative time is an entity identifier.
 _NON_NAME = re.compile(
@@ -99,7 +100,11 @@ def _visible(card):
         return False
     if card.event:
         return card.event.render() == card.value
-    return card.predicate == "assistant_detail" and card.is_assistant_statement
+    # Preferences and opinions frequently carry the user's later confirmation.
+    # They can supply context, but are never parsed as events or used as edges.
+    return ((card.kind in {"fact", "atom"} and card.atom_kind and card.predicate
+             and card.content.startswith(f"{card.predicate}: {card.value}"))
+            or (card.predicate == "assistant_detail" and card.is_assistant_statement))
 
 
 def _names(card):
@@ -169,14 +174,24 @@ def _companions(root, pool, target, ranks, speaker):
     """Fetch target-bearing facts in the same exchange, including RRF misses."""
     same = [c for c in pool if c.session_id == root.session_id and c.id != root.id]
 
-    def score(c):
-        overlap = len(target & _terms(c.value))
-        label = len(target & _role_terms(c))
-        return (int(c.is_assistant_statement == speaker), overlap + label,
-                c.is_assistant_statement == root.is_assistant_statement,
-                -ranks.get(c.id, len(ranks)))
-
-    ranked = sorted((c for c in same if target & _terms(c.value)), key=score, reverse=True)
+    # Cover different parts of the request before repeating one. A question
+    # mentioning a slot is weaker than a fact with that slot filled.
+    hits = {}
+    for c in same:
+        terms = target & _terms(c.value)
+        if not terms:
+            continue
+        weight = len(terms) + len(terms & _role_terms(c))
+        weight += 2 * int(c.is_assistant_statement == speaker)
+        weight -= 3 * int(bool(_QUESTION.search(c.predicate) or _QUESTION.search(c.value)))
+        hits[c.id] = (terms, weight, -ranks.get(c.id, len(ranks)), c)
+    ranked = []
+    covered = set()
+    while hits and len(ranked) < 5:
+        terms, _, _, chosen = max(hits.values(), key=lambda x: (len(x[0] - covered), x[1], x[2]))
+        ranked.append(chosen)
+        covered.update(terms)
+        del hits[chosen.id]
     if not ranked:
         return []
     # A question may carry the category and the next reply only its value.
@@ -187,7 +202,7 @@ def _companions(root, pool, target, ranks, speaker):
         or (hit.turn_start == c.turn_end + 1 and not c.is_assistant_statement
             and hit.is_assistant_statement)
         for hit in ranked[:2])]
-    unique = {c.id: c for c in [*ranked[:2], *near, *ranked[2:]]}
+    unique = {c.id: c for c in [*ranked[:3], *near, *ranked[3:]]}
     return list(unique.values())
 
 
